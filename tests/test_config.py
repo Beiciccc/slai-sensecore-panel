@@ -1,0 +1,290 @@
+import json
+import os
+import stat
+import tempfile
+import unittest
+
+import _util  # noqa: F401  (sets sys.path)
+
+from scpanel import config
+from scpanel.config import ConfigError, ConfigStore, apply_patch, check_trusted_sco
+
+
+class ValidationTests(unittest.TestCase):
+    def setUp(self):
+        self.base = config.from_file_data(None)
+
+    def test_defaults(self):
+        self.assertEqual(self.base, config.DEFAULTS)
+        self.assertEqual(self.base["port"], 8765)
+        self.assertEqual(self.base["notify"]["source_error_cycles"], 3)
+
+    def test_valid_patch(self):
+        new = apply_patch(self.base, {"workspace": "demo-ws", "user_name": "L900000001", "poll_seconds": "45",
+                                      "notify": {"afs_warn_pct": 80}, "show_other_users": False,
+                                      "afs_volume_id": "11111111-2222-4333-8444-555555555555",
+                                      "afs_dir": "/L900000001/sub"})
+        self.assertEqual(new["poll_seconds"], 45)
+        self.assertEqual(new["notify"]["afs_warn_pct"], 80)
+        self.assertTrue(new["notify"]["enabled"])
+        self.assertFalse(new["show_other_users"])
+        self.assertEqual(self.base["poll_seconds"], 30)  # original untouched
+
+    def test_ranges(self):
+        bad = [{"poll_seconds": 14}, {"poll_seconds": 601}, {"cci_poll_seconds": 29}, {"afs_poll_seconds": 59},
+               {"history_hours": 73}, {"history_hours": 0}, {"retention_days": 91}, {"poll_seconds": True},
+               {"poll_seconds": "abc"}, {"poll_seconds": 30.5}, {"notify": {"afs_warn_pct": 0}},
+               {"notify": {"source_error_cycles": 0}}, {"port": 70000}]
+        for patch in bad:
+            with self.assertRaises(ConfigError, msg=str(patch)):
+                apply_patch(self.base, patch)
+
+    def test_strings(self):
+        bad = [{"workspace": "ws;rm -rf"}, {"workspace": "ws name"}, {"user_name": "a$b"},
+               {"afs_dir": "/x y"}, {"afs_volume_id": "zzzz-not-uuid"}, {"profile": "a/b"}, {"profile": "--debug"},
+               {"sco_path": "/bin/s\nco"}, {"workspace": 5}]
+        for patch in bad:
+            with self.assertRaises(ConfigError, msg=str(patch)):
+                apply_patch(self.base, patch)
+
+    def test_unknown_keys(self):
+        with self.assertRaises(ConfigError):
+            apply_patch(self.base, {"nope": 1})
+        with self.assertRaises(ConfigError):
+            apply_patch(self.base, {"notify": {"nope": True}})
+        with self.assertRaises(ConfigError):
+            apply_patch(self.base, ["not", "a", "dict"])
+
+    def test_bools(self):
+        self.assertTrue(apply_patch(self.base, {"notify": {"enabled": "true"}})["notify"]["enabled"])
+        with self.assertRaises(ConfigError):
+            apply_patch(self.base, {"show_other_users": "maybe"})
+
+    def test_ui_preferences(self):
+        self.assertEqual(self.base["ui"], {})
+        prefs = {"theme": "dark", "trend_range": 24, "queue_hours": 6.5, "compact": False,
+                 "last_seen_event": 120, "x" * 32: "ok", "label": "排队 6 小时"}
+        new = apply_patch(self.base, {"ui": prefs})
+        self.assertEqual(new["ui"], prefs)
+        # Replaced as a whole, not merged.
+        self.assertEqual(apply_patch(new, {"ui": {"theme": "light"}})["ui"], {"theme": "light"})
+        self.assertEqual(apply_patch(new, {"ui": {}})["ui"], {})
+        self.assertEqual(apply_patch(self.base, {"ui": {"k%d" % i: i for i in range(24)}})["ui"]["k23"], 23)
+
+    def test_ui_rejects_bad_shapes(self):
+        bad = ["dark", ["theme"], None, {"k%d" % i: i for i in range(25)},
+               {"Theme": 1}, {"1st": 1}, {"_x": 1}, {"a-b": 1}, {"x" * 33: 1}, {"": 1}, {"theme\n": 1},
+               {"theme": None}, {"theme": {"nested": 1}}, {"theme": [1]}, {"theme": "x" * 65},
+               {"theme": "a\tb"}, {"theme": "a\x00"}, {"theme": "\x7f"}, {"n": float("nan")},
+               {"n": float("inf")}]
+        for value in bad:
+            with self.assertRaises(ConfigError, msg=repr(value)):
+                apply_patch(self.base, {"ui": value})
+
+    def test_ui_from_file(self):
+        self.assertEqual(config.from_file_data({"ui": {"theme": "dark"}})["ui"], {"theme": "dark"})
+        self.assertEqual(config.from_file_data({"ui": {"Bad Key": 1}})["ui"], {})
+        self.assertEqual(config.from_file_data({"ui": "dark"})["ui"], {})
+
+    def test_effective_afs_dir(self):
+        cfg = dict(self.base, user_name="L900000001")
+        self.assertEqual(config.effective_afs_dir(cfg), "/L900000001")
+        cfg["afs_dir"] = "/shared"
+        self.assertEqual(config.effective_afs_dir(cfg), "/shared")
+        self.assertEqual(config.effective_afs_dir(self.base), "")
+
+    def test_public_config(self):
+        pub = config.public_config(self.base)
+        for key in ("workspace", "user_name", "poll_seconds", "show_other_users", "reserved_quota_gpus",
+                    "ui_refresh_seconds"):
+            self.assertIn(key, pub)
+        self.assertNotIn("afs_volume_id", pub)
+
+
+@unittest.skipUnless(os.name == "posix", "ownership and mode checks are POSIX only")
+class TrustedScoTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = os.path.join(self.tmp.name, "bin")
+        os.mkdir(self.dir, 0o700)
+        self.sco = self.make("sco")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def make(self, name, mode=0o700, where=None):
+        path = os.path.join(where or self.dir, name)
+        with open(path, "w") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(path, mode)
+        return path
+
+    def rejected(self, path):
+        with self.assertRaises(ConfigError) as ctx:
+            check_trusted_sco(path)
+        msg = str(ctx.exception)
+        # The settings page attaches messages that start with the field label to that field.
+        self.assertTrue(msg.startswith("sco 路径"), msg)
+        self.assertIn("先退出面板", msg)
+        self.assertIn("config.json", msg)
+        return msg
+
+    def test_accepts_private_sco(self):
+        check_trusted_sco(self.sco)
+        os.chmod(self.sco, 0o755)
+        check_trusted_sco(self.sco)
+        link = os.path.join(self.tmp.name, "link")
+        os.mkdir(link, 0o700)
+        os.symlink(self.sco, os.path.join(link, "sco"))
+        check_trusted_sco(os.path.join(link, "sco"))
+
+    def test_rejects(self):
+        self.assertIn("绝对路径", self.rejected("bin/sco"))
+        self.assertIn("文件名", self.rejected(self.make("not-sco.sh")))
+        self.assertIn("文件名", self.rejected(self.make("sco.sh")))
+        self.rejected(os.path.join(self.dir, "missing", "sco"))
+        self.rejected(self.dir + "/")
+        os.chmod(self.sco, 0o600)
+        self.rejected(self.sco)  # not executable
+        os.chmod(self.sco, 0o720)
+        self.assertIn("其他用户", self.rejected(self.sco))
+        os.chmod(self.sco, 0o702)
+        self.assertIn("其他用户", self.rejected(self.sco))
+        os.chmod(self.sco, 0o700)
+        os.chmod(self.dir, 0o777)
+        try:
+            self.assertIn("目录", self.rejected(self.sco))
+        finally:
+            os.chmod(self.dir, 0o700)
+        # A symlink named sco that points at a file in a world-writable directory.
+        shared = os.path.join(self.tmp.name, "shared")
+        os.mkdir(shared)
+        os.chmod(shared, 0o777)
+        target = self.make("payload", where=shared)
+        link = os.path.join(self.dir, "sco2")
+        os.mkdir(link, 0o700)
+        os.symlink(target, os.path.join(link, "sco"))
+        self.rejected(os.path.join(link, "sco"))
+
+    def test_only_api_changes_are_checked(self):
+        base = config.from_file_data(None)
+        fake = self.make("not-sco.sh")
+        with self.assertRaises(ConfigError):
+            apply_patch(base, {"sco_path": fake}, from_api=True)
+        self.assertEqual(apply_patch(base, {"sco_path": fake})["sco_path"], fake)
+        self.assertEqual(apply_patch(base, {"sco_path": self.sco}, from_api=True)["sco_path"], self.sco)
+        self.assertEqual(apply_patch(base, {"sco_path": ""}, from_api=True)["sco_path"], "")
+        hand = dict(base, sco_path=fake)
+        self.assertEqual(apply_patch(hand, {"sco_path": fake}, from_api=True)["sco_path"], fake)
+        self.assertEqual(apply_patch(hand, {"sco_path": ""}, from_api=True)["sco_path"], "")
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "config.json")
+            with open(path, "w") as f:
+                json.dump({"sco_path": fake}, f)
+            cs = ConfigStore(path)
+            self.assertEqual(cs.get()["sco_path"], fake)
+            with self.assertRaises(ConfigError):
+                cs.update({"sco_path": fake + "2"}, from_api=True)
+            self.assertEqual(cs.update({"sco_path": fake + "2"})["sco_path"], fake + "2")
+
+
+class StoreTests(unittest.TestCase):
+    def test_roundtrip_and_permissions(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "config.json")
+            cs = ConfigStore(path)
+            self.assertTrue(os.path.exists(path))
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+            cs.update({"workspace": "demo-ws", "notify": {"queue_long_minutes": 30}})
+            again = ConfigStore(path).get()
+            self.assertEqual(again["workspace"], "demo-ws")
+            self.assertEqual(again["notify"]["queue_long_minutes"], 30)
+            with self.assertRaises(ConfigError):
+                cs.update({"poll_seconds": 1})
+            self.assertEqual(ConfigStore(path).get()["poll_seconds"], 30)
+
+    def test_bad_file_values_fall_back(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "config.json")
+            with open(path, "w") as f:
+                json.dump({"poll_seconds": 3, "workspace": "ok-ws", "extra": 1, "notify": {"afs_warn_pct": 500}}, f)
+            cfg = ConfigStore(path).get()
+            self.assertEqual(cfg["poll_seconds"], 30)
+            self.assertEqual(cfg["workspace"], "ok-ws")
+            self.assertEqual(cfg["notify"]["afs_warn_pct"], 90)
+            self.assertNotIn("extra", cfg)
+
+    def test_corrupt_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "config.json")
+            for bad in ("{not json", "[1, 2]"):
+                with open(path, "w") as f:
+                    f.write(bad)
+                self.assertEqual(ConfigStore(path).get(), config.DEFAULTS)
+                # The broken file is kept next to the new one, not overwritten.
+                with open(path + ".invalid") as f:
+                    self.assertEqual(f.read(), bad)
+                with open(path) as f:
+                    self.assertEqual(json.load(f), config.DEFAULTS)
+
+    @staticmethod
+    def edit_by_hand(path, change):
+        with open(path) as f:
+            data = json.load(f)
+        data.update(change)
+        mtime = os.stat(path).st_mtime_ns
+        with open(path, "w") as f:
+            json.dump(data, f)
+        os.utime(path, ns=(mtime + 5 * 10 ** 9, mtime + 5 * 10 ** 9))
+
+    def test_hand_edits_while_running_are_kept(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "config.json")
+            cs = ConfigStore(path)
+            cs.update({"workspace": "demo-ws", "ui": {"theme": "dark"}})
+            self.edit_by_hand(path, {"sco_path": "/opt/tools/bin/sco-wrapper", "poll_seconds": 60})
+            # A display preference saved from the page afterwards keeps the hand edits.
+            cfg = cs.update({"ui": {"theme": "light"}}, from_api=True)
+            self.assertEqual(cfg["sco_path"], "/opt/tools/bin/sco-wrapper")
+            self.assertEqual(cfg["poll_seconds"], 60)
+            self.assertEqual(cfg["workspace"], "demo-ws")
+            self.assertEqual(cfg["ui"], {"theme": "light"})
+            self.assertEqual(cs.get(), cfg)
+            with open(path) as f:
+                self.assertEqual(json.load(f), cfg)
+            # Its own saves are not mistaken for hand edits.
+            cs.update({"ui": {"theme": "dark"}})
+            self.assertEqual(ConfigStore(path).get()["ui"], {"theme": "dark"})
+
+    def test_broken_hand_edit_is_not_overwritten(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "config.json")
+            cs = ConfigStore(path)
+            mtime = os.stat(path).st_mtime_ns
+            with open(path, "w") as f:
+                f.write('{"workspace": "demo-ws",')
+            os.utime(path, ns=(mtime + 5 * 10 ** 9, mtime + 5 * 10 ** 9))
+            with self.assertRaises(ConfigError) as ctx:
+                cs.update({"ui": {"theme": "dark"}})
+            self.assertIn("config.json", str(ctx.exception))
+            with open(path) as f:
+                self.assertEqual(f.read(), '{"workspace": "demo-ws",')
+            self.assertEqual(cs.get()["ui"], {})
+
+    def test_demo_defaults(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = ConfigStore(os.path.join(d, "config.json"), demo=True).get()
+            self.assertEqual(cfg["workspace"], "demo-ws")
+            self.assertEqual(cfg["user_name"], "L900000001")
+
+    def test_get_returns_copy(self):
+        with tempfile.TemporaryDirectory() as d:
+            cs = ConfigStore(os.path.join(d, "config.json"))
+            cfg = cs.get()
+            cfg["notify"]["enabled"] = False
+            self.assertTrue(cs.get()["notify"]["enabled"])
+
+
+if __name__ == "__main__":
+    unittest.main()

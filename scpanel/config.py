@@ -1,0 +1,408 @@
+"""Configuration: defaults, validation and an atomic, thread-safe file store."""
+
+import copy
+import json
+import logging
+import math
+import os
+import re
+import stat
+import threading
+
+log = logging.getLogger("scpanel.config")
+
+DEFAULTS = {
+    "sco_path": "",
+    "profile": "",
+    "workspace": "",
+    "user_name": "",
+    "afs_volume_id": "",
+    "afs_dir": "",
+    "poll_seconds": 30,
+    "cci_poll_seconds": 60,
+    "afs_poll_seconds": 300,
+    "history_hours": 24,
+    "retention_days": 14,
+    "reserved_quota_gpus": 1,
+    "show_other_users": True,
+    "ui_refresh_seconds": 5,
+    "notify": {
+        "enabled": True,
+        "job_running": True,
+        "job_finished": True,
+        "job_failed": True,
+        "queue_long_minutes": 120,
+        "afs_warn_pct": 90,
+        "reserved_idle_minutes": 10,
+        "source_error_cycles": 3,
+    },
+    "port": 8765,
+    # Display preferences of the web page (theme, chart ranges, ...). A flat object
+    # written by the front end; the backend only validates its shape.
+    "ui": {},
+}
+
+# Synthetic values used by demo mode; the AFS volume is discovered from job mounts.
+DEMO_DEFAULTS = {
+    "workspace": "demo-ws",
+    "user_name": "L900000001",
+}
+
+_NAME_RE = re.compile(r"^[A-Za-z0-9._/-]*$")
+_UUID_RE = re.compile(r"^[0-9A-Fa-f-]*$")
+_PROFILE_RE = re.compile(r"^(?:[A-Za-z0-9][A-Za-z0-9._-]*)?$")
+_UI_KEY_RE = re.compile(r"[a-z][a-z0-9_]{0,31}")  # used with fullmatch
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+UI_MAX_KEYS = 24
+UI_MAX_STR = 64
+
+# key -> (min, max) for integer fields
+_INT_RANGES = {
+    "poll_seconds": (15, 600),
+    "cci_poll_seconds": (30, 3600),
+    "afs_poll_seconds": (60, 86400),
+    "history_hours": (1, 72),
+    "retention_days": (1, 90),
+    "reserved_quota_gpus": (0, 1024),
+    "ui_refresh_seconds": (2, 600),
+    "port": (0, 65535),
+}
+_NOTIFY_INT_RANGES = {
+    "queue_long_minutes": (0, 10080),
+    "afs_warn_pct": (1, 100),
+    "reserved_idle_minutes": (0, 1440),
+    "source_error_cycles": (1, 100),
+}
+_NOTIFY_BOOLS = ("enabled", "job_running", "job_finished", "job_failed")
+
+_LABELS = {
+    "poll_seconds": "任务轮询间隔",
+    "cci_poll_seconds": "CCI 轮询间隔",
+    "afs_poll_seconds": "AFS 轮询间隔",
+    "history_hours": "历史窗口",
+    "retention_days": "数据保留天数",
+    "reserved_quota_gpus": "标准卡配额",
+    "ui_refresh_seconds": "界面刷新间隔",
+    "port": "端口",
+    "queue_long_minutes": "排队过久阈值",
+    "afs_warn_pct": "AFS 告警阈值",
+    "reserved_idle_minutes": "标准卡空闲阈值",
+    "source_error_cycles": "数据源失败轮数",
+}
+
+
+class ConfigError(ValueError):
+    pass
+
+
+def _as_int(key, value, lo, hi):
+    label = _LABELS.get(key, key)
+    if isinstance(value, bool):
+        raise ConfigError("%s 必须是整数" % label)
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    elif isinstance(value, str) and re.match(r"^\s*-?\d+\s*$", value):
+        value = int(value)
+    if not isinstance(value, int):
+        raise ConfigError("%s 必须是整数" % label)
+    if value < lo or value > hi:
+        raise ConfigError("%s 必须在 %d 到 %d 之间" % (label, lo, hi))
+    return value
+
+
+def _as_bool(key, value):
+    if isinstance(value, bool):
+        return value
+    if value in ("true", "1", 1):
+        return True
+    if value in ("false", "0", 0):
+        return False
+    raise ConfigError("%s 必须是 true 或 false" % key)
+
+
+def _as_str(key, value, pattern, what, max_len=256):
+    if value is None:
+        value = ""
+    if not isinstance(value, str):
+        raise ConfigError("%s 必须是字符串" % key)
+    value = value.strip()
+    if len(value) > max_len or (pattern is not None and not pattern.match(value)):
+        raise ConfigError("%s 只能包含%s" % (key, what))
+    return value
+
+
+def _validate_ui(value):
+    if not isinstance(value, dict):
+        raise ConfigError("ui 必须是对象")
+    if len(value) > UI_MAX_KEYS:
+        raise ConfigError("ui 最多 %d 项" % UI_MAX_KEYS)
+    out = {}
+    for k, v in value.items():
+        if not isinstance(k, str) or not _UI_KEY_RE.fullmatch(k):
+            raise ConfigError("ui 的键名只能是小写字母开头的小写字母、数字和下划线（最长 32 个字符）")
+        if isinstance(v, bool):
+            pass
+        elif isinstance(v, (int, float)):
+            if isinstance(v, float) and not math.isfinite(v):
+                raise ConfigError("ui.%s 必须是有限的数字" % k)
+        elif isinstance(v, str):
+            if len(v) > UI_MAX_STR or _CONTROL_RE.search(v):
+                raise ConfigError("ui.%s 必须是不超过 %d 个字符、不含控制字符的字符串" % (k, UI_MAX_STR))
+        else:
+            raise ConfigError("ui.%s 只能是布尔值、数字或字符串" % k)
+        out[k] = v
+    return out
+
+
+def validate_value(key, value):
+    """Validate one top-level key, returning the normalized value."""
+    if key in _INT_RANGES:
+        lo, hi = _INT_RANGES[key]
+        return _as_int(key, value, lo, hi)
+    if key in ("workspace", "user_name", "afs_dir"):
+        return _as_str(key, value, _NAME_RE, "字母、数字和 . _ / -", 128)
+    if key == "afs_volume_id":
+        return _as_str(key, value, _UUID_RE, " UUID 字符", 64)
+    if key == "profile":
+        return _as_str(key, value, _PROFILE_RE, "字母、数字和 . _ -", 64)
+    if key == "sco_path":
+        value = _as_str(key, value, None, "", 1024)
+        if any(ch in value for ch in "\r\n\x00"):
+            raise ConfigError("sco_path 含有非法字符")
+        return value
+    if key == "show_other_users":
+        return _as_bool(key, value)
+    if key == "ui":
+        return _validate_ui(value)
+    if key == "notify":
+        if not isinstance(value, dict):
+            raise ConfigError("notify 必须是对象")
+        out = {}
+        for k, v in value.items():
+            if k in _NOTIFY_BOOLS:
+                out[k] = _as_bool(k, v)
+            elif k in _NOTIFY_INT_RANGES:
+                lo, hi = _NOTIFY_INT_RANGES[k]
+                out[k] = _as_int(k, v, lo, hi)
+            else:
+                raise ConfigError("未知的通知设置：%s" % k)
+        return out
+    raise ConfigError("未知的设置项：%s" % key)
+
+
+# Every reason starts with the field label "sco 路径" so the settings page can show the
+# message next to that field.
+_SCO_PATH_HINT = ("如果确实要用这个文件，请先退出面板，再直接编辑数据目录里的 config.json"
+                  "（数据目录在设置页底部的“关于”里），然后重新打开。")
+
+
+def check_trusted_sco(path):
+    """Raise ConfigError unless ``path`` looks like a sco binary only its owner can change.
+
+    Applied when sco_path is changed through the HTTP API, so a leaked API token cannot
+    point the panel at an arbitrary program. Editing config.json by hand is not limited.
+    """
+    names = ("sco", "sco.exe") if os.name == "nt" else ("sco",)
+
+    def fail(reason):
+        raise ConfigError("%s%s" % (reason, _SCO_PATH_HINT))
+
+    path = os.path.expanduser(path)
+    if not os.path.isabs(path):
+        fail("sco 路径必须是绝对路径。")
+    if os.path.basename(path) not in names:
+        fail("sco 路径的文件名必须是 %s。" % " 或 ".join(names))
+    real = os.path.realpath(path)
+    if not os.path.isfile(real) or not os.access(real, os.X_OK):
+        fail("sco 路径不是可执行文件。")
+    if os.name != "posix":
+        return
+    trusted = (os.getuid(), 0)
+    st = os.stat(real)
+    if not stat.S_ISREG(st.st_mode):
+        fail("sco 路径不是普通文件。")
+    if st.st_uid not in trusted:
+        fail("sco 路径指向的文件既不属于你，也不属于 root。")
+    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        fail("sco 路径指向的文件可以被其他用户修改。")
+    for d in {os.path.dirname(os.path.abspath(path)), os.path.dirname(real)}:
+        try:
+            dst = os.stat(d)
+        except OSError:
+            fail("sco 路径所在的目录无法访问，没法检查它的权限。")
+        if dst.st_mode & stat.S_IWOTH:
+            fail("sco 路径所在的目录 %s 对所有用户可写。" % d)
+
+
+def apply_patch(current, patch, from_api=False):
+    """Return a new config with ``patch`` applied; raise ConfigError on bad input.
+
+    ``from_api`` marks a change requested over HTTP: a new non-empty sco_path must then
+    pass :func:`check_trusted_sco`.
+    """
+    if not isinstance(patch, dict):
+        raise ConfigError("请求体必须是 JSON 对象")
+    new = copy.deepcopy(current)
+    for key, value in patch.items():
+        checked = validate_value(key, value)
+        if key == "sco_path" and from_api and checked and checked != current.get("sco_path"):
+            check_trusted_sco(checked)
+        if key == "notify":
+            new["notify"].update(checked)
+        else:
+            new[key] = checked
+    return new
+
+
+def from_file_data(data):
+    """Merge file contents over defaults, falling back to defaults for bad values."""
+    cfg = copy.deepcopy(DEFAULTS)
+    if not isinstance(data, dict):
+        return cfg
+    for key, value in data.items():
+        if key not in DEFAULTS:
+            continue
+        if key == "notify" and isinstance(value, dict):
+            for k, v in value.items():
+                try:
+                    cfg["notify"].update(validate_value("notify", {k: v}))
+                except ConfigError as e:
+                    log.warning("ignoring config notify.%s: %s", k, e)
+            continue
+        try:
+            cfg[key] = validate_value(key, value)
+        except ConfigError as e:
+            log.warning("ignoring config %s: %s", key, e)
+    return cfg
+
+
+def effective_afs_dir(cfg):
+    if cfg.get("afs_dir"):
+        return cfg["afs_dir"]
+    if cfg.get("user_name"):
+        return "/" + cfg["user_name"]
+    return ""
+
+
+def public_config(cfg):
+    """The config subset embedded in snapshots."""
+    return {
+        "workspace": cfg["workspace"],
+        "user_name": cfg["user_name"],
+        "poll_seconds": cfg["poll_seconds"],
+        "show_other_users": cfg["show_other_users"],
+        "reserved_quota_gpus": cfg["reserved_quota_gpus"],
+        "ui_refresh_seconds": cfg["ui_refresh_seconds"],
+        "history_hours": cfg["history_hours"],
+    }
+
+
+def write_json_atomic(path, data):
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+class ConfigStore:
+    """Holds the current configuration and persists changes atomically.
+
+    The file is read at start. Before each save it is checked again: if it was edited
+    while the panel was running, those edits are read back first, so a save (for example
+    of a display preference) does not silently undo them.
+    """
+
+    def __init__(self, path, demo=False):
+        self.path = path
+        self.demo = demo
+        self._lock = threading.Lock()
+        self._sig = None
+        data, parsed = self._read()
+        if not parsed:
+            self._set_aside()
+        self._cfg = self._from_data(data)
+        if data is None or self._cfg != data:
+            self._save()
+        else:
+            self._sig = self._file_sig()
+
+    def _from_data(self, data):
+        cfg = from_file_data(data)
+        if self.demo and not cfg["workspace"]:
+            cfg.update(DEMO_DEFAULTS)
+        return cfg
+
+    def _file_sig(self):
+        try:
+            st = os.stat(self.path)
+        except OSError:
+            return None
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+    def _read(self):
+        """``(data, parsed)``: the file contents, or None when missing or unreadable.
+
+        ``parsed`` is False only when the file exists but does not hold a JSON object.
+        """
+        try:
+            with open(self.path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            return None, True
+        except ValueError as e:
+            log.warning("config is not valid JSON: %s", e)
+            return None, False
+        except OSError as e:
+            log.warning("config unreadable, using defaults: %s", e)
+            return None, True
+        if not isinstance(data, dict):
+            log.warning("config is not a JSON object")
+            return None, False
+        return data, True
+
+    def _set_aside(self):
+        """Keep a config file that cannot be parsed instead of overwriting it with defaults."""
+        bad = self.path + ".invalid"
+        try:
+            os.replace(self.path, bad)
+            log.warning("config could not be parsed; moved it to %s and started with defaults", bad)
+        except OSError as e:
+            log.warning("cannot move the invalid config aside: %s", e)
+
+    def _reload_if_changed(self):
+        sig = self._file_sig()
+        if sig is None or sig == self._sig:
+            return
+        data, parsed = self._read()
+        if not parsed:
+            raise ConfigError("config.json 在面板运行时被改过，但内容不是合法的 JSON 对象。"
+                              "请先修正它，再保存设置。")
+        if data is None:
+            return
+        log.info("config was edited outside the panel; reading it back before saving")
+        self._cfg = self._from_data(data)
+        self._sig = sig
+
+    def _save(self):
+        try:
+            write_json_atomic(self.path, self._cfg)
+        except OSError as e:
+            log.warning("cannot write config: %s", e)
+            return
+        self._sig = self._file_sig()
+
+    def get(self):
+        with self._lock:
+            return copy.deepcopy(self._cfg)
+
+    def update(self, patch, from_api=False):
+        """Validate and apply a partial update; returns the new config."""
+        with self._lock:
+            self._reload_if_changed()
+            new = apply_patch(self._cfg, patch, from_api)
+            if new != self._cfg:
+                self._cfg = new
+                self._save()
+            return copy.deepcopy(self._cfg)

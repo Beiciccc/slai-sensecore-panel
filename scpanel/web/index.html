@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="scpanel-token" content="">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<title>SLAI 算力面板</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <img src="/favicon.svg" alt="" width="22" height="22">
+    <span class="brand-name">SLAI 算力面板</span>
+  </div>
+  <div class="ctx">
+    <span class="ctx-item"><span class="ctx-k">工作空间</span><span class="ctx-v" id="ctx-ws">—</span></span>
+    <span class="ctx-item"><span class="ctx-k">账号</span><span class="ctx-v" id="ctx-user">—</span></span>
+  </div>
+  <div class="spacer"></div>
+  <span class="badge badge-demo" id="demo-badge" hidden>演示数据</span>
+  <button type="button" class="alert-chip" id="alert-chip" hidden></button>
+  <div class="status-wrap">
+    <button type="button" class="status" id="status" aria-haspopup="true" aria-expanded="false" aria-controls="status-pop">
+      <span class="dot" aria-hidden="true"></span><span class="status-text" id="status-text">连接中</span>
+    </button>
+    <div class="popover" id="status-pop" hidden></div>
+  </div>
+  <span class="updated" id="updated">—</span>
+  <button type="button" class="btn" id="btn-refresh">立即刷新</button>
+  <div class="seg seg-sm" id="theme-seg" role="radiogroup" aria-label="主题">
+    <button type="button" role="radio" data-value="auto">跟随系统</button>
+    <button type="button" role="radio" data-value="light">浅色</button>
+    <button type="button" role="radio" data-value="dark">深色</button>
+  </div>
+</header>
+
+<div class="layout">
+  <nav class="sidenav" id="sidenav" aria-label="页面">
+    <a href="#overview" data-tab="overview">总览</a>
+    <a href="#jobs" data-tab="jobs">任务<span class="nav-count" id="nav-jobs"></span></a>
+    <a href="#queue" data-tab="queue">排队分析</a>
+    <a href="#users" data-tab="users">成员<span class="nav-count" id="nav-users"></span></a>
+    <a href="#cci" data-tab="cci">CCI<span class="nav-count" id="nav-cci"></span></a>
+    <a href="#storage" data-tab="storage">存储<span class="nav-count" id="nav-storage"></span></a>
+    <a href="#events" data-tab="events">事件<span class="nav-count nav-unread" id="nav-events"></span></a>
+    <a href="#settings" data-tab="settings">设置</a>
+  </nav>
+
+  <main class="main" id="main">
+    <div class="banner" id="banner" hidden></div>
+
+    <!-- 总览 -->
+    <section class="tab" id="tab-overview" aria-labelledby="h-overview">
+      <h1 class="page-title" id="h-overview">总览</h1>
+      <div class="alerts" id="ov-alerts"></div>
+      <div class="kpi-block">
+        <h2 class="block-title">全空间</h2>
+        <div class="kpis" id="kpi-ws"></div>
+      </div>
+      <div class="kpi-block">
+        <h2 class="block-title">我的</h2>
+        <div class="kpis" id="kpi-mine"></div>
+      </div>
+      <div class="row-2">
+        <div class="card card-wide">
+          <div class="card-head">
+            <h3>运行与排队趋势</h3>
+            <div class="controls">
+              <label class="ctl"><span class="sr-only">范围</span><select id="trend-scope" aria-label="趋势范围"></select></label>
+              <div class="seg seg-sm" id="trend-metric" role="radiogroup" aria-label="指标">
+                <button type="button" role="radio" data-value="g">卡数</button>
+                <button type="button" role="radio" data-value="j">任务数</button>
+              </div>
+              <div class="seg seg-sm" id="trend-range" role="radiogroup" aria-label="时间范围">
+                <button type="button" role="radio" data-value="1">1 小时</button>
+                <button type="button" role="radio" data-value="6">6 小时</button>
+                <button type="button" role="radio" data-value="24">24 小时</button>
+                <button type="button" role="radio" data-value="168">7 天</button>
+              </div>
+            </div>
+          </div>
+          <div class="chart" id="trend-chart"></div>
+          <p class="note" id="trend-note"></p>
+          <details class="tableview"><summary>查看数据表</summary><div id="trend-table"></div></details>
+        </div>
+        <div class="card">
+          <div class="card-head"><h3>各集群卡数</h3></div>
+          <div class="chart" id="cluster-bars"></div>
+          <p class="note">点击一行查看该集群的任务。</p>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <h3>集群明细</h3>
+          <span class="hint">排队统计取近 6 小时开跑的任务；“1 卡闲时预计”是近 6 小时开跑的 1 卡闲时任务排队中位数，样本少于 3 个时不估计。</span>
+        </div>
+        <p class="note partial-note" id="cluster-partial" hidden></p>
+        <div id="cluster-table"></div>
+      </div>
+    </section>
+
+    <!-- 任务 -->
+    <section class="tab" id="tab-jobs" aria-labelledby="h-jobs" hidden>
+      <h1 class="page-title" id="h-jobs">任务</h1>
+      <div class="filters" id="job-filters">
+        <label class="chk"><input type="checkbox" id="jf-mine" aria-label="只看我的任务"> 只看我的</label>
+        <label class="ctl">集群 <select id="jf-cluster" aria-label="按集群筛选"></select></label>
+        <label class="ctl">阶段 <select id="jf-phase" aria-label="按阶段筛选"></select></label>
+        <label class="ctl">资源类型
+          <select id="jf-quota" aria-label="按资源类型筛选">
+            <option value="">全部</option>
+            <option value="SPOT">闲时</option>
+            <option value="RESERVED">标准</option>
+          </select>
+        </label>
+        <label class="ctl ctl-grow"><span class="sr-only">关键词</span><input type="search" id="jf-q" aria-label="搜索任务" placeholder="搜索名称、成员、规格、镜像" autocomplete="off"></label>
+        <button type="button" class="btn-link" id="jf-clear">清除筛选</button>
+      </div>
+      <div class="card">
+        <div class="card-head"><h3>活跃任务 <span class="count" id="jobs-active-count"></span></h3><span class="hint">点击一行查看详情与 worker</span></div>
+        <div id="jobs-active"></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h3>近期结束 <span class="count" id="jobs-recent-count"></span></h3><span class="hint" id="jobs-recent-hint"></span></div>
+        <p class="note partial-note" id="jobs-recent-partial" hidden></p>
+        <div id="jobs-recent"></div>
+      </div>
+    </section>
+
+    <!-- 排队分析 -->
+    <section class="tab" id="tab-queue" aria-labelledby="h-queue" hidden>
+      <h1 class="page-title" id="h-queue">排队分析</h1>
+      <div class="filters">
+        <span class="ctl-label">统计窗口</span>
+        <div class="seg seg-sm" id="q-hours" role="radiogroup" aria-label="统计窗口">
+          <button type="button" role="radio" data-value="6">6 小时</button>
+          <button type="button" role="radio" data-value="24">24 小时</button>
+          <button type="button" role="radio" data-value="72">3 天</button>
+          <button type="button" role="radio" data-value="168">7 天</button>
+        </div>
+        <span class="ctl-label">资源类型</span>
+        <div class="seg seg-sm" id="q-quota" role="radiogroup" aria-label="资源类型">
+          <button type="button" role="radio" data-value="ALL">全部</button>
+          <button type="button" role="radio" data-value="SPOT">闲时</button>
+          <button type="button" role="radio" data-value="RESERVED">标准</button>
+        </div>
+      </div>
+      <p class="note partial-note" id="q-partial" hidden></p>
+      <div class="card conclusion" id="q-conclusion"></div>
+      <div class="multiples" id="q-clusters"></div>
+      <div class="card">
+        <div class="card-head"><h3>按小时的排队中位数</h3><span class="hint">按开跑时间所在的小时统计，全部资源类型；纵轴单位：分钟</span></div>
+        <div class="chart" id="q-trend"></div>
+        <details class="tableview"><summary>查看数据表</summary><div id="q-trend-table"></div></details>
+      </div>
+    </section>
+
+    <!-- 成员 -->
+    <section class="tab" id="tab-users" aria-labelledby="h-users" hidden>
+      <h1 class="page-title" id="h-users">成员</h1>
+      <p class="note" id="users-note"></p>
+      <p class="note partial-note" id="users-partial" hidden></p>
+      <div class="row-2 row-even">
+        <div class="card">
+          <div class="card-head"><h3>当前卡数（运行 + 排队）</h3></div>
+          <div class="chart" id="users-now"></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h3>近 24 小时 GPU 时</h3></div>
+          <div class="chart" id="users-hours"></div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h3>成员明细</h3><span class="hint">点击一行查看该成员的任务</span></div>
+        <div id="users-table"></div>
+      </div>
+    </section>
+
+    <!-- CCI -->
+    <section class="tab" id="tab-cci" aria-labelledby="h-cci" hidden>
+      <h1 class="page-title" id="h-cci">CCI 应用</h1>
+      <div class="kpis" id="cci-kpis"></div>
+      <div class="row-2 row-even">
+        <div class="card"><div class="card-head"><h3>按状态</h3></div><div class="chart" id="cci-by-state"></div></div>
+        <div class="card"><div class="card-head"><h3>按集群</h3></div><div class="chart" id="cci-by-cluster"></div></div>
+      </div>
+      <div class="filters">
+        <label class="chk"><input type="checkbox" id="cf-mine" aria-label="只看我的应用"> 只看我的</label>
+        <label class="ctl">状态 <select id="cf-state" aria-label="按状态筛选"></select></label>
+        <label class="ctl">集群 <select id="cf-cluster" aria-label="按集群筛选"></select></label>
+        <label class="ctl ctl-grow"><span class="sr-only">关键词</span><input type="search" id="cf-q" aria-label="搜索应用" placeholder="搜索名称、创建者、规格" autocomplete="off"></label>
+      </div>
+      <div class="card">
+        <div class="card-head"><h3>应用列表 <span class="count" id="cci-count"></span></h3></div>
+        <div id="cci-table"></div>
+      </div>
+    </section>
+
+    <!-- 存储 -->
+    <section class="tab" id="tab-storage" aria-labelledby="h-storage" hidden>
+      <h1 class="page-title" id="h-storage">AFS 存储</h1>
+      <div class="card" id="afs-main"></div>
+      <div class="card">
+        <div class="card-head"><h3>用量趋势（近 7 天）</h3><span class="hint">sco 返回的用量精度约 0.1 TB，曲线呈台阶状属正常</span></div>
+        <div class="chart" id="afs-trend"></div>
+        <p class="note" id="afs-note"></p>
+        <details class="tableview"><summary>查看数据表</summary><div id="afs-table"></div></details>
+      </div>
+    </section>
+
+    <!-- 事件 -->
+    <section class="tab" id="tab-events" aria-labelledby="h-events" hidden>
+      <h1 class="page-title" id="h-events">事件</h1>
+      <div class="filters">
+        <span class="ctl-label">级别</span>
+        <div class="seg seg-sm" id="ev-level" role="radiogroup" aria-label="级别">
+          <button type="button" role="radio" data-value="">全部</button>
+          <button type="button" role="radio" data-value="info">信息</button>
+          <button type="button" role="radio" data-value="warn">警告</button>
+          <button type="button" role="radio" data-value="error">错误</button>
+        </div>
+        <label class="ctl">类型 <select id="ev-kind" aria-label="按事件类型筛选"></select></label>
+      </div>
+      <div class="card">
+        <ol class="events" id="event-list"></ol>
+      </div>
+    </section>
+
+    <!-- 设置 -->
+    <section class="tab" id="tab-settings" aria-labelledby="h-settings" hidden>
+      <h1 class="page-title" id="h-settings">设置</h1>
+      <form class="card settings-form" id="cfg-form" novalidate>
+        <div class="form-msg" id="cfg-msg" role="alert" hidden></div>
+        <div id="cfg-fields"></div>
+        <div class="form-actions">
+          <button type="submit" class="btn btn-primary" id="cfg-save">保存设置</button>
+          <button type="button" class="btn" id="cfg-revert">放弃修改</button>
+          <span class="note" id="cfg-dirty"></span>
+        </div>
+      </form>
+      <div class="row-2 row-even">
+        <div class="card">
+          <div class="card-head"><h3>环境自检</h3><button type="button" class="btn" id="btn-doctor">运行自检</button></div>
+          <p class="note">依次检查：找到 sco、sco 版本、能列出工作空间任务、能看到我的账号、CCI 与 AFS 可读、数据目录可写。只做只读调用。</p>
+          <div id="doctor-result"></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h3>系统通知</h3><button type="button" class="btn" id="btn-notify-test">发送测试通知</button></div>
+          <p class="note">通知只针对你自己的任务和资源。没有弹出时，请在系统设置里允许“脚本编辑器”或本应用发送通知。</p>
+          <div id="notify-result"></div>
+        </div>
+      </div>
+      <div class="row-2 row-even">
+        <div class="card">
+          <div class="card-head"><h3>导出数据</h3></div>
+          <p class="note">导出当前快照里的数据，不含任何启动脚本或环境变量。</p>
+          <div class="export-grid" id="export-links"></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h3>关于</h3></div>
+          <div id="about"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div class="backdrop" id="drawer-backdrop" hidden></div>
+<aside class="drawer" id="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title" hidden>
+  <div class="drawer-head">
+    <div class="drawer-titles">
+      <h2 id="drawer-title">任务详情</h2>
+      <div class="drawer-sub" id="drawer-sub"></div>
+    </div>
+    <button type="button" class="icon-btn" id="drawer-close" aria-label="关闭">×</button>
+  </div>
+  <div class="drawer-body" id="drawer-body"></div>
+</aside>
+
+<div class="modal-backdrop" id="wizard" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="wiz-title">
+    <h2 id="wiz-title">欢迎使用 SLAI 算力面板</h2>
+    <ol class="steps" id="wiz-steps">
+      <li data-step="1">准备</li>
+      <li data-step="2">填写工作空间</li>
+      <li data-step="3">检查</li>
+    </ol>
+    <div class="modal-body" id="wiz-body"></div>
+    <div class="modal-actions" id="wiz-actions"></div>
+  </div>
+</div>
+
+<div class="toasts" id="toasts" aria-live="polite"></div>
+<script src="/static/charts.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,64 @@
++------------------------------+----------------------------+----------------+------------------+-----------+------------+--------------+-------------+----------+
+|         Display Name         |    Cluster Display Name    | Instance Count |  Instance Spec   |   Zone    |  Creator   | Create Time  |    State    | Priority |
+|            (Name)            |       (Cluster Name)       | (Ready/Total)  |                  |           |            |              |             |          |
++------------------------------+----------------------------+----------------+------------------+-----------+------------+--------------+-------------+----------+
+| app-3b9a                     | debug_cluster_a            | 0/1            | 0XN6lS-80GB(GPU: | cn-demo-1 | L900000001 | 2026-12-07 1 | SUSPENDED   | NORMAL   |
+| (app-3b9a7312)               | (debug-cluster-a)          |                | 0, vCPU:2, Memor |           |            | 7:15:09.8489 |             |          |
+|                              |                            |                | y:8GiB)          |           |            | 18 +0000 GMT |             |          |
+| app-f594                     | debug_cluster_a            | 0/1            | 1XN6lS-80GB(GPU: | cn-demo-1 | L900000001 | 2026-12-07 1 | SUSPENDED   | NORMAL   |
+| (app-f594e44c)               | (debug-cluster-a)          |                | 1, vCPU:8, Memor |           |            | 6:47:21.6781 |             |          |
+|                              |                            |                | y:128GiB)        |           |            | 46 +0000 GMT |             |          |
+| app-195c                     | debug_mig_cluster_a        | 0/1            | 1Xn6lv-3g-40g-40 | cn-demo-1 | L900000002 | 2026-12-07 1 | PROGRESSING | NORMAL   |
+| (app-195cb8ff)               | (debug-mig-cluster-a)      |                | GB(GPU:1, vCPU:8 |           |            | 1:05:51.0093 |             |          |
+|                              |                            |                | , Memory:128GiB) |           |            | 29 +0000 GMT |             |          |
+| app-ef67                     | gpu_cluster_a              | 0/1            | 1XN6lS-80GB(GPU: | cn-demo-1 | L900000003 | 2026-12-07 0 | SUSPENDED   | NORMAL   |
+| (app-ef67d1f4)               | (gpu-cluster-a)            |                | 1, vCPU:8, Memor |           |            | 9:59:12.2808 |             |          |
+|                              |                            |                | y:128GiB)        |           |            | 22 +0000 GMT |             |          |
+| gpu-dev-d829                 | debug_mig_cluster_a        | 0/1            | 1Xn6lv-3g-40g-40 | cn-demo-1 | L900000004 | 2026-12-07 0 | SUSPENDED   | NORMAL   |
+| (app-d829feff)               | (debug-mig-cluster-a)      |                | GB(GPU:1, vCPU:8 |           |            | 9:11:01.8814 |             |          |
+|                              |                            |                | , Memory:128GiB) |           |            | 85 +0000 GMT |             |          |
+| app-26ae                     | debug_cluster_a            | 1/1            | 0XN6lS-80GB(GPU: | cn-demo-1 | L900000004 | 2026-12-07 0 | RUNNING     | NORMAL   |
+| (app-26aeef12)               | (debug-cluster-a)          |                | 0, vCPU:2, Memor |           |            | 9:06:39.0522 |             |          |
+|                              |                            |                | y:8GiB)          |           |            | 75 +0000 GMT |             |          |
+| app-c36b                     | debug_cluster_a            | 0/1            | 0XN6lS-80GB(GPU: | cn-demo-1 | L900000005 | 2026-12-07 0 | SUSPENDED   | NORMAL   |
+| (app-c36b6b67)               | (debug-cluster-a)          |                | 0, vCPU:2, Memor |           |            | 6:09:50.3821 |             |          |
+|                              |                            |                | y:8GiB)          |           |            | 56 +0000 GMT |             |          |
+| gpu-dev-7d18                 | debug_cluster_a            | 0/1            | 1XN6lS-80GB(GPU: | cn-demo-1 | L900000005 | 2026-12-07 0 | SUSPENDED   | NORMAL   |
+| (app-7d1826ec)               | (debug-cluster-a)          |                | 1, vCPU:8, Memor |           |            | 6:00:01.2685 |             |          |
+|                              |                            |                | y:128GiB)        |           |            | 9 +0000 GMT  |             |          |
+| gpu-dev-7381                 | gpu_cluster_b              | 0/1            | 1XN6lS-80GB(GPU: | cn-demo-1 | L900000006 | 2026-12-07 0 | SUSPENDED   | NORMAL   |
+| (app-7381002c)               | (gpu-cluster-b)            |                | 1, vCPU:22, Memo |           |            | 5:10:29.2179 |             |          |
+|                              |                            |                | ry:230GiB)       |           |            | 95 +0000 GMT |             |          |
+| app-fc6e                     | debug_mig_cluster_a        | 0/1            | 1Xn6lv-3g-40g-40 | cn-demo-1 | L900000007 | 2026-12-07 0 | SUSPENDED   | NORMAL   |
+| (app-fc6ec4b3)               | (debug-mig-cluster-a)      |                | GB(GPU:1, vCPU:8 |           |            | 3:45:25.4992 |             |          |
+|                              |                            |                | , Memory:128GiB) |           |            | 95 +0000 GMT |             |          |
+| app-6f4b                     | gpu_cluster_a              | 0/1            | 1XN6lS-80GB(GPU: | cn-demo-1 | L900000008 | 2026-12-07 0 | SUSPENDED   | NORMAL   |
+| (app-6f4bafa1)               | (gpu-cluster-a)            |                | 1, vCPU:8, Memor |           |            | 3:25:32.7078 |             |          |
+|                              |                            |                | y:128GiB)        |           |            | 81 +0000 GMT |             |          |
+| app-c918                     | debug_cluster_a            | 1/1            | 0XN6lS-80GB(GPU: | cn-demo-1 | L900000009 | 2026-12-07 0 | RUNNING     | NORMAL   |
+| (app-c918b121)               | (debug-cluster-a)          |                | 0, vCPU:2, Memor |           |            | 2:41:02.6884 |             |          |
+|                              |                            |                | y:8GiB)          |           |            | 55 +0000 GMT |             |          |
+| gpu-dev-2746                 | debug_mig_cluster_a        | 0/1            | 1Xn6lv-3g-40g-40 | cn-demo-1 | L900000010 | 2026-12-06 1 | SUSPENDED   | NORMAL   |
+| (app-2746b37a)               | (debug-mig-cluster-a)      |                | GB(GPU:1, vCPU:4 |           |            | 5:14:47.1175 |             |          |
+|                              |                            |                | , Memory:64GiB)  |           |            | 41 +0000 GMT |             |          |
+| app-2b21                     | debug_cluster_a            | 0/1            | 0XN6lS-80GB(GPU: | cn-demo-1 | L900000010 | 2026-12-06 1 | SUSPENDED   | NORMAL   |
+| (app-2b214957)               | (debug-cluster-a)          |                | 0, vCPU:2, Memor |           |            | 5:12:58.9384 |             |          |
+|                              |                            |                | y:8GiB)          |           |            | 95 +0000 GMT |             |          |
+| app-a68f                     | debug_mig_cluster_a        | 0/1            | 1Xn6lv-3g-40g-40 | cn-demo-1 | L900000011 | 2026-12-06 1 | SUSPENDED   | NORMAL   |
+| (app-a68f4d56)               | (debug-mig-cluster-a)      |                | GB(GPU:1, vCPU:2 |           |            | 4:29:32.7076 |             |          |
+|                              |                            |                | , Memory:32GiB)  |           |            | 52 +0000 GMT |             |          |
+| app-9a59                     | gpu_cluster_a              | 0/1            | 1XN6lS-80GB(GPU: | cn-demo-1 | L900000012 | 2026-12-06 0 | SUSPENDED   | NORMAL   |
+| (app-9a591b7b)               | (gpu-cluster-a)            |                | 1, vCPU:8, Memor |           |            | 7:29:53.6899 |             |          |
+|                              |                            |                | y:128GiB)        |           |            | 39 +0000 GMT |             |          |
+| app-98bc                     | debug_mig_cluster_a        | 0/1            | 1Xn6lv-3g-40g-40 | cn-demo-1 | L900000013 | 2026-12-05 0 | SUSPENDED   | NORMAL   |
+| (app-98bcc34e)               | (debug-mig-cluster-a)      |                | GB(GPU:1, vCPU:4 |           |            | 9:37:21.1897 |             |          |
+|                              |                            |                | , Memory:64GiB)  |           |            | 09 +0000 GMT |             |          |
+| app-79de                     | gpu_cluster_a              | 0/1            | 1XN6lS-80GB(GPU: | cn-demo-1 | L900000012 | 2026-12-05 0 | SUSPENDED   | NORMAL   |
+| (app-79dedd81)               | (gpu-cluster-a)            |                | 1, vCPU:8, Memor |           |            | 6:10:12.9215 |             |          |
+|                              |                            |                | y:128GiB)        |           |            | 22 +0000 GMT |             |          |
+| app-038a                     | debug_mig_cluster_a        | 0/1            | 1Xn6lv-3g-40g-40 | cn-demo-1 | L900000014 | 2026-12-04 1 | SUSPENDED   | NORMAL   |
+| (app-038a63ee)               | (debug-mig-cluster-a)      |                | GB(GPU:1, vCPU:8 |           |            | 1:16:16.7680 |             |          |
+|                              |                            |                | , Memory:128GiB) |           |            | 48 +0000 GMT |             |          |
+| app-6a26                     | debug_cluster_a            | 0/1            | 0XN6lS-80GB(GPU: | cn-demo-1 | L900000015 | 2026-12-04 1 | SUSPENDED   | NORMAL   |
+| (app-6a265b70)               | (debug-cluster-a)          |                | 0, vCPU:2, Memor |           |            | 1:15:47.7774 |             |          |
+|                              |                            |                | y:8GiB)          |           |            | 31 +0000 GMT |             |          |

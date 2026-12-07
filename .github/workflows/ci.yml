@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Unit tests (Python ${{ matrix.python-version }}, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 3.9 is the oldest supported version (the python3 of the Xcode Command Line
+          # Tools). setup-python has no 3.9 build for newer Ubuntu images, so pin the image.
+          - python-version: "3.9"
+            os: ubuntu-24.04
+          - python-version: "3.12"
+            os: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Demo snapshot smoke test
+        env:
+          SCPANEL_HOME: ${{ runner.temp }}/scpanel-home
+        run: |
+          python -m scpanel version
+          python -m scpanel snapshot --demo > "$RUNNER_TEMP/snapshot.txt"
+          python -m scpanel snapshot --demo --json > "$RUNNER_TEMP/snapshot.json"
+          python -c "import json, sys; s = json.load(open(sys.argv[1])); assert s['demo'] and not s['setup_required'] and s['jobs']" "$RUNNER_TEMP/snapshot.json"
+
+      - name: Check front-end syntax
+        run: |
+          node --check scpanel/web/app.js
+          node --check scpanel/web/charts.js
+
+  macos-app:
+    name: macOS app bundle
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unit tests with the system python3
+        # The app runs its backend with /usr/bin/python3 from the Command Line Tools.
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          /usr/bin/python3 --version
+          /usr/bin/python3 -m unittest discover -s tests
+
+      - name: Build (ad-hoc signature, no secrets)
+        run: macos/build.sh
+
+      - name: Check the bundle
+        run: |
+          APP="dist/SLAI Panel.app"
+          test -d "$APP"
+          test -x "$APP/Contents/MacOS/SLAIPanel"
+          test -f "$APP/Contents/Resources/AppIcon.icns"
+          test -f "$APP/Contents/Resources/backend/scpanel/__main__.py"
+          test -f "$APP/Contents/Resources/backend/scpanel/web/index.html"
+          plutil -lint "$APP/Contents/Info.plist"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")" = "io.github.beiciccc.scpanel"
+          lipo -info "$APP/Contents/MacOS/SLAIPanel"
+          codesign --verify --deep --strict "$APP"
+          if find "$APP" -name __pycache__ | grep -q .; then echo "unexpected __pycache__ in bundle"; exit 1; fi

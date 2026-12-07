@@ -1,0 +1,2 @@
+  ID                                    DIR PATH     FILE QUANTITY QUOTA  USED FILE QUANTITY  CAPACITY QUOTA  USED CAPACITY  RUNNING STATE  
+  11111111-2222-4333-8444-555555555555  /L900000001  0                    3579443             2.2 TB          1.6 TB         setting        

@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Build output
+dist/
+build/
+
+# Local data (the panel keeps its database outside the repository; these guard against copies)
+*.db
+*.db-wal
+*.db-shm
+
+# macOS and exFAT metadata
+.DS_Store
+._*
+
+# Personal scratch space
+scratch/

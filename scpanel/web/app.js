@@ -1,0 +1,2990 @@
+/* SLAI 算力面板：页面逻辑。
+ *
+ * 数据只来自本机后端（同源 /api/*）。所有来自数据的文字都用 textContent 写入。
+ */
+(function () {
+  'use strict';
+
+  // =================================================================== token
+
+  /* The API token goes in the X-SCPanel-Token header. The backend only puts it into the
+   * page when the request for the page itself carried it, so it is kept in localStorage
+   * (per origin, which includes the port) for reloads that only have the cookie. */
+  var TOKEN_KEY = 'scpanel_token';
+
+  function storedToken() {
+    try { return window.localStorage.getItem(TOKEN_KEY) || ''; } catch (e) { return ''; }
+  }
+
+  function readToken() {
+    var meta = document.querySelector('meta[name="scpanel-token"]');
+    var fromMeta = meta ? meta.getAttribute('content') || '' : '';
+    var url = new URL(window.location.href);
+    var fromUrl = url.searchParams.get('t') || '';
+    var stored = storedToken();
+    // A filled meta tag means the backend accepted this load's token. With an empty tag a
+    // ?t= in the address was not accepted, so the stored token is the better guess.
+    var t = fromMeta || stored || fromUrl;
+    if (t && t !== stored) {
+      try { window.localStorage.setItem(TOKEN_KEY, t); } catch (e) { /* storage may be unavailable */ }
+    }
+    if (url.searchParams.has('t')) {
+      // Keep the token out of the address bar and history.
+      url.searchParams.delete('t');
+      window.history.replaceState(null, '', url.pathname + url.search + url.hash);
+    }
+    return t;
+  }
+
+  var TOKEN = readToken();
+
+  // =================================================================== utils
+
+  function $(id) { return document.getElementById(id); }
+
+  function add(parent, c) {
+    if (c === null || c === undefined || c === false) return;
+    if (Array.isArray(c)) { c.forEach(function (x) { add(parent, x); }); return; }
+    if (typeof c === 'string' || typeof c === 'number') parent.appendChild(document.createTextNode(String(c)));
+    else parent.appendChild(c);
+  }
+
+  function el(tag, attrs) {
+    var e = document.createElement(tag);
+    if (attrs) {
+      Object.keys(attrs).forEach(function (k) {
+        var v = attrs[k];
+        if (v === null || v === undefined || v === false) return;
+        if (k === 'class') e.className = v;
+        else if (k === 'text') e.textContent = String(v);
+        else if (k === 'style') Object.keys(v).forEach(function (p) { e.style.setProperty(p, v[p]); });
+        else if (k.slice(0, 2) === 'on' && typeof v === 'function') e.addEventListener(k.slice(2), v);
+        else e.setAttribute(k, v === true ? '' : String(v));
+      });
+    }
+    for (var i = 2; i < arguments.length; i++) add(e, arguments[i]);
+    return e;
+  }
+
+  function clear(node) { while (node.firstChild) node.removeChild(node.firstChild); }
+
+  function fill(node) {
+    clear(node);
+    for (var i = 1; i < arguments.length; i++) add(node, arguments[i]);
+    return node;
+  }
+
+  function isNum(v) { return typeof v === 'number' && isFinite(v); }
+  function pad2(n) { return n < 10 ? '0' + n : String(n); }
+  function nowSec() { return Date.now() / 1000; }
+
+  function fmtNum(v, digits) {
+    if (!isNum(v)) return '—';
+    var d = digits || 0;
+    var r = Math.pow(10, d);
+    return (Math.round(v * r) / r).toLocaleString('zh-CN', { maximumFractionDigits: d });
+  }
+  function fmtInt(v) { return fmtNum(v, 0); }
+  function fmtGpu(v) { return isNum(v) ? fmtNum(v, v % 1 ? 1 : 0) + ' 卡' : '—'; }
+  function fmtJob(v) { return isNum(v) ? fmtNum(v, v % 1 ? 1 : 0) + ' 个' : '—'; }
+
+  function minParts(m) {
+    if (!isNum(m)) return ['—', ''];
+    if (m < 1) return ['<1', '分钟'];
+    if (m < 60) return [String(Math.round(m)), '分钟'];
+    if (m < 48 * 60) {
+      var h = m / 60;
+      return [String(h < 10 ? Math.round(h * 10) / 10 : Math.round(h)), '小时'];
+    }
+    return [String(Math.round(m / 144) / 10), '天'];
+  }
+  function fmtMin(m) { var p = minParts(m); return p[1] ? p[0] + ' ' + p[1] : p[0]; }
+  function fmtSec(s) { return isNum(s) ? fmtMin(s / 60) : '—'; }
+
+  function fmtBytes(b) {
+    if (!isNum(b)) return '—';
+    var units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+    var i = 0, v = b;
+    while (Math.abs(v) >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+    return (Math.round(v * 10) / 10) + ' ' + units[i];
+  }
+
+  var TB = Math.pow(1024, 4);
+
+  /* AFS sizes come from sco in steps of 0.1 TB; derived values get no finer precision. */
+  function fmtCoarseBytes(b, scale) {
+    if (!isNum(b)) return '—';
+    if (!(scale >= TB)) return fmtBytes(b);
+    var tb = Math.round(b / TB * 10) / 10;
+    if (tb === 0 && b > 0) return '不到 0.1 TB';
+    return tb.toFixed(1) + ' TB';
+  }
+
+  function fmtTime(t) {
+    if (!isNum(t)) return '—';
+    var d = new Date(t * 1000);
+    return pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+  }
+  function fmtTimeFull(t) {
+    if (!isNum(t)) return '—';
+    var d = new Date(t * 1000);
+    return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' +
+      pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
+  }
+  function fmtClock(t) {
+    if (!isNum(t)) return '—';
+    var d = new Date(t * 1000);
+    return pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+  }
+  function fmtAgo(t) {
+    if (!isNum(t)) return '—';
+    var s = Math.max(0, nowSec() - t);
+    if (s < 5) return '刚刚';
+    if (s < 60) return Math.floor(s) + ' 秒前';
+    if (s < 3600) return Math.floor(s / 60) + ' 分钟前';
+    if (s < 86400) return Math.floor(s / 3600) + ' 小时前';
+    return Math.floor(s / 86400) + ' 天前';
+  }
+
+  function toast(msg, isError) {
+    var t = el('div', { 'class': 'toast' + (isError ? ' is-error' : ''), role: isError ? 'alert' : 'status' }, msg);
+    $('toasts').appendChild(t);
+    setTimeout(function () { if (t.parentNode) t.parentNode.removeChild(t); }, isError ? 7000 : 4000);
+  }
+
+  // ================================================================ labels
+
+  var PHASES = {
+    running: { label: '运行中' },
+    queued: { label: '排队中' },
+    starting: { label: '启动中' },
+    recovering: { label: '恢复中' },
+    stopping: { label: '停止中' },
+    succeeded: { label: '已完成', icon: '✓' },
+    failed: { label: '失败', icon: '✕' },
+    stopped: { label: '已停止', icon: '■' },
+    deleted: { label: '已删除', icon: '–' },
+    unknown: { label: '未知' }
+  };
+  var PHASE_ORDER = ['running', 'starting', 'recovering', 'stopping', 'queued', 'succeeded', 'failed', 'stopped', 'deleted', 'unknown'];
+  var QUOTA = { SPOT: '闲时', RESERVED: '标准', UNKNOWN: '未知' };
+  var CCI_STATES = { RUNNING: '运行中', SUSPENDED: '已暂停', PROGRESSING: '处理中', PENDING: '等待中', FAILED: '失败', STOPPED: '已停止' };
+  var LEVELS = { info: '信息', warn: '警告', error: '错误' };
+  var KINDS = {
+    job_running: '任务开跑', job_finished: '任务完成', job_failed: '任务失败', job_stopped: '任务停止',
+    queue_long: '排队过久', afs_high: '存储将满', reserved_idle: '标准卡空闲', source_error: '数据源出错',
+    source_recovered: '数据源恢复', afs_detected: '识别存储卷', notify_test: '测试通知'
+  };
+  var SOURCES = { jobs_active: '活跃任务', jobs_recent: '新任务', cci: 'CCI 应用', afs: 'AFS 存储' };
+  var ERROR_KINDS = {
+    not_found: '未找到', too_large: '返回数据过大', rate_limited: '请求过于频繁', auth: '认证失败',
+    timeout: '超时', not_installed: '找不到 sco', server: '服务端错误', forbidden_command: '命令被拦截'
+  };
+  var WORKER_PHASES = { running: '运行中', pending: '等待中', succeeded: '已完成', failed: '失败', unknown: '未知' };
+
+  function workerPhase(p) {
+    if (!p) return '—';
+    return WORKER_PHASES[String(p).toLowerCase()] || p;
+  }
+
+  function phasePill(phase) {
+    var p = PHASES[phase] || PHASES.unknown;
+    return el('span', { 'class': 'pill ph-' + (PHASES[phase] ? phase : 'unknown') },
+      p.icon ? el('span', { 'class': 'st-ico', 'aria-hidden': 'true' }, p.icon) : null, p.label);
+  }
+
+  /* level: good | info | warn | serious | error | neutral */
+  function stIcon(level, srText) {
+    var glyph = { good: '✓', info: 'i', warn: '!', serious: '!', error: '✕', neutral: '·' }[level] || '·';
+    var cls = { good: 'st-good', info: 'st-info', warn: 'st-warn', serious: 'st-serious', error: 'st-error' }[level] || 'st-neutral';
+    return el('span', { 'class': 'st ' + cls },
+      el('span', { 'class': 'st-ico', 'aria-hidden': 'true' }, glyph),
+      srText ? el('span', { 'class': 'sr-only' }, srText) : null);
+  }
+
+  function meTag() { return el('span', { 'class': 'tag tag-me' }, '我'); }
+  function quotaText(q) { return QUOTA[q] || q || '—'; }
+  function clusterLabel(name, display) { return display || name || '—'; }
+
+  function gpuText(j) {
+    if (j.gpus > 0) return j.gpus + ' 卡';
+    if (j.mig > 0) return 'MIG ×' + j.mig;
+    return '0 卡';
+  }
+
+  // =================================================================== API
+
+  // Generic English messages from the HTTP layer of the backend.
+  var HTTP_ERRORS = {
+    'not found': '接口不存在',
+    'forbidden host': '访问地址不被允许',
+    'forbidden origin': '请求来源不被允许',
+    'request too large': '请求太大',
+    'bad Content-Length': '请求格式不正确',
+    'invalid job name': '任务名不合法'
+  };
+
+  function httpErrorText(status, data) {
+    var msg = data && typeof data.error === 'string' ? data.error : '';
+    if (status === 401 || (status === 403 && /token/i.test(msg))) return '会话已过期';
+    if (HTTP_ERRORS[msg]) return HTTP_ERRORS[msg];
+    if (status >= 500 && (!msg || msg === 'internal error')) return '后端出错（HTTP ' + status + '）';
+    return msg || '请求失败（HTTP ' + status + '）';
+  }
+
+  function isAuthFailure(status, data) {
+    var msg = data && typeof data.error === 'string' ? data.error : '';
+    return status === 401 || (status === 403 && msg !== 'forbidden host' && msg !== 'forbidden origin');
+  }
+
+  function api(path, opts) {
+    opts = opts || {};
+    var method = opts.method || 'GET';
+    var sent = TOKEN;
+    var headers = { 'Accept': 'application/json' };
+    if (sent) headers['X-SCPanel-Token'] = sent;
+    var init = { method: method, headers: headers, credentials: 'same-origin', cache: 'no-store' };
+    if (opts.body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+      init.body = JSON.stringify(opts.body);
+    }
+    return fetch(path, init).then(function (r) {
+      return r.text().then(function (txt) {
+        var data = null;
+        try { data = txt ? JSON.parse(txt) : null; } catch (e) { data = null; }
+        if (isAuthFailure(r.status, data)) {
+          // Another tab may have stored the token of a restarted backend; try that once.
+          var fresh = storedToken();
+          if (!opts.retried && fresh && fresh !== sent) {
+            TOKEN = fresh;
+            return api(path, { method: opts.method, body: opts.body, retried: true });
+          }
+          if (method === 'GET') { if (r.status === 401) S.authLost = true; }
+          else S.tokenStale = true;
+          renderBanner();
+        }
+        if (!r.ok) {
+          var err = new Error(httpErrorText(r.status, data));
+          err.status = r.status;
+          err.data = data;
+          throw err;
+        }
+        if (method === 'GET') S.authLost = false;
+        else if (S.tokenStale) { S.tokenStale = false; renderBanner(); }
+        return data;
+      });
+    }, function () {
+      var err = new Error('连不上本机后端');
+      err.network = true;
+      throw err;
+    });
+  }
+
+  // =========================================================== preferences
+
+  /* UI preferences are saved in the backend's config.json ("ui"), because the macOS app
+   * gets a new port and fresh web storage on every launch. localStorage only caches them
+   * so the first paint already uses them. */
+  var UI_CACHE_KEY = 'scpanel.ui';
+
+  function readUiCache() {
+    try {
+      var v = JSON.parse(window.localStorage.getItem(UI_CACHE_KEY) || '{}');
+      return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+    } catch (e) { return {}; }
+  }
+
+  /* The backend writes the saved theme into <html data-theme> when it serves the page, so
+   * the first paint is right even with empty web storage. Like config.ui once it arrives,
+   * it wins over the local cache. */
+  function servedTheme() {
+    var t = document.documentElement.getAttribute('data-theme');
+    return t === 'auto' || t === 'light' || t === 'dark' ? t : null;
+  }
+
+  // touched: keys changed on this page, which win over the backend's copy when it arrives.
+  var prefs = { ui: readUiCache(), touched: {}, timer: null, saving: false, again: false, loaded: false };
+  if (servedTheme()) prefs.ui.theme = servedTheme();
+
+  function pref(key, dflt) {
+    var v = prefs.ui[key];
+    return v === undefined || v === null ? dflt : v;
+  }
+
+  function writeUiCache() {
+    try { window.localStorage.setItem(UI_CACHE_KEY, JSON.stringify(prefs.ui)); } catch (e) { /* ignore */ }
+  }
+
+  function setPref(key, value) {
+    // The backend keeps strings up to 64 characters; longer ones stay for this page only.
+    if (typeof value === 'string' && value.length > 64) return;
+    if (prefs.ui[key] === value) return;
+    prefs.ui[key] = value;
+    prefs.touched[key] = true;
+    writeUiCache();
+    clearTimeout(prefs.timer);
+    prefs.timer = setTimeout(savePrefs, 800);
+  }
+
+  function savePrefs() {
+    // The whole object is sent, so wait until the backend's copy has been merged in.
+    if (!prefs.loaded) { prefs.timer = setTimeout(savePrefs, 800); return; }
+    prefs.timer = null;
+    if (prefs.saving) { prefs.again = true; return; }
+    prefs.saving = true;
+    var body = {};
+    Object.keys(prefs.ui).forEach(function (k) { body[k] = prefs.ui[k]; });
+    api('/api/config', { method: 'POST', body: { ui: body } }).then(function (cfg) {
+      if (S.config && cfg && cfg.ui) S.config.ui = cfg.ui;
+    }, function () {
+      // Not fatal: the preference still applies on this page and stays in the local cache.
+    }).then(function () {
+      prefs.saving = false;
+      if (prefs.again) { prefs.again = false; savePrefs(); }
+    });
+  }
+
+  function oneOf(v, allowed, dflt) { return allowed.indexOf(v) >= 0 ? v : dflt; }
+
+  function themePref() {
+    var t = pref('theme', 'auto');
+    return t === 'system' ? 'auto' : oneOf(t, ['auto', 'light', 'dark'], 'auto');
+  }
+
+  function uiFromPrefs() {
+    var scope = pref('trend_scope', 'ws');
+    return {
+      trendScope: typeof scope === 'string' && scope ? scope : 'ws',
+      trendMetric: oneOf(pref('trend_metric'), ['g', 'j'], 'g'),
+      trendRange: oneOf(pref('trend_range'), [1, 6, 24, 168], 24),
+      qHours: oneOf(pref('queue_hours'), [6, 24, 72, 168], 24),
+      qQuota: oneOf(pref('queue_quota'), ['ALL', 'SPOT', 'RESERVED'], 'ALL')
+    };
+  }
+
+  /* Called once with config.ui from the backend. */
+  function applyServerPrefs(ui) {
+    if (prefs.loaded) return;
+    prefs.loaded = true;
+    if (!ui || typeof ui !== 'object' || Array.isArray(ui)) return;
+    if (!Object.keys(ui).length) {
+      // Nothing saved on this backend yet: start from what this browser remembers.
+      if (Object.keys(prefs.ui).length && !prefs.timer) prefs.timer = setTimeout(savePrefs, 800);
+      return;
+    }
+    var local = prefs.ui;
+    prefs.ui = {};
+    Object.keys(ui).forEach(function (k) { prefs.ui[k] = ui[k]; });
+    // Changes made in the first moments, before this answer arrived, are kept.
+    Object.keys(prefs.touched).forEach(function (k) { prefs.ui[k] = local[k]; });
+    if (isNum(local.last_seen_event) && !(isNum(ui.last_seen_event) && ui.last_seen_event >= local.last_seen_event)) {
+      prefs.ui.last_seen_event = local.last_seen_event;
+    }
+    writeUiCache();
+    syncUiFromPrefs();
+  }
+
+  function syncUiFromPrefs() {
+    var u = uiFromPrefs();
+    var rangeChanged = u.trendRange !== S.ui.trendRange;
+    var hoursChanged = u.qHours !== S.ui.qHours;
+    S.ui.trendScope = u.trendScope;
+    S.ui.trendScopeWanted = u.trendScope;
+    S.ui.trendMetric = u.trendMetric;
+    S.ui.trendRange = u.trendRange;
+    S.ui.qHours = u.qHours;
+    S.ui.qQuota = u.qQuota;
+    applyTheme(themePref(), false);
+    setSeg($('trend-metric'), S.ui.trendMetric);
+    setSeg($('trend-range'), S.ui.trendRange);
+    setSeg($('q-hours'), S.ui.qHours);
+    setSeg($('q-quota'), S.ui.qQuota);
+    var seen = pref('last_seen_event', null);
+    if (isNum(seen)) S.lastSeenEvent = seen;
+    if (rangeChanged && S.tab === 'overview') loadHistory(true);
+    if (hoursChanged && S.tab === 'queue') loadWaits(true);
+    renderTab();
+    renderUnread();
+  }
+
+  // ================================================================= state
+
+  var INITIAL_UI = uiFromPrefs();
+
+  var S = {
+    snap: null,
+    renderedAt: null,
+    connErr: null,
+    authLost: false,
+    tokenStale: false,
+    tab: 'overview',
+    config: null,
+    about: null,
+    history: null, historyAt: 0, historyLoading: false,
+    spark: null, sparkAt: 0,
+    waits: null, waitsAt: 0, waitsLoading: false,
+    afsHist: null, afsHistAt: 0,
+    events: {},
+    eventsLoaded: false,
+    lastSeenEvent: isNum(pref('last_seen_event')) ? pref('last_seen_event') : null,
+    refreshing: false,
+    snapTimer: null,
+    ui: {
+      trendScope: INITIAL_UI.trendScope,
+      trendScopeWanted: INITIAL_UI.trendScope,
+      trendMetric: INITIAL_UI.trendMetric,
+      trendRange: INITIAL_UI.trendRange,
+      qHours: INITIAL_UI.qHours,
+      qQuota: INITIAL_UI.qQuota,
+      evLevel: '',
+      evKind: ''
+    },
+    jf: { mine: false, cluster: '', phase: '', quota: '', q: '' },
+    cf: { mine: false, state: '', cluster: '', q: '' },
+    wizard: { open: false, step: 1, dismissed: false }
+  };
+  try { S.wizard.dismissed = window.sessionStorage.getItem('scpanel.wizardDismissed') === '1'; } catch (e) { /* ignore */ }
+
+  // ============================================================ segmented
+
+  function setSeg(seg, value) {
+    var btns = seg.querySelectorAll('button[data-value]');
+    btns.forEach(function (b) {
+      var on = b.getAttribute('data-value') === String(value);
+      b.setAttribute('aria-checked', on ? 'true' : 'false');
+      b.setAttribute('tabindex', on ? '0' : '-1');
+    });
+  }
+
+  function bindSeg(seg, onChange) {
+    seg.addEventListener('click', function (e) {
+      var b = e.target.closest('button[data-value]');
+      if (!b || !seg.contains(b)) return;
+      setSeg(seg, b.getAttribute('data-value'));
+      onChange(b.getAttribute('data-value'));
+    });
+    seg.addEventListener('keydown', function (e) {
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      var btns = Array.prototype.slice.call(seg.querySelectorAll('button[data-value]'));
+      var i = btns.indexOf(document.activeElement);
+      if (i < 0) return;
+      e.preventDefault();
+      var n = btns[(i + (e.key === 'ArrowLeft' ? btns.length - 1 : 1)) % btns.length];
+      n.focus();
+      n.click();
+    });
+  }
+
+  // ================================================================ theme
+
+  function applyTheme(theme, save) {
+    theme = oneOf(theme, ['auto', 'light', 'dark'], 'auto');
+    if (save) setPref('theme', theme);
+    if (theme === 'auto') document.documentElement.removeAttribute('data-theme');
+    else document.documentElement.setAttribute('data-theme', theme);
+    setSeg($('theme-seg'), theme);
+  }
+
+  // ================================================================= tabs
+
+  var TABS = ['overview', 'jobs', 'queue', 'users', 'cci', 'storage', 'events', 'settings'];
+  var TAB_TITLES = {
+    overview: '总览', jobs: '任务', queue: '排队分析', users: '成员', cci: 'CCI', storage: '存储', events: '事件', settings: '设置'
+  };
+
+  function showTab(name) {
+    if (TABS.indexOf(name) < 0) name = 'overview';
+    var changed = S.tab !== name;
+    S.tab = name;
+    if (changed) window.scrollTo(0, 0);
+    TABS.forEach(function (t) { $('tab-' + t).hidden = t !== name; });
+    document.querySelectorAll('#sidenav a').forEach(function (a) {
+      if (a.getAttribute('data-tab') === name) a.setAttribute('aria-current', 'page');
+      else a.removeAttribute('aria-current');
+    });
+    document.title = TAB_TITLES[name] + ' · SLAI 算力面板';
+    Charts.hideTip();
+    renderTab();
+    loadForTab(false);
+  }
+
+  function goTab(name) {
+    if (window.location.hash !== '#' + name) window.location.hash = name;
+    else showTab(name);
+  }
+
+  function renderTab() {
+    var t = S.tab;
+    if (t === 'settings') { renderSettings(); return; }
+    if (t === 'events') { renderEvents(); return; }
+    if (!S.snap) return;
+    if (t === 'overview') renderOverview();
+    else if (t === 'jobs') renderJobs();
+    else if (t === 'queue') renderQueue();
+    else if (t === 'users') renderUsers();
+    else if (t === 'cci') renderCci();
+    else if (t === 'storage') renderStorage();
+  }
+
+  function loadForTab(force) {
+    var t = S.tab;
+    if (t === 'overview') { loadHistory(force); loadSpark(force); }
+    else if (t === 'queue') loadWaits(force);
+    else if (t === 'storage') loadAfsHistory(force);
+    else if (t === 'events') loadEvents();
+    else if (t === 'settings') { loadConfig(true); loadAbout(); }
+  }
+
+  // ============================================================== header
+
+  function computeStatus() {
+    if (S.authLost) return { state: 'auth', text: '会话过期' };
+    if (S.connErr) return S.connErr.network ? { state: 'down', text: '后端无响应' } : { state: 'down', text: '后端出错' };
+    var snap = S.snap;
+    if (!snap) return { state: 'loading', text: '连接中' };
+    if (snap.setup_required) return { state: 'setup', text: '未设置' };
+    var src = snap.sources.jobs_active;
+    if (src.ok === false && (src.updated_at === null || (src.fails || 0) >= 3 ||
+        src.error_kind === 'auth' || src.error_kind === 'not_installed')) {
+      return { state: 'error', text: '出错' };
+    }
+    if (src.ok === null || src.ok === undefined) return { state: 'pending', text: '首次采集中' };
+    var stale = Object.keys(snap.sources).some(function (k) { return snap.sources[k].stale; });
+    if (src.ok !== true || stale) return { state: 'stale', text: '数据过期' };
+    var bf = backfill();
+    if (bf && !bf.done) return bf.error ? { state: 'stale', text: '回填失败' } : { state: 'pending', text: '回填中' };
+    return { state: 'ok', text: '实时' };
+  }
+
+  // ------------------------------------------------------------ backfill
+
+  function backfill() {
+    var src = S.snap && S.snap.sources ? S.snap.sources.jobs_recent : null;
+    return src && src.backfill ? src.backfill : null;
+  }
+
+  /* Why figures over the last ``hours`` hours may be incomplete; null when they are not. */
+  function partialText(hours) {
+    var src = S.snap && S.snap.sources ? S.snap.sources.jobs_recent : null;
+    // Before the first collection the overview says so on its own.
+    if (!src || S.snap.setup_required || !fetched('jobs_active')) return null;
+    var bf = src.backfill;
+    if (bf && !bf.done) {
+      if (bf.error) return '历史回填失败，数字还不完整（5 分钟后重试）';
+      return '历史回填中（已取 ' + (bf.pages || 0) + ' 页），数字还不完整';
+    }
+    if (isNum(src.coverage_from) && isNum(hours) && nowSec() - hours * 3600 < src.coverage_from - 600) {
+      return '本机只有 ' + fmtTime(src.coverage_from) + ' 之后提交的任务记录，数字可能偏小';
+    }
+    return null;
+  }
+
+  function partialNode(text) {
+    return text ? el('span', { 'class': 'partial' }, stIcon('info', '提示'), text) : null;
+  }
+
+  /* Fill a note element with the partial-data hint, or hide it. */
+  function setPartialNote(node, text) {
+    node.hidden = !text;
+    if (text) fill(node, partialNode(text));
+    else clear(node);
+  }
+
+  function backfillText(bf) {
+    if (!bf) return '—';
+    if (bf.done) return '已完成（' + (bf.pages || 0) + ' 页，' + (bf.jobs || 0) + ' 个任务）';
+    if (bf.error) return '回填失败：' + bf.error + '（5 分钟后重试）';
+    return '进行中（已取 ' + (bf.pages || 0) + ' 页，' + (bf.jobs || 0) + ' 个任务）';
+  }
+
+  function renderHeader() {
+    var snap = S.snap;
+    var cfg = snap ? snap.config : null;
+    $('ctx-ws').textContent = cfg ? (cfg.workspace || '未设置') : '—';
+    $('ctx-user').textContent = cfg ? (cfg.user_name || '未设置') : '—';
+    $('demo-badge').hidden = !(snap && snap.demo);
+
+    var st = computeStatus();
+    var btn = $('status');
+    btn.setAttribute('data-state', st.state);
+    $('status-text').textContent = st.text;
+    btn.setAttribute('aria-label', '数据状态：' + st.text + '（点击查看各数据源）');
+
+    var chip = $('alert-chip');
+    var alerts = snap ? snap.alerts || [] : [];
+    if (alerts.length) {
+      var hasErr = alerts.some(function (a) { return a.level === 'error'; });
+      chip.hidden = false;
+      chip.className = 'alert-chip' + (hasErr ? ' is-error' : '');
+      fill(chip, stIcon(hasErr ? 'error' : 'warn'), alerts.length + ' 条告警');
+    } else {
+      chip.hidden = true;
+    }
+
+    if (snap && !snap.setup_required) {
+      var ws = snap.summary.ws;
+      $('nav-jobs').textContent = isNum(snap.sources.jobs_active.updated_at) ? String((snap.jobs || []).length) : '';
+      $('nav-users').textContent = ws.active_users ? String(ws.active_users) : '';
+      var cci = snap.summary.cci;
+      $('nav-cci').textContent = cci.apps ? cci.running + '/' + cci.apps : '';
+      $('nav-storage').textContent = snap.afs && isNum(snap.afs.used_pct) ? Math.round(snap.afs.used_pct) + '%' : '';
+    } else {
+      ['nav-jobs', 'nav-users', 'nav-cci', 'nav-storage'].forEach(function (id) { $(id).textContent = ''; });
+    }
+    renderUnread();
+    if (!$('status-pop').hidden) renderStatusPop();
+    renderBanner();
+    tick();
+  }
+
+  function tick() {
+    var u = $('updated');
+    var snap = S.snap;
+    if (!snap || snap.setup_required) { u.textContent = ''; u.removeAttribute('title'); return; }
+    var t = snap.sources.jobs_active.updated_at;
+    u.textContent = isNum(t) ? '更新于 ' + fmtAgo(t) : '尚未取到数据';
+    if (isNum(t)) u.title = '活跃任务最近一次成功获取：' + fmtTimeFull(t);
+  }
+
+  var EXPIRED = '会话已过期，请从菜单栏或终端给出的链接重新打开。';
+
+  function renderBanner() {
+    var b = $('banner');
+    if (S.authLost) {
+      b.hidden = false;
+      b.className = 'banner';
+      fill(b, el('strong', null, EXPIRED), '后端可能已经重启，下面显示的是最后一次获取到的数据。');
+      return;
+    }
+    if (S.connErr) {
+      b.hidden = false;
+      b.className = 'banner';
+      var head = S.connErr.network ? '连接不上本机后端。' : S.connErr.message + '。';
+      fill(b, el('strong', null, head), '下面显示的是最后一次获取到的数据，面板会自动重试。');
+      return;
+    }
+    if (S.tokenStale) {
+      b.hidden = false;
+      b.className = 'banner is-warn';
+      fill(b, el('strong', null, EXPIRED), '页面仍会自动更新，但暂时不能保存设置或手动刷新。');
+      return;
+    }
+    b.hidden = true;
+  }
+
+  function renderStatusPop() {
+    var pop = $('status-pop');
+    var snap = S.snap;
+    clear(pop);
+    pop.appendChild(el('h4', null, '数据源'));
+    if (!snap) { pop.appendChild(el('div', { 'class': 'muted' }, '还没有拿到快照。')); return; }
+    if (snap.setup_required) {
+      pop.appendChild(el('div', { 'class': 'muted' }, '还没有设置工作空间，采集器暂停中。'));
+      return;
+    }
+    var ul = el('ul', { 'class': 'src-list' });
+    Object.keys(SOURCES).forEach(function (k) {
+      var s = snap.sources[k];
+      if (!s) return;
+      var level, state;
+      if (s.enabled === false) { level = 'neutral'; state = '未启用'; }
+      else if (s.ok === true && !s.stale) { level = 'good'; state = '正常'; }
+      else if (s.ok === true && s.stale) { level = 'warn'; state = '过期'; }
+      else if (s.ok === false) { level = 'error'; state = '失败'; }
+      else { level = 'neutral'; state = '等待中'; }
+      var meta = [];
+      if (isNum(s.updated_at)) meta.push(fmtAgo(s.updated_at));
+      if (isNum(s.latency_ms)) meta.push(s.latency_ms + ' ms');
+      if (isNum(s.count)) meta.push(s.count + ' 条');
+      var li = el('li', null,
+        stIcon(level, state),
+        el('span', null, el('strong', null, SOURCES[k]), ' ', el('span', { 'class': 'muted' }, state)),
+        el('span', { 'class': 'muted small num' }, meta.join(' · ')));
+      if (s.ok === false && s.error) {
+        li.appendChild(el('div', { 'class': 'src-err' },
+          (ERROR_KINDS[s.error_kind] || s.error_kind || '错误') + (s.fails ? '（连续 ' + s.fails + ' 轮）' : '') + '：' + s.error));
+      }
+      if (k === 'jobs_recent' && s.backfill && !s.backfill.done) {
+        li.appendChild(el('div', { 'class': 'src-err' }, s.backfill.error
+          ? '回填失败：' + s.backfill.error + '（5 分钟后重试）'
+          : '正在回填历史任务：已取 ' + (s.backfill.pages || 0) + ' 页、' + (s.backfill.jobs || 0) + ' 个任务'));
+      }
+      ul.appendChild(li);
+    });
+    pop.appendChild(ul);
+    var c = snap.collector || {};
+    var notes = [];
+    if (isNum(c.cycle_ms)) notes.push('上一轮采集耗时 ' + (c.cycle_ms / 1000).toFixed(1) + ' 秒');
+    if (isNum(snap.config.poll_seconds)) notes.push('每 ' + snap.config.poll_seconds + ' 秒一轮');
+    if (snap.demo) notes.push('演示模式，数据为模拟生成');
+    if (notes.length) pop.appendChild(el('p', { 'class': 'note' }, notes.join('；') + '。'));
+  }
+
+  function toggleStatusPop(force) {
+    var pop = $('status-pop');
+    var open = force !== undefined ? force : pop.hidden;
+    pop.hidden = !open;
+    $('status').setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (open) renderStatusPop();
+  }
+
+  function doRefresh() {
+    if (S.refreshing) return;
+    var btn = $('btn-refresh');
+    var before = S.snap && S.snap.collector ? S.snap.collector.last_cycle_at : null;
+    var started = Date.now();
+    S.refreshing = true;
+    btn.disabled = true;
+    btn.textContent = '刷新中…';
+    function finish() {
+      S.refreshing = false;
+      btn.disabled = false;
+      btn.textContent = '立即刷新';
+      loadForTab(true);
+      if (S.tab !== 'overview') loadSpark(true);
+    }
+    api('/api/refresh', { method: 'POST' }).then(function () {
+      (function poll() {
+        loadSnapshot(true).then(function () {
+          var now = S.snap && S.snap.collector ? S.snap.collector.last_cycle_at : null;
+          if ((now && now !== before) || Date.now() - started > 45000 || S.connErr) { finish(); return; }
+          setTimeout(poll, 1000);
+        });
+      })();
+    }, function (e) {
+      toast('刷新失败：' + e.message, true);
+      finish();
+    });
+  }
+
+  // ========================================================= data table
+
+  function DataTable(host, o) {
+    this.host = host;
+    this.o = o;
+    this.sortKey = o.sortKey || null;
+    this.sortDir = o.sortDir || 'desc';
+    this.page = 0;
+    this.pageSize = o.pageSize || 0;
+    this.rows = [];
+  }
+
+  // True while a periodic snapshot refresh is re-rendering the current tab.
+  var backgroundRender = false;
+
+  function selectionInside(node) {
+    var sel = window.getSelection ? window.getSelection() : null;
+    if (!sel || sel.isCollapsed || !sel.rangeCount) return false;
+    return node.contains(sel.anchorNode) || node.contains(sel.focusNode);
+  }
+
+  DataTable.prototype.update = function (rows) {
+    this.rows = rows || [];
+    // Rebuilding would drop text the user is selecting; the next refresh catches up.
+    if (backgroundRender && selectionInside(this.host)) return;
+    this.render();
+  };
+
+  DataTable.prototype.rowKey = function (r) {
+    var k = this.o.rowKey ? this.o.rowKey(r) : (r.name || r.user);
+    return k === null || k === undefined ? '' : String(k);
+  };
+
+  /* Remember which control inside ``host`` has keyboard focus, so a rebuild can restore it. */
+  function tableFocus(host) {
+    var a = document.activeElement;
+    if (!a || a === document.body || !host.contains(a)) return null;
+    if (a.matches('tr[data-key]')) {
+      return { row: a.getAttribute('data-key'), index: Array.prototype.indexOf.call(a.parentNode.children, a) };
+    }
+    var th = a.closest('th[data-col]');
+    if (th) return { col: th.getAttribute('data-col') };
+    if (a.hasAttribute('data-pager')) return { pager: a.getAttribute('data-pager') };
+    return null;
+  }
+
+  function restoreTableFocus(host, memo) {
+    if (!memo) return;
+    var target = null, i;
+    if (memo.row !== undefined) {
+      var rows = host.querySelectorAll('tbody tr[data-key]');
+      for (i = 0; i < rows.length && !target; i++) if (rows[i].getAttribute('data-key') === memo.row) target = rows[i];
+      if (!target && rows.length) target = rows[Math.min(memo.index, rows.length - 1)];
+    } else if (memo.col) {
+      var ths = host.querySelectorAll('th[data-col]');
+      for (i = 0; i < ths.length && !target; i++) if (ths[i].getAttribute('data-col') === memo.col) target = ths[i].querySelector('button');
+    } else if (memo.pager) {
+      var btns = host.querySelectorAll('[data-pager]');
+      for (i = 0; i < btns.length; i++) {
+        if (btns[i].disabled) continue;
+        if (!target || btns[i].getAttribute('data-pager') === memo.pager) target = btns[i];
+      }
+    }
+    if (target) target.focus({ preventScroll: true });
+  }
+
+  /* A visible table row for ``key`` (used to return focus after the drawer closes). */
+  function findRow(key) {
+    var rows = document.querySelectorAll('tr[data-key][tabindex]');
+    for (var i = 0; i < rows.length; i++) {
+      if (rows[i].getAttribute('data-key') === key && rows[i].offsetParent !== null) return rows[i];
+    }
+    return null;
+  }
+
+  DataTable.prototype.column = function (key) {
+    for (var i = 0; i < this.o.columns.length; i++) if (this.o.columns[i].key === key) return this.o.columns[i];
+    return null;
+  };
+
+  DataTable.prototype.sorted = function () {
+    var rows = this.rows.slice();
+    var col = this.sortKey ? this.column(this.sortKey) : null;
+    if (!col) return rows;
+    var get = col.sort || function (r) { return r[col.key]; };
+    var dir = this.sortDir === 'asc' ? 1 : -1;
+    rows.sort(function (a, b) {
+      var x = get(a), y = get(b);
+      var xn = x === null || x === undefined || x === '', yn = y === null || y === undefined || y === '';
+      if (xn && yn) return 0;
+      if (xn) return 1;
+      if (yn) return -1;
+      if (typeof x === 'string' || typeof y === 'string') return String(x).localeCompare(String(y), 'zh-CN') * dir;
+      return (x - y) * dir;
+    });
+    return rows;
+  };
+
+  DataTable.prototype.render = function () {
+    var self = this, o = this.o, host = this.host;
+    var focus = tableFocus(host);
+    clear(host);
+    var rows = this.sorted();
+    if (!rows.length) {
+      Charts.empty(host, o.emptyTitle || '没有符合条件的记录', o.emptyText);
+      return;
+    }
+    var pages = this.pageSize ? Math.ceil(rows.length / this.pageSize) : 1;
+    if (this.page >= pages) this.page = pages - 1;
+    if (this.page < 0) this.page = 0;
+    var shown = this.pageSize ? rows.slice(this.page * this.pageSize, (this.page + 1) * this.pageSize) : rows;
+
+    var table = el('table', { 'class': 'data' });
+    var hr = el('tr');
+    o.columns.forEach(function (c) {
+      var th = el('th', { scope: 'col', 'class': c.num ? 'num' : null, title: c.title || null, 'data-col': c.key });
+      if (c.sortable === false) {
+        th.textContent = c.label;
+      } else {
+        var active = self.sortKey === c.key;
+        if (active) th.setAttribute('aria-sort', self.sortDir === 'asc' ? 'ascending' : 'descending');
+        th.appendChild(el('button', {
+          type: 'button', 'class': 'th-btn',
+          onclick: function () {
+            if (self.sortKey === c.key) self.sortDir = self.sortDir === 'asc' ? 'desc' : 'asc';
+            else { self.sortKey = c.key; self.sortDir = c.firstDir || (c.num ? 'desc' : 'asc'); }
+            self.page = 0;
+            self.render();
+          }
+        }, c.label, el('span', { 'class': 'sort-ind', 'aria-hidden': 'true' }, active ? (self.sortDir === 'asc' ? '▲' : '▼') : '')));
+      }
+      hr.appendChild(th);
+    });
+    table.appendChild(el('thead', null, hr));
+    var tbody = el('tbody');
+    shown.forEach(function (r) {
+      var cls = [];
+      if (o.onRow) cls.push('clickable');
+      if (o.isMine && o.isMine(r)) cls.push('is-mine');
+      var tr = el('tr', { 'class': cls.join(' ') || null, 'data-key': self.rowKey(r) });
+      if (o.onRow) {
+        tr.setAttribute('tabindex', '0');
+        tr.addEventListener('click', function () { o.onRow(r); });
+        tr.addEventListener('keydown', function (e) {
+          if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); o.onRow(r); }
+        });
+      }
+      o.columns.forEach(function (c) {
+        var v = c.render ? c.render(r) : r[c.key];
+        tr.appendChild(el('td', { 'class': c.num ? 'num' : null }, v === null || v === undefined || v === '' ? '—' : v));
+      });
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    host.appendChild(el('div', { 'class': 'table-wrap' }, table));
+
+    if (pages > 1 || o.showTotal) {
+      var pager = el('div', { 'class': 'pager' }, el('span', null, '共 ' + rows.length + ' 条'));
+      if (pages > 1) {
+        pager.appendChild(el('button', {
+          type: 'button', 'class': 'btn', 'data-pager': 'prev', disabled: this.page === 0 ? true : null,
+          onclick: function () { self.page--; self.render(); }
+        }, '上一页'));
+        pager.appendChild(el('span', { 'class': 'num' }, '第 ' + (this.page + 1) + ' / ' + pages + ' 页'));
+        pager.appendChild(el('button', {
+          type: 'button', 'class': 'btn', 'data-pager': 'next', disabled: this.page >= pages - 1 ? true : null,
+          onclick: function () { self.page++; self.render(); }
+        }, '下一页'));
+      }
+      host.appendChild(pager);
+    }
+    restoreTableFocus(host, focus);
+  };
+
+  function cellName(main, sub, mine) {
+    return [
+      el('span', { 'class': 'cell-main', title: main }, main, mine ? [' ', meTag()] : null),
+      sub && sub !== main ? el('span', { 'class': 'cell-sub', title: sub }, sub) : null
+    ];
+  }
+
+  function syncSelect(select, options, current) {
+    // Rebuild a <select> only when its options change, keeping the current value.
+    var sig = JSON.stringify(options);
+    if (select.__sig !== sig) {
+      clear(select);
+      options.forEach(function (op) { select.appendChild(el('option', { value: op[0] }, op[1])); });
+      select.__sig = sig;
+    }
+    var values = options.map(function (op) { return op[0]; });
+    select.value = values.indexOf(current) >= 0 ? current : values[0];
+    return select.value;
+  }
+
+  // ============================================================= overview
+
+  function kpiTile(o) {
+    var box = el('div', { 'class': 'kpi' + (o.partial ? ' is-partial' : ''), title: o.title || null });
+    box.appendChild(el('div', { 'class': 'kpi-label' },
+      o.key ? el('span', { 'class': 'kpi-key', style: { background: o.key }, 'aria-hidden': 'true' }) : null, o.label));
+    box.appendChild(el('div', { 'class': 'kpi-value' }, o.value, o.unit ? el('span', { 'class': 'kpi-unit' }, o.unit) : null));
+    (o.sub || []).forEach(function (s) { if (s) box.appendChild(el('div', { 'class': 'kpi-sub' }, s)); });
+    if (o.spark && o.spark.length > 1) {
+      var sp = el('div', { 'class': 'kpi-spark', title: '近 6 小时' });
+      box.appendChild(sp);
+      Charts.spark(sp, o.spark, { color: o.key || 'var(--s1)' });
+    }
+    if (o.ring) {
+      var rg = el('div', { 'class': 'kpi-ring' });
+      box.appendChild(rg);
+      Charts.ring(rg, o.ring);
+    }
+    return box;
+  }
+
+  function joinSep(parts) {
+    var out = [];
+    parts.filter(function (p) { return p !== null && p !== undefined && p !== ''; }).forEach(function (p, i) {
+      if (i) out.push(el('span', { 'class': 'sep', 'aria-hidden': 'true' }, '·'));
+      out.push(p);
+    });
+    return out;
+  }
+
+  function sparkValues(path) {
+    if (!S.spark || !S.spark.points || S.spark.points.length < 2) return null;
+    var pts = S.spark.points;
+    var n = 24;
+    var t1 = nowSec(), t0 = t1 - 6 * 3600;
+    var buckets = [];
+    for (var i = 0; i < n; i++) buckets.push([]);
+    pts.forEach(function (p) {
+      var k = Math.floor((p.t - t0) / (t1 - t0) * n);
+      if (k >= 0 && k < n) {
+        var v = path(p);
+        if (isNum(v)) buckets[k].push(v);
+      }
+    });
+    return buckets.map(function (b) { return b.length ? b.reduce(function (a, x) { return a + x; }, 0) / b.length : null; });
+  }
+
+  function renderAlerts(host, alerts) {
+    clear(host);
+    alerts = (alerts || []).slice();
+    // Errors first; keep the strip short when many jobs trip the same warning.
+    alerts.sort(function (a, b) { return (a.level === 'error' ? 0 : 1) - (b.level === 'error' ? 0 : 1); });
+    var LIMIT = 3;
+    var hidden = S.ui.alertsExpanded ? 0 : Math.max(0, alerts.length - LIMIT);
+    alerts.slice(0, alerts.length - hidden).forEach(function (a) {
+      var action = null;
+      if (a.job) {
+        action = el('button', { type: 'button', 'class': 'btn-link', onclick: function () { openJob(a.job); } }, '查看任务');
+      } else if (a.kind === 'source_error') {
+        action = el('button', { type: 'button', 'class': 'btn-link', onclick: function () { toggleStatusPop(true); } }, '查看数据源');
+      } else if (a.kind === 'afs_high') {
+        action = el('button', { type: 'button', 'class': 'btn-link', onclick: function () { goTab('storage'); } }, '查看存储');
+      } else if (a.kind === 'reserved_idle') {
+        action = el('button', {
+          type: 'button', 'class': 'btn-link',
+          onclick: function () { setJobFilters({ mine: true }); goTab('jobs'); }
+        }, '查看我的任务');
+      }
+      host.appendChild(el('div', { 'class': 'alert lv-' + (a.level === 'error' ? 'error' : 'warn'), role: 'alert' },
+        stIcon(a.level === 'error' ? 'error' : 'warn', LEVELS[a.level] || ''),
+        el('div', null, el('div', { 'class': 'alert-title' }, a.title), a.body ? el('div', { 'class': 'alert-body' }, a.body) : null),
+        action));
+    });
+    if (alerts.length > LIMIT) {
+      host.appendChild(el('div', null, el('button', {
+        type: 'button', 'class': 'btn-link',
+        onclick: function () { S.ui.alertsExpanded = !S.ui.alertsExpanded; renderAlerts(host, S.snap ? S.snap.alerts : []); }
+      }, S.ui.alertsExpanded ? '收起' : '还有 ' + hidden + ' 条告警，展开')));
+    }
+  }
+
+  function setupCallout(host) {
+    clear(host);
+    var box = el('div', { 'class': 'card' });
+    Charts.empty(box, '还没有设置工作空间', '填写工作空间名称和你的账号名后，面板就会开始采集数据。');
+    box.appendChild(el('div', { style: { 'text-align': 'center', 'margin-bottom': '10px' } },
+      el('button', { type: 'button', 'class': 'btn btn-primary', onclick: function () { openWizard(true); } }, '打开设置向导')));
+    host.appendChild(box);
+  }
+
+  function renderOverview() {
+    var snap = S.snap;
+    var alertsHost = $('ov-alerts');
+    if (snap.setup_required) {
+      setupCallout(alertsHost);
+      clear($('kpi-ws'));
+      clear($('kpi-mine'));
+      clear($('cluster-bars'));
+      clear($('trend-chart'));
+      clusterTable().update([]);
+      return;
+    }
+    renderAlerts(alertsHost, snap.alerts);
+    if (snap.sources.jobs_active.ok === null) {
+      alertsHost.appendChild(el('div', { 'class': 'alert' }, stIcon('info'),
+        el('div', null, el('div', { 'class': 'alert-title' }, '正在进行首次采集'),
+          el('div', { 'class': 'alert-body' }, '第一次通常需要十几秒；历史任务会在后台继续回填。'))));
+    }
+    renderKpis();
+    renderClusterBars();
+    clusterTable().update(snap.clusters || []);
+    setPartialNote($('cluster-partial'), partialText(6));
+    renderTrendScope();
+    renderTrend();
+  }
+
+  /* Whether a source has delivered data at least once. */
+  function fetched(name) {
+    var s = S.snap && S.snap.sources ? S.snap.sources[name] : null;
+    return !!s && isNum(s.updated_at);
+  }
+
+  function waitingText(name) {
+    var s = S.snap.sources[name] || {};
+    return s.ok === false ? '还没取到数据（获取失败）' : '等待首次采集';
+  }
+
+  function cciSummaryText(cci) {
+    if (fetched('cci')) {
+      return joinSep(['CCI 运行中 ' + fmtInt(cci.running) + ' / ' + fmtInt(cci.apps) + ' 个应用',
+        cci.running_gpus ? '占 ' + fmtGpu(cci.running_gpus) : null]);
+    }
+    return (S.snap.sources.cci || {}).ok === false ? 'CCI 获取失败' : 'CCI 还没取到';
+  }
+
+  function renderKpis() {
+    var snap = S.snap;
+    var ws = snap.summary.ws, mine = snap.summary.mine, cci = snap.summary.cci;
+    var have = fetched('jobs_active');
+    var wait = have ? null : waitingText('jobs_active');
+    function v(x) { return have ? fmtInt(x) : '—'; }
+    fill($('kpi-ws'),
+      kpiTile({
+        label: '运行中', key: 'var(--c-run)', value: v(ws.running_gpus), unit: '卡',
+        sub: [have ? joinSep([fmtJob(ws.running_jobs) + '任务', '闲时 ' + fmtGpu(ws.spot_running_gpus), '标准 ' + fmtGpu(ws.reserved_running_gpus)]) : wait],
+        spark: sparkValues(function (p) { return p.ws && p.ws.rg; })
+      }),
+      kpiTile({
+        label: '排队中', key: 'var(--c-queue)', value: v(ws.queued_gpus), unit: '卡',
+        sub: [have ? joinSep([fmtJob(ws.queued_jobs) + '任务', '闲时 ' + fmtGpu(ws.spot_queued_gpus), '标准 ' + fmtGpu(ws.reserved_queued_gpus)]) : wait],
+        spark: sparkValues(function (p) { return p.ws && p.ws.qg; })
+      }),
+      kpiTile({
+        label: '启动中 / 恢复中', value: v(ws.starting_jobs) + ' / ' + v(ws.recovering_jobs), unit: '个',
+        sub: [!have ? wait : ws.starting_gpus ? '启动中占 ' + fmtGpu(ws.starting_gpus) : '没有任务在启动']
+      }),
+      kpiTile({
+        label: '活跃成员', value: v(ws.active_users), unit: '人',
+        sub: [cciSummaryText(cci)]
+      })
+    );
+
+    var host = $('kpi-mine');
+    if (!snap.config.user_name) {
+      fill(host, el('div', { 'class': 'kpi kpi-hint' },
+        el('div', null, '在设置里填写你的账号名后，这里会显示你自己的运行、排队和标准卡占用。 ',
+          el('button', { type: 'button', 'class': 'btn-link', onclick: function () { goTab('settings'); } }, '去设置'))));
+      return;
+    }
+    mine = mine || {};
+    var quota = mine.reserved_quota_gpus || snap.config.reserved_quota_gpus || 0;
+    var used = mine.reserved_running_gpus || 0;
+    var idle = (snap.alerts || []).filter(function (a) { return a.kind === 'reserved_idle'; })[0];
+    var idleMin = idle && /(\d+)\s*分钟/.exec(idle.body || '');
+    var resSub;
+    if (quota <= 0) resSub = el('span', { 'class': 'muted' }, '未设置标准卡配额');
+    else if (!have) resSub = wait;
+    else if (used < quota) {
+      resSub = el('span', { 'class': 'st' }, stIcon('warn', '警告'),
+        '有 ' + (quota - used) + ' 张标准卡空着' + (idleMin ? '，已 ' + idleMin[1] + ' 分钟' : ''));
+    } else resSub = el('span', { 'class': 'st' }, stIcon('good', '正常'), '标准卡已用满');
+    var partial = have ? partialText(24) : null;
+    fill(host,
+      kpiTile({
+        label: '我在运行', key: 'var(--c-run)', value: v(mine.running_gpus), unit: '卡',
+        sub: [have ? joinSep([fmtJob(mine.running_jobs) + '任务', '闲时 ' + fmtGpu(mine.spot_running_gpus), '标准 ' + fmtGpu(mine.reserved_running_gpus)]) : wait],
+        spark: sparkValues(function (p) { return p.mine && p.mine.rg; })
+      }),
+      kpiTile({
+        label: '我在排队', key: 'var(--c-queue)', value: v(mine.queued_gpus), unit: '卡',
+        sub: [have ? joinSep([fmtJob(mine.queued_jobs) + '任务', mine.starting_jobs ? '启动中 ' + fmtJob(mine.starting_jobs) : null]) : wait],
+        spark: sparkValues(function (p) { return p.mine && p.mine.qg; })
+      }),
+      kpiTile({
+        label: '标准卡占用', value: v(used) + ' / ' + fmtInt(quota), unit: '卡',
+        sub: [resSub],
+        ring: quota > 0 && have ? {
+          value: used, max: quota, size: 46, stroke: 6, color: used >= quota ? 'var(--c-run)' : 'var(--warning)',
+          ariaLabel: '标准卡占用 ' + used + ' / ' + quota
+        } : null
+      }),
+      kpiTile({
+        label: '近 24 小时', value: have ? fmtNum(mine.gpu_hours_24h, 1) : '—', unit: 'GPU 时',
+        partial: !!partial,
+        sub: [
+          have ? joinSep(['完成 ' + fmtInt(mine.finished_24h), '失败 ' + fmtInt(mine.failed_24h) +
+            (mine.maybe_preempted_24h ? '（其中可能被回收 ' + fmtInt(mine.maybe_preempted_24h) + '）' : '')]) : wait,
+          partialNode(partial)
+        ],
+        title: '可能被回收：闲时任务开跑后变为失败，可能是资源被回收，也可能是程序本身出错'
+      })
+    );
+  }
+
+  var QUOTA_SERIES = [
+    { label: '运行 · 闲时', color: 'var(--c-run)' },
+    { label: '运行 · 标准', color: 'var(--c-run-res)' },
+    { label: '排队 · 闲时', color: 'var(--c-queue)' },
+    { label: '排队 · 标准', color: 'var(--c-queue-res)' }
+  ];
+
+  function renderClusterBars() {
+    var rows = (S.snap.clusters || []).map(function (c) {
+      var sp = c.by_quota.SPOT, rs = c.by_quota.RESERVED;
+      return {
+        key: c.name,
+        label: clusterLabel(c.name, c.display_name),
+        sub: c.kind === 'debug' ? '调试集群' : '计算集群',
+        values: [sp.running_gpus, rs.running_gpus, sp.queued_gpus, rs.queued_gpus],
+        tip: [
+          { label: '运行中任务', value: fmtJob(c.running_jobs) },
+          { label: '排队中任务', value: fmtJob(c.queued_jobs) }
+        ]
+      };
+    });
+    Charts.hbars($('cluster-bars'), {
+      series: QUOTA_SERIES, rows: rows,
+      fmt: function (v) { return fmtGpu(v); },
+      totalFmt: function (t) { return fmtGpu(t); },
+      ariaLabel: '各集群运行与排队卡数，按闲时和标准资源拆分',
+      emptyTitle: '还没有集群数据',
+      onClick: function (r) { setJobFilters({ cluster: r.key }); goTab('jobs'); }
+    });
+  }
+
+  var _clusterTable = null;
+  function clusterTable() {
+    if (_clusterTable) return _clusterTable;
+    function q(c, k) { return c.by_quota && c.by_quota[k] ? c.by_quota[k] : {}; }
+    _clusterTable = new DataTable($('cluster-table'), {
+      emptyTitle: '还没有集群数据',
+      onRow: function (c) { setJobFilters({ cluster: c.name }); goTab('jobs'); },
+      columns: [
+        {
+          key: 'name', label: '集群',
+          render: function (c) {
+            return [
+              el('span', { 'class': 'cell-main cl-name' }, clusterLabel(c.name, c.display_name), ' ',
+                el('span', { 'class': 'tag' }, c.kind === 'debug' ? '调试' : '计算')),
+              c.display_name && c.display_name !== c.name ? el('span', { 'class': 'cell-sub' }, c.name) : null
+            ];
+          }
+        },
+        { key: 'running_gpus', label: '运行', num: true, render: function (c) { return fmtGpu(c.running_gpus) + ' / ' + fmtJob(c.running_jobs); } },
+        { key: 'queued_gpus', label: '排队', num: true, render: function (c) { return fmtGpu(c.queued_gpus) + ' / ' + fmtJob(c.queued_jobs); } },
+        {
+          key: 'spot', label: '闲时 运行/排', num: true, title: '闲时（SPOT）资源的运行卡数 / 排队卡数',
+          sort: function (c) { return q(c, 'SPOT').running_gpus; },
+          render: function (c) { return fmtInt(q(c, 'SPOT').running_gpus) + ' / ' + fmtInt(q(c, 'SPOT').queued_gpus) + ' 卡'; }
+        },
+        {
+          key: 'res', label: '标准 运行/排', num: true, title: '标准（RESERVED）资源的运行卡数 / 排队卡数',
+          sort: function (c) { return q(c, 'RESERVED').running_gpus; },
+          render: function (c) { return fmtInt(q(c, 'RESERVED').running_gpus) + ' / ' + fmtInt(q(c, 'RESERVED').queued_gpus) + ' 卡'; }
+        },
+        { key: 'oldest_queue_min', label: '最久排队', num: true, render: function (c) { return fmtMin(c.oldest_queue_min); } },
+        {
+          key: 'wait', label: '6h 排队 P50/P90', num: true, title: '近 6 小时开跑任务的排队时间中位数 / 90 分位',
+          sort: function (c) { return c.wait_recent ? c.wait_recent.p50 : null; },
+          render: function (c) {
+            var w = c.wait_recent || {};
+            if (!w.n) return el('span', { 'class': 'muted' }, '无样本');
+            return [fmtMin(w.p50) + ' / ' + fmtMin(w.p90), el('span', { 'class': 'cell-sub' }, w.n + ' 个样本')];
+          }
+        },
+        {
+          key: 'eta_1gpu_spot_min', label: '1 卡闲时预计', num: true,
+          render: function (c) {
+            if (!isNum(c.eta_1gpu_spot_min)) return el('span', { 'class': 'muted' }, '样本不足');
+            return ['约 ' + fmtMin(c.eta_1gpu_spot_min), isNum(c.eta_samples) ? el('span', { 'class': 'cell-sub' }, c.eta_samples + ' 个样本') : null];
+          }
+        },
+        { key: 'started_1h', label: '1h 开跑/结束', num: true, title: '近 1 小时开跑的任务数 / 结束的任务数', render: function (c) { return fmtInt(c.started_1h) + ' / ' + fmtInt(c.finished_1h); } },
+        {
+          key: 'failed_spot_1h', label: '1h 闲时失败', num: true,
+          title: '近 1 小时失败的闲时任务；下方小字是开跑后 15 分钟内就失败的个数（可能是被回收，也可能是程序出错）',
+          render: function (c) {
+            return [fmtInt(c.failed_spot_1h), c.short_spot_fail_1h ? el('span', { 'class': 'cell-sub' }, '其中 ' + c.short_spot_fail_1h + ' 个开跑 15 分钟内') : null];
+          }
+        },
+        {
+          key: 'cci_running', label: 'CCI 运行', num: true,
+          render: function (c) { return fetched('cci') ? fmtInt(c.cci_running) : '—'; }
+        }
+      ]
+    });
+    return _clusterTable;
+  }
+
+  function renderTrendScope() {
+    var snap = S.snap;
+    var opts = [['ws', '全空间']];
+    if (snap.config.user_name) opts.push(['mine', '我的']);
+    (snap.clusters || []).forEach(function (c) { opts.push(['c:' + c.name, '集群 ' + clusterLabel(c.name, c.display_name)]); });
+    // Ask for the saved scope each time: a cluster that is missing now may come back.
+    S.ui.trendScope = syncSelect($('trend-scope'), opts, S.ui.trendScopeWanted);
+  }
+
+  function renderTrend() {
+    var host = $('trend-chart');
+    var hist = S.history;
+    host.classList.toggle('is-refreshing', !!S.historyLoading && !!hist);
+    if (!hist) {
+      fill(host, el('div', { 'class': 'loading' }, S.historyError ? '历史数据获取失败：' + S.historyError : '正在加载历史数据…'));
+      return;
+    }
+    var scope = S.ui.trendScope, g = S.ui.trendMetric === 'g';
+    var hours = hist.hours;
+    var pts = hist.points || [];
+    function pick(p) {
+      if (scope === 'ws') return p.ws || {};
+      if (scope === 'mine') return p.mine || {};
+      return (p.c && p.c[scope.slice(2)]) || {};
+    }
+    function val(x) { return isNum(x) ? x : 0; }
+    var times = pts.map(function (p) { return p.t; });
+    var rk = g ? 'rg' : 'rj', qk = g ? 'qg' : 'qj';
+    var unit = g ? ' 卡' : ' 个';
+    var fmtV = function (v) { return fmtNum(v, v % 1 ? 1 : 0) + unit; };
+    var t1 = nowSec(), t0 = t1 - hours * 3600;
+    var scopeName = $('trend-scope').selectedOptions && $('trend-scope').selectedOptions[0] ? $('trend-scope').selectedOptions[0].textContent : '';
+    Charts.line(host, {
+      times: times,
+      domain: [t0, t1],
+      height: 230,
+      integer: true,
+      series: [
+        { label: '运行中', color: 'var(--c-run)', area: true, values: pts.map(function (p) { return val(pick(p)[rk]); }) },
+        { label: '排队中', color: 'var(--c-queue)', area: true, values: pts.map(function (p) { return val(pick(p)[qk]); }) }
+      ],
+      yFmt: fmtV,
+      yAxisFmt: function (v) { return fmtNum(v); },
+      emptyTitle: '这个时间范围内还没有历史数据',
+      emptyText: '面板运行一段时间后这里会出现曲线。',
+      ariaLabel: scopeName + (g ? '运行与排队卡数' : '运行与排队任务数') + '趋势',
+      extra: function (i) {
+        var p = pick(pts[i]);
+        var out = [];
+        if (scope.indexOf('c:') === 0 && g) {
+          out.push({ label: '闲时运行', value: fmtGpu(val(p.spot_rg)) });
+          out.push({ label: '标准运行', value: fmtGpu(val(p.res_rg)) });
+          out.push({ label: '闲时排队', value: fmtGpu(val(p.spot_qg)) });
+          out.push({ label: '标准排队', value: fmtGpu(val(p.res_qg)) });
+        } else if (scope === 'mine' && g) {
+          out.push({ label: '标准运行', value: fmtGpu(val(p.res_g)) });
+        }
+        if (g) {
+          out.push({ label: '运行任务', value: fmtJob(val(p.rj)) });
+          out.push({ label: '排队任务', value: fmtJob(val(p.qj)) });
+        } else {
+          out.push({ label: '运行卡数', value: fmtGpu(val(p.rg)) });
+          out.push({ label: '排队卡数', value: fmtGpu(val(p.qg)) });
+        }
+        return out;
+      }
+    });
+    var note = '';
+    if (times.length && times[0] > t0 + Math.max(600, hours * 3600 * 0.05)) {
+      note = '本机从 ' + fmtTime(times[0]) + ' 开始记录历史，之前没有数据。';
+    }
+    if (hours > 24 && times.length) note += (note ? ' ' : '') + '较长的时间范围按时间段取平均值。';
+    $('trend-note').textContent = note;
+    // table view (newest first, at most 60 rows)
+    var step = Math.max(1, Math.ceil(pts.length / 60));
+    var rows = [];
+    for (var i = pts.length - 1; i >= 0; i -= step) {
+      var p = pick(pts[i]);
+      rows.push([fmtTime(pts[i].t), fmtV(val(p[rk])), fmtV(val(p[qk]))]);
+    }
+    fill($('trend-table'), Charts.dataTable([{ label: '时间' }, { label: '运行中', num: true }, { label: '排队中', num: true }], rows));
+  }
+
+  // ================================================================= jobs
+
+  var _jobTables = null;
+
+  function jobColumns(recent) {
+    var cols = [
+      {
+        key: 'phase', label: recent ? '结果' : '阶段',
+        sort: function (j) { return PHASE_ORDER.indexOf(j.phase); }, firstDir: 'asc',
+        render: function (j) {
+          return [phasePill(j.phase), j.maybe_preempted ? [' ', el('span', { 'class': 'tag tag-warn', title: '闲时任务开跑后变为失败：可能是资源被回收，也可能是程序本身出错' }, '可能被回收')] : null];
+        }
+      },
+      {
+        key: 'name', label: '任务',
+        sort: function (j) { return j.display_name || j.name; },
+        render: function (j) { return cellName(j.display_name || j.name, j.name, j.mine); }
+      },
+      { key: 'user', label: '成员', render: function (j) { return el('span', { 'class': 'mono' }, j.user || '—'); } },
+      {
+        key: 'cluster', label: '集群',
+        render: function (j) { return clusterLabel(j.cluster, j.cluster_display); }
+      },
+      { key: 'quota', label: '资源', render: function (j) { return quotaText(j.quota); } },
+      {
+        key: 'gpus', label: '卡数', num: true,
+        sort: function (j) { return j.gpus || 0; },
+        render: function (j) { return [gpuText(j), j.nodes > 1 ? el('span', { 'class': 'cell-sub' }, j.nodes + ' 个节点') : null]; }
+      },
+      {
+        key: 'spec', label: '规格',
+        sort: function (j) { return j.spec_desc || j.spec; },
+        render: function (j) { return cellName(j.spec_desc || j.spec || '—', j.spec_desc ? j.spec : ''); }
+      },
+      {
+        key: 'wait_s', label: recent ? '排队用时' : '排队', num: true,
+        title: recent ? '从提交到开跑' : '排队中的任务显示已等待的时间',
+        render: function (j) { return fmtSec(j.wait_s); }
+      },
+      { key: 'run_s', label: recent ? '运行时长' : '已运行', num: true, render: function (j) { return fmtSec(j.run_s); } }
+    ];
+    if (recent) {
+      cols.push({
+        key: 'end', label: '结束于', num: true,
+        sort: function (j) { return j.completed || j.suspended || j.updated; },
+        render: function (j) { return fmtTime(j.completed || j.suspended || j.updated); }
+      });
+    } else {
+      cols.push({ key: 'created', label: '提交于', num: true, render: function (j) { return fmtTime(j.created); } });
+    }
+    return cols;
+  }
+
+  /* Identifies one run of a job, like model.job_key: a name can be reused after the job is
+   * deleted, so the lists may hold two records with the same name. */
+  function runKey(j) {
+    return (j.name || '') + ':' + (j.uid || Math.floor(j.created || 0));
+  }
+
+  /* Whether two records describe the same run of a job (model.same_run). */
+  function sameRun(a, b) {
+    if (!a || !b || a.name !== b.name) return false;
+    if (a.uid && b.uid) return a.uid === b.uid;
+    return Math.floor(a.created || 0) === Math.floor(b.created || 0);
+  }
+
+  function jobTables() {
+    if (_jobTables) return _jobTables;
+    var onRow = function (j) { openJob(j.name, j); };
+    var isMine = function (j) { return j.mine; };
+    _jobTables = {
+      active: new DataTable($('jobs-active'), {
+        columns: jobColumns(false), pageSize: 25, onRow: onRow, isMine: isMine, rowKey: runKey,
+        emptyTitle: '没有符合条件的活跃任务'
+      }),
+      recent: new DataTable($('jobs-recent'), {
+        columns: jobColumns(true), pageSize: 25, onRow: onRow, isMine: isMine, rowKey: runKey,
+        emptyTitle: '没有符合条件的已结束任务'
+      })
+    };
+    return _jobTables;
+  }
+
+  function jobMatches(j) {
+    var f = S.jf;
+    if (f.mine && !j.mine) return false;
+    if (f.cluster && j.cluster !== f.cluster) return false;
+    if (f.phase && j.phase !== f.phase) return false;
+    if (f.quota && j.quota !== f.quota) return false;
+    var q = f.q.trim().toLowerCase();
+    if (q) {
+      var hay = [j.name, j.display_name, j.user, j.spec, j.spec_desc, j.image, j.cluster, j.cluster_display].join(' ').toLowerCase();
+      var words = q.split(/\s+/);
+      for (var i = 0; i < words.length; i++) if (hay.indexOf(words[i]) < 0) return false;
+    }
+    return true;
+  }
+
+  function setJobFilters(patch) {
+    S.jf = { mine: false, cluster: '', phase: '', quota: '', q: '' };
+    Object.keys(patch || {}).forEach(function (k) { S.jf[k] = patch[k]; });
+    syncJobFilterInputs();
+    if (_jobTables) { _jobTables.active.page = 0; _jobTables.recent.page = 0; }
+  }
+
+  function syncJobFilterInputs() {
+    $('jf-mine').checked = !!S.jf.mine;
+    $('jf-quota').value = S.jf.quota;
+    $('jf-q').value = S.jf.q;
+    if (S.snap) renderJobFilterOptions();
+  }
+
+  function renderJobFilterOptions() {
+    var snap = S.snap;
+    var clusters = [['', '全部']];
+    var seen = {};
+    (snap.clusters || []).forEach(function (c) { seen[c.name] = 1; clusters.push([c.name, clusterLabel(c.name, c.display_name)]); });
+    if (S.jf.cluster && !seen[S.jf.cluster]) clusters.push([S.jf.cluster, S.jf.cluster]);
+    S.jf.cluster = syncSelect($('jf-cluster'), clusters, S.jf.cluster);
+    var phases = [['', '全部']].concat(PHASE_ORDER.filter(function (p) { return p !== 'unknown'; }).map(function (p) { return [p, PHASES[p].label]; }));
+    S.jf.phase = syncSelect($('jf-phase'), phases, S.jf.phase);
+    $('jf-mine').disabled = !snap.config.user_name;
+  }
+
+  function renderJobs() {
+    var snap = S.snap;
+    if (snap.setup_required) {
+      jobTables().active.update([]);
+      jobTables().recent.update([]);
+      setPartialNote($('jobs-recent-partial'), null);
+      return;
+    }
+    renderJobFilterOptions();
+    var waiting = fetched('jobs_active') ? null : waitingText('jobs_active');
+    jobTables().active.o.emptyTitle = waiting || '没有符合条件的活跃任务';
+    jobTables().recent.o.emptyTitle = waiting || '没有符合条件的已结束任务';
+    setPartialNote($('jobs-recent-partial'), partialText(snap.config.history_hours || 24));
+    var active = (snap.jobs || []).filter(jobMatches);
+    var recent = (snap.recent || []).filter(jobMatches);
+    $('jobs-active-count').textContent = active.length === (snap.jobs || []).length ? String(active.length) : active.length + ' / ' + (snap.jobs || []).length;
+    $('jobs-recent-count').textContent = recent.length === (snap.recent || []).length ? String(recent.length) : recent.length + ' / ' + (snap.recent || []).length;
+    $('jobs-recent-hint').textContent = '近 ' + (snap.config.history_hours || 24) + ' 小时内结束的任务（最多 300 条）';
+    jobTables().active.update(active);
+    jobTables().recent.update(recent);
+  }
+
+  // ================================================================ drawer
+
+  // key: runKey of the record the drawer was opened for, to find its row again.
+  var drawer = { seq: 0, key: null, returnFocus: null };
+
+  /* The newest record with this name, which is the run sco describes when asked by name. */
+  function findJob(name) {
+    var snap = S.snap;
+    if (!snap) return null;
+    var best = null;
+    [snap.jobs || [], snap.recent || []].forEach(function (list) {
+      list.forEach(function (j) {
+        if (j.name === name && (!best || (j.created || 0) > (best.created || 0))) best = j;
+      });
+    });
+    return best;
+  }
+
+  /* While the drawer or the wizard is open, everything behind it is inert, which keeps
+   * keyboard focus and screen readers inside the dialog. */
+  function syncModal() {
+    var modal = S.wizard.open || !$('drawer').hidden;
+    [
+      [document.querySelector('.topbar'), modal],
+      [document.querySelector('.layout'), modal],
+      [$('drawer'), S.wizard.open],
+      [$('drawer-backdrop'), S.wizard.open]
+    ].forEach(function (p) {
+      if (p[1]) p[0].setAttribute('inert', '');
+      else p[0].removeAttribute('inert');
+    });
+  }
+
+  /* ``row`` is the record of the table row that was clicked; it stands for one run. Without
+   * it (alerts, events) the newest run of the name is meant. */
+  function openJob(name, row) {
+    if (!name) return;
+    Charts.hideTip();
+    toggleStatusPop(false);
+    if ($('drawer').hidden) drawer.returnFocus = document.activeElement;
+    $('drawer').hidden = false;
+    $('drawer-backdrop').hidden = false;
+    syncModal();
+    var cached = row || findJob(name);
+    drawer.key = cached ? runKey(cached) : null;
+    var my = ++drawer.seq;
+    if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(name)) {
+      renderDrawer(name, cached, null, { error: '这个任务名无法通过 sco 查询详情。' });
+      $('drawer-close').focus();
+      return;
+    }
+    renderDrawer(name, cached, null, { loading: true });
+    $('drawer-close').focus();
+    api('/api/job?name=' + encodeURIComponent(name)).then(function (d) {
+      if (my !== drawer.seq) return;
+      // sco describes a job by name, which gives its newest run. For an earlier run of the
+      // same name, keep showing the local record instead of the newer run's details.
+      if (row && d.job && !sameRun(row, d.job)) {
+        renderDrawer(name, row, null, {
+          older: function () {
+            if (my !== drawer.seq) return;
+            renderDrawer(name, d.job, d, {});
+            $('drawer-close').focus();
+          }
+        });
+        return;
+      }
+      renderDrawer(name, d.job, d, {});
+    }, function (e) {
+      if (my !== drawer.seq) return;
+      var msg = e.status === 404 ? '任务已不存在（可能已被删除）。' : '获取详情失败：' + e.message;
+      renderDrawer(name, cached, null, { error: msg });
+    });
+  }
+
+  function closeDrawer() {
+    if ($('drawer').hidden) return;
+    drawer.seq++;
+    $('drawer').hidden = true;
+    $('drawer-backdrop').hidden = true;
+    syncModal();
+    // The row that opened the drawer may have been rebuilt by a refresh meanwhile.
+    var back = drawer.returnFocus;
+    if (!(back && back.isConnected && back !== document.body)) back = drawer.key ? findRow(drawer.key) : null;
+    if (back && back.focus) back.focus({ preventScroll: true });
+  }
+
+  function kvList(pairs) {
+    var dl = el('dl', { 'class': 'kv' });
+    pairs.forEach(function (p) {
+      if (!p) return;
+      dl.appendChild(el('dt', null, p[0]));
+      dl.appendChild(el('dd', null, p[1] === null || p[1] === undefined || p[1] === '' ? '—' : p[1]));
+    });
+    return dl;
+  }
+
+  function renderDrawer(name, job, detail, st) {
+    var title = job ? (job.display_name || job.name) : name;
+    $('drawer-title').textContent = title;
+    var copyBtn = el('button', {
+      type: 'button', 'class': 'btn-link', title: '复制任务名',
+      onclick: function () {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(name).then(function () { toast('已复制任务名'); }, function () { toast('复制失败', true); });
+        }
+      }
+    }, '复制');
+    fill($('drawer-sub'), el('span', { 'class': 'mono' }, name), copyBtn,
+      job ? phasePill(job.phase) : null, job && job.mine ? meTag() : null);
+
+    var body = $('drawer-body');
+    clear(body);
+    if (st.loading) body.appendChild(el('div', { 'class': 'drawer-status' }, '正在通过 sco 获取最新详情…'));
+    if (st.error) body.appendChild(el('div', { 'class': 'alert lv-error' }, stIcon('error', '错误'), el('div', null, st.error)));
+    if (st.older) {
+      body.appendChild(el('div', { 'class': 'alert' }, stIcon('info', '提示'),
+        el('div', null, '这是同名任务较早的一次运行，sco 已查不到它的详情，下面是本机记录的信息。'),
+        el('button', { type: 'button', 'class': 'btn-link', onclick: st.older }, '查看最新一次运行')));
+    }
+    if (detail) body.appendChild(el('div', { 'class': 'drawer-status' }, '详情获取于 ' + fmtTimeFull(nowSec())));
+    if (!job) {
+      if (!st.loading && !st.error) body.appendChild(el('div', { 'class': 'empty' }, '没有这个任务的信息。'));
+      return;
+    }
+
+    body.appendChild(el('h4', null, '概况'));
+    var res = [];
+    if (job.gpus > 0) res.push(job.gpus + ' 卡');
+    if (job.mig > 0) res.push('MIG ' + job.mig + ' 份');
+    if (job.cpu) res.push(fmtNum(job.cpu, 1) + ' 核 CPU');
+    if (job.mem_gib) res.push(fmtNum(job.mem_gib, 1) + ' GiB 内存');
+    body.appendChild(kvList([
+      ['成员', [el('span', { 'class': 'mono' }, job.user || '—'), job.mine ? [' ', meTag()] : null]],
+      ['集群', clusterLabel(job.cluster, job.cluster_display) + (job.cluster_display && job.cluster !== job.cluster_display ? '（' + job.cluster + '）' : '')],
+      ['资源类型', quotaText(job.quota) + (job.priority ? ' · 优先级 ' + job.priority : '')],
+      ['规格', (job.spec_desc || '—') + (job.spec ? '（' + job.spec + '）' : '')],
+      ['资源', res.join(' · ') || '—'],
+      ['副本', fmtInt(job.ready) + ' / ' + fmtInt(job.nodes) + ' 就绪'],
+      ['镜像', job.image ? el('span', { 'class': 'mono' }, job.image) : '—'],
+      ['状态', [phasePill(job.phase), ' ', el('span', { 'class': 'mono muted' }, job.state || '')]]
+    ]));
+
+    body.appendChild(el('h4', null, '时间线'));
+    var tl = el('ol', { 'class': 'timeline' });
+    tl.appendChild(el('li', { 'class': 'done' }, el('div', { 'class': 'tl-title' }, '提交'),
+      el('div', { 'class': 'tl-time' }, fmtTimeFull(job.created))));
+    var terminal = ['succeeded', 'failed', 'stopped', 'deleted'].indexOf(job.phase) >= 0;
+    if (isNum(job.started)) {
+      tl.appendChild(el('li', { 'class': 'done' }, el('div', { 'class': 'tl-title' }, '开始运行'),
+        el('div', { 'class': 'tl-time' }, fmtTimeFull(job.started)),
+        el('div', { 'class': 'tl-dur' }, '排队 ' + fmtSec(job.wait_s))));
+    } else if (job.phase === 'queued' || job.phase === 'starting') {
+      tl.appendChild(el('li', { 'class': 'pending' }, el('div', { 'class': 'tl-title' }, job.phase === 'queued' ? '排队中' : '启动中'),
+        el('div', { 'class': 'tl-dur' }, '已等待 ' + fmtSec(isNum(job.created) ? nowSec() - job.created : null))));
+    } else if (terminal) {
+      tl.appendChild(el('li', { 'class': 'pending' }, el('div', { 'class': 'tl-title' }, '没有开始运行')));
+    }
+    var endT = job.completed || job.suspended || (terminal ? job.updated : null);
+    if (terminal) {
+      var cls = job.phase === 'succeeded' ? 'is-ok' : job.phase === 'failed' ? 'is-fail' : 'done';
+      tl.appendChild(el('li', { 'class': cls }, el('div', { 'class': 'tl-title' }, (PHASES[job.phase] || PHASES.unknown).label),
+        el('div', { 'class': 'tl-time' }, fmtTimeFull(endT)),
+        isNum(job.run_s) ? el('div', { 'class': 'tl-dur' }, '运行 ' + fmtSec(job.run_s)) : null));
+    } else if (isNum(job.started)) {
+      tl.appendChild(el('li', { 'class': 'pending' }, el('div', { 'class': 'tl-title' }, (PHASES[job.phase] || PHASES.unknown).label),
+        el('div', { 'class': 'tl-dur' }, '已运行 ' + fmtSec(isNum(job.run_s) ? job.run_s : nowSec() - job.started))));
+    }
+    body.appendChild(tl);
+    if (job.maybe_preempted) {
+      body.appendChild(el('p', { 'class': 'note' }, '这是闲时任务，开跑后变为失败：可能是资源被回收，也可能是程序出错，请查看日志确认。'));
+    }
+
+    body.appendChild(el('h4', null, 'Worker'));
+    if (st.loading) {
+      body.appendChild(el('div', { 'class': 'loading' }, '正在获取…'));
+    } else if (detail) {
+      if (detail.workers_error) {
+        body.appendChild(el('div', { 'class': 'alert' }, stIcon('warn', '警告'), el('div', null, '获取 worker 失败：' + detail.workers_error)));
+      }
+      var workers = detail.workers || [];
+      if (workers.length) {
+        var wt = Charts.dataTable(
+          [{ label: '名称' }, { label: '资源' }, { label: '节点 IP' }, { label: 'Pod IP' }, { label: '状态' }],
+          workers.map(function (w) { return [w.name || '—', w.resource || '—', w.host_ip || '—', w.pod_ip || '—', workerPhase(w.phase)]; }));
+        wt.classList.add('worker-table');
+        body.appendChild(wt);
+      } else if (!detail.workers_error) {
+        body.appendChild(el('div', { 'class': 'muted' }, ['queued', 'starting', 'running', 'recovering', 'stopping'].indexOf(job.phase) >= 0
+          ? '还没有 worker（排队中的任务不会分配 worker）。' : '任务已结束，没有 worker 信息。'));
+      }
+    } else {
+      body.appendChild(el('div', { 'class': 'muted' }, st.older ? '这次运行已经查不到 worker 信息。' : '需要获取到最新详情后才能显示。'));
+    }
+  }
+
+  // ================================================================= queue
+
+  function clusterOrder() {
+    var names = [];
+    if (S.snap) (S.snap.clusters || []).forEach(function (c) { names.push(c.name); });
+    if (S.waits) Object.keys(S.waits.clusters || {}).sort().forEach(function (n) { if (names.indexOf(n) < 0) names.push(n); });
+    return names;
+  }
+
+  function clusterColor(name) {
+    var i = clusterOrder().indexOf(name);
+    return i >= 0 && i < 8 ? 'var(--s' + (i + 1) + ')' : 'var(--muted-mark)';
+  }
+
+  function clusterDisplay(name) {
+    var c = S.snap ? (S.snap.clusters || []).filter(function (x) { return x.name === name; })[0] : null;
+    return c ? clusterLabel(c.name, c.display_name) : name;
+  }
+
+  function clusterKind(name) { return (name || '').indexOf('debug') >= 0 ? 'debug' : 'computing'; }
+
+  function renderConclusion() {
+    var host = $('q-conclusion');
+    var all = S.snap.clusters || [];
+    var comp = all.filter(function (c) { return c.kind === 'computing'; });
+    if (!comp.length) comp = all;
+    var withEta = comp.filter(function (c) { return isNum(c.eta_1gpu_spot_min); });
+    withEta.sort(function (a, b) { return a.eta_1gpu_spot_min - b.eta_1gpu_spot_min; });
+    var best = withEta[0];
+    var left = el('div');
+    left.appendChild(el('p', { 'class': 'conclusion-q' }, '现在交一个 1 卡闲时任务，大概要等多久？'));
+    if (best) {
+      var parts = minParts(best.eta_1gpu_spot_min);
+      var sp = best.by_quota.SPOT;
+      left.appendChild(el('div', { 'class': 'hero' }, '约 ' + parts[0], el('span', { 'class': 'hero-unit' }, parts[1])));
+      left.appendChild(el('div', { 'class': 'hero-where' }, '交到 ', el('strong', null, clusterLabel(best.name, best.display_name)),
+        withEta.length > 1 ? '（各计算集群里最快）' : ''));
+      left.appendChild(el('div', { 'class': 'hero-basis' },
+        '依据：近 6 小时在该集群开跑的 ' + (best.eta_samples || 0) + ' 个 1 卡闲时任务的排队中位数。' +
+        '当前该集群闲时排队 ' + fmtJob(sp.queued_jobs) + '任务、' + fmtGpu(sp.queued_gpus) +
+        (isNum(best.oldest_queue_min) ? '，最久的已等 ' + fmtMin(best.oldest_queue_min) : '') + '。'));
+    } else {
+      left.appendChild(el('div', { 'class': 'hero' }, '暂无估计'));
+      var anyP50 = comp.filter(function (c) { return c.wait_recent && isNum(c.wait_recent.p50); })
+        .sort(function (a, b) { return a.wait_recent.p50 - b.wait_recent.p50; })[0];
+      left.appendChild(el('div', { 'class': 'hero-basis' },
+        '近 6 小时各集群开跑的 1 卡闲时任务都少于 3 个，样本不够。' +
+        (anyP50 ? '参考：' + clusterLabel(anyP50.name, anyP50.display_name) + ' 近 6 小时所有任务的排队中位数是 ' + fmtMin(anyP50.wait_recent.p50) + '。' : '')));
+    }
+    left.appendChild(el('p', { 'class': 'note' }, '这是历史中位数，实际等待还取决于之后别人的提交和闲时资源的回收，仅供参考。'));
+
+    var rows = comp.map(function (c) {
+      var sp = c.by_quota.SPOT;
+      return [
+        clusterLabel(c.name, c.display_name),
+        isNum(c.eta_1gpu_spot_min) ? '约 ' + fmtMin(c.eta_1gpu_spot_min) : '样本不足',
+        fmtInt(c.eta_samples || 0) + ' 个',
+        fmtJob(sp.queued_jobs) + ' / ' + fmtGpu(sp.queued_gpus),
+        fmtMin(c.oldest_queue_min),
+        c.wait_recent && c.wait_recent.n ? fmtMin(c.wait_recent.p50) + ' / ' + fmtMin(c.wait_recent.p90) : '无样本'
+      ];
+    });
+    var right = el('div', null,
+      Charts.dataTable([
+        { label: '集群' }, { label: '1 卡闲时预计', num: true }, { label: '样本', num: true },
+        { label: '闲时排队 任务/卡', num: true }, { label: '最久排队', num: true }, { label: '近 6h 全部 P50 / P90', num: true }
+      ], rows));
+    fill(host, left, right);
+  }
+
+  function binLabel(b) {
+    return b.hi === null || b.hi === undefined ? '≥' + b.lo : b.lo + '–' + b.hi;
+  }
+
+  function binTitle(b) {
+    if (b.hi === null || b.hi === undefined) return '排队 ' + fmtMin(b.lo) + ' 以上';
+    return '排队 ' + fmtMin(b.lo) + ' 到 ' + fmtMin(b.hi);
+  }
+
+  function renderQueue() {
+    var snap = S.snap;
+    if (snap.setup_required) {
+      setupCallout($('q-conclusion'));
+      clear($('q-clusters'));
+      clear($('q-trend'));
+      setPartialNote($('q-partial'), null);
+      return;
+    }
+    setPartialNote($('q-partial'), partialText(S.waits ? S.waits.hours : S.ui.qHours));
+    renderConclusion();
+    var host = $('q-clusters');
+    var waits = S.waits;
+    if (!waits) {
+      fill(host, el('div', { 'class': 'card loading' }, S.waitsError ? '排队统计获取失败：' + S.waitsError : '正在加载排队统计…'));
+      clear($('q-trend'));
+      return;
+    }
+    host.classList.toggle('is-refreshing', !!S.waitsLoading);
+    var quota = S.ui.qQuota;
+    var qLabel = { ALL: '全部', SPOT: '闲时', RESERVED: '标准' }[quota];
+    var names = clusterOrder().filter(function (n) { return waits.clusters && waits.clusters[n]; });
+    clear(host);
+    if (!names.length) {
+      host.appendChild(el('div', { 'class': 'card' }, Charts.empty(el('div'), '这个窗口内没有任务开跑', '换一个更长的统计窗口试试。')));
+    }
+    names.forEach(function (name) {
+      var block = waits.clusters[name][quota] || { n: 0 };
+      var card = el('div', { 'class': 'card' });
+      card.appendChild(el('div', { 'class': 'card-head' },
+        el('h3', null, clusterDisplay(name), ' ', el('span', { 'class': 'tag' }, clusterKind(name) === 'debug' ? '调试' : '计算')),
+        el('span', { 'class': 'hint' }, qLabel + '资源 · 近 ' + windowText(waits.hours))));
+      if (!block.n) {
+        Charts.empty(card, '没有' + (quota === 'ALL' ? '' : qLabel) + '任务开跑', '这个窗口内该集群没有样本。');
+        host.appendChild(card);
+        return;
+      }
+      card.appendChild(el('div', { 'class': 'stats-line' },
+        el('span', null, '样本', el('b', null, block.n + ' 个')),
+        el('span', null, 'P50', el('b', null, fmtMin(block.p50))),
+        el('span', null, 'P90', el('b', null, fmtMin(block.p90))),
+        el('span', null, '平均', el('b', null, fmtMin(block.mean))),
+        el('span', null, '最长', el('b', null, fmtMin(block.max)))));
+      var chart = el('div', { 'class': 'chart' });
+      card.appendChild(chart);
+      host.appendChild(card);
+      Charts.columns(chart, {
+        bars: (block.hist || []).map(function (b) {
+          return {
+            label: binLabel(b), value: b.n, title: binTitle(b),
+            tip: [{ label: '占比', value: (block.n ? Math.round(b.n / block.n * 1000) / 10 : 0) + '%' }]
+          };
+        }),
+        color: 'var(--s1)',
+        height: 170,
+        yFmt: function (v) { return fmtInt(v) + ' 个任务'; },
+        xTitle: '排队时长（分钟）',
+        ariaLabel: clusterDisplay(name) + ' 排队时长分布'
+      });
+      var bg = block.by_gpus || {};
+      var keys = Object.keys(bg).sort(function (a, b) { return +a - +b; });
+      if (keys.length) {
+        card.appendChild(el('div', { 'class': 'sub-title' }, '按卡数'));
+        card.appendChild(Charts.dataTable(
+          [{ label: '每个任务的卡数' }, { label: '样本', num: true }, { label: 'P50', num: true }, { label: 'P90', num: true }],
+          keys.map(function (k) {
+            return [k === '0' ? '0 卡（CPU 或 MIG）' : k + ' 卡', bg[k].n + ' 个', fmtMin(bg[k].p50), fmtMin(bg[k].p90)];
+          })));
+      }
+    });
+    renderWaitTrend();
+  }
+
+  function windowText(h) {
+    return h % 24 === 0 && h >= 48 ? (h / 24) + ' 天' : h + ' 小时';
+  }
+
+  function renderWaitTrend() {
+    var waits = S.waits;
+    var trend = waits.trend || [];
+    var names = clusterOrder().filter(function (n) { return trend.some(function (r) { return r.c && r.c[n]; }); });
+    var times = trend.map(function (r) { return r.t; });
+    var t1 = nowSec(), t0 = t1 - waits.hours * 3600;
+    Charts.line($('q-trend'), {
+      times: times,
+      domain: [t0, t1],
+      height: 220,
+      dots: times.length <= 48,
+      gapSeconds: 3700,
+      series: names.map(function (n) {
+        return {
+          label: clusterDisplay(n), color: clusterColor(n),
+          values: trend.map(function (r) { return r.c && r.c[n] && isNum(r.c[n].p50) ? r.c[n].p50 : null; })
+        };
+      }),
+      yFmt: fmtMin,
+      yAxisFmt: function (v) { return fmtNum(v) + (v ? '' : ''); },
+      title: function (t) { return fmtTime(t) + ' 起的一小时'; },
+      extra: function (i) {
+        var r = trend[i];
+        return names.filter(function (n) { return r.c && r.c[n]; }).map(function (n) {
+          return { label: clusterDisplay(n) + ' 样本', value: r.c[n].n + ' 个' };
+        });
+      },
+      emptyTitle: '这个窗口内没有任务开跑',
+      ariaLabel: '各集群按小时的排队中位数（分钟）'
+    });
+    var rows = trend.slice().reverse().map(function (r) {
+      return [fmtTime(r.t)].concat(names.map(function (n) {
+        var x = r.c && r.c[n];
+        return x ? fmtMin(x.p50) + '（' + x.n + ' 个）' : '—';
+      }));
+    });
+    fill($('q-trend-table'), Charts.dataTable([{ label: '小时' }].concat(names.map(function (n) { return { label: clusterDisplay(n), num: true }; })), rows));
+  }
+
+  // ================================================================= users
+
+  var _usersTable = null;
+
+  function usersTable() {
+    if (_usersTable) return _usersTable;
+    _usersTable = new DataTable($('users-table'), {
+      isMine: function (u) { return u.mine; },
+      onRow: function (u) { setJobFilters({ q: u.user }); goTab('jobs'); },
+      emptyTitle: '还没有成员数据',
+      columns: [
+        { key: 'user', label: '成员', render: function (u) { return [el('span', { 'class': 'mono' }, u.user), u.mine ? [' ', meTag()] : null]; } },
+        { key: 'running_gpus', label: '运行', num: true, render: function (u) { return fmtGpu(u.running_gpus) + ' / ' + fmtJob(u.running_jobs); } },
+        { key: 'queued_gpus', label: '排队', num: true, render: function (u) { return fmtGpu(u.queued_gpus) + ' / ' + fmtJob(u.queued_jobs); } },
+        { key: 'jobs_24h', label: '24h 提交', num: true, render: function (u) { return fmtJob(u.jobs_24h); } },
+        { key: 'gpu_hours_24h', label: '24h GPU 时', num: true, render: function (u) { return fmtNum(u.gpu_hours_24h, 1); } },
+        { key: 'failed_24h', label: '24h 失败', num: true, render: function (u) { return fmtJob(u.failed_24h); } }
+      ]
+    });
+    return _usersTable;
+  }
+
+  function userLabel(u) { return u.user + (u.mine ? '（我）' : ''); }
+
+  function renderUsers() {
+    var snap = S.snap;
+    var users = snap.users || [];
+    var notes = [];
+    if (!snap.config.show_other_users) notes.push('已在设置中关闭“显示其他成员”，这里只列出你自己。');
+    if (!snap.config.user_name) notes.push('还没有设置账号名，无法标出“我”。');
+    $('users-note').textContent = notes.join(' ');
+    var have = fetched('jobs_active');
+    setPartialNote($('users-partial'), have ? partialText(24) : null);
+    var LIMIT = 15;
+
+    var nowRows = users.filter(function (u) { return u.running_gpus + u.queued_gpus > 0 || u.mine; });
+    nowRows.sort(function (a, b) { return (b.running_gpus + b.queued_gpus) - (a.running_gpus + a.queued_gpus) || b.running_gpus - a.running_gpus; });
+    var nowTop = nowRows.slice(0, LIMIT);
+    var meNow = nowRows.filter(function (u) { return u.mine; })[0];
+    if (meNow && nowTop.indexOf(meNow) < 0) nowTop.push(meNow);
+    Charts.hbars($('users-now'), {
+      series: [{ label: '运行中', color: 'var(--c-run)' }, { label: '排队中', color: 'var(--c-queue)' }],
+      rows: nowTop.map(function (u) {
+        return {
+          key: u.user, label: userLabel(u), highlight: u.mine,
+          values: [u.running_gpus, u.queued_gpus],
+          tip: [{ label: '运行任务', value: fmtJob(u.running_jobs) }, { label: '排队任务', value: fmtJob(u.queued_jobs) }]
+        };
+      }),
+      fmt: fmtGpu, totalFmt: fmtGpu,
+      emptyTitle: have ? '现在没有人在运行或排队' : waitingText('jobs_active'),
+      ariaLabel: '各成员当前运行与排队卡数',
+      onClick: function (r) { setJobFilters({ q: r.key }); goTab('jobs'); }
+    });
+
+    var hRows = users.filter(function (u) { return u.gpu_hours_24h > 0 || u.mine; });
+    hRows.sort(function (a, b) { return b.gpu_hours_24h - a.gpu_hours_24h; });
+    var hTop = hRows.slice(0, LIMIT);
+    var meH = hRows.filter(function (u) { return u.mine; })[0];
+    if (meH && hTop.indexOf(meH) < 0) hTop.push(meH);
+    Charts.hbars($('users-hours'), {
+      series: [{ label: 'GPU 时', color: 'var(--s1)' }],
+      rows: hTop.map(function (u) {
+        return {
+          key: u.user, label: userLabel(u), highlight: u.mine, values: [u.gpu_hours_24h],
+          tip: [{ label: '24h 提交', value: fmtJob(u.jobs_24h) }, { label: '24h 失败', value: fmtJob(u.failed_24h) }]
+        };
+      }),
+      fmt: function (v) { return fmtNum(v, 1) + ' GPU 时'; },
+      emptyTitle: have ? '近 24 小时还没有 GPU 用量' : waitingText('jobs_active'),
+      ariaLabel: '各成员近 24 小时 GPU 时',
+      onClick: function (r) { setJobFilters({ q: r.key }); goTab('jobs'); }
+    });
+    usersTable().o.emptyTitle = have ? '还没有成员数据' : waitingText('jobs_active');
+    usersTable().update(users);
+  }
+
+  // =================================================================== CCI
+
+  var _cciTable = null;
+
+  function cciPill(state) {
+    var cls = state === 'RUNNING' ? 'cci-running' : state === 'PROGRESSING' ? 'cci-progressing' : '';
+    return el('span', { 'class': 'pill ' + cls }, CCI_STATES[state] || state || '未知');
+  }
+
+  function cciTable() {
+    if (_cciTable) return _cciTable;
+    _cciTable = new DataTable($('cci-table'), {
+      pageSize: 25,
+      isMine: function (a) { return a.mine; },
+      emptyTitle: '没有符合条件的应用',
+      columns: [
+        { key: 'state', label: '状态', render: function (a) { return cciPill(a.state); } },
+        { key: 'display_name', label: '应用', render: function (a) { return cellName(a.display_name || a.name, a.name, a.mine); } },
+        { key: 'cluster', label: '集群', render: function (a) { return clusterLabel(a.cluster, a.cluster_display); } },
+        {
+          key: 'gpus', label: '规格', sort: function (a) { return a.gpus || 0; },
+          render: function (a) {
+            var parts = [];
+            parts.push((a.gpus || 0) + ' 卡');
+            if (isNum(a.vcpu)) parts.push(a.vcpu + ' vCPU');
+            if (isNum(a.mem_gib)) parts.push(a.mem_gib + ' GiB');
+            return cellName(parts.join(' · '), a.spec);
+          }
+        },
+        { key: 'ready', label: '副本 就绪/总数', num: true, render: function (a) { return fmtInt(a.ready) + ' / ' + fmtInt(a.total); } },
+        { key: 'user', label: '创建者', render: function (a) { return [el('span', { 'class': 'mono' }, a.user || '—'), a.mine ? [' ', meTag()] : null]; } },
+        { key: 'created', label: '创建于', num: true, render: function (a) { return fmtTime(a.created); } },
+        { key: 'priority', label: '优先级' }
+      ]
+    });
+    return _cciTable;
+  }
+
+  function cciMatches(a) {
+    var f = S.cf;
+    if (f.mine && !a.mine) return false;
+    if (f.state && a.state !== f.state) return false;
+    if (f.cluster && a.cluster !== f.cluster) return false;
+    var q = f.q.trim().toLowerCase();
+    if (q) {
+      var hay = [a.name, a.display_name, a.user, a.spec, a.cluster, a.cluster_display].join(' ').toLowerCase();
+      if (hay.indexOf(q) < 0) return false;
+    }
+    return true;
+  }
+
+  function renderCci() {
+    var snap = S.snap;
+    var apps = snap.cci_apps || [];
+    var sum = snap.summary.cci;
+    var src = snap.sources.cci || {};
+    var have = fetched('cci');
+    // Before the first successful listing there is nothing to count; say so instead of 0.
+    var noData = have ? null : src.ok === false ? 'CCI 获取失败' : '还没取到 CCI 数据';
+    function v(x) { return have ? fmtInt(x) : '—'; }
+    fill($('cci-kpis'),
+      kpiTile({ label: '应用总数', value: v(sum.apps), unit: '个', sub: [noData] }),
+      kpiTile({
+        label: '运行中', key: 'var(--c-run)', value: v(sum.running), unit: '个',
+        sub: [!have ? null : sum.running_gpus ? '占 ' + fmtGpu(sum.running_gpus) : '不占 GPU']
+      }),
+      kpiTile({ label: '我的运行中', value: v(sum.mine_running), unit: '个', sub: [snap.config.user_name ? null : '未设置账号名'] }),
+      kpiTile({
+        label: '数据更新', value: isNum(src.updated_at) ? fmtAgo(src.updated_at) : '—',
+        sub: [src.ok === false ? el('span', { 'class': 'st' }, stIcon('error', '错误'), '获取失败：' + (src.error || '')) : (isNum(src.latency_ms) ? '耗时 ' + src.latency_ms + ' ms' : null)]
+      })
+    );
+
+    var byState = {};
+    apps.forEach(function (a) { byState[a.state || '?'] = (byState[a.state || '?'] || 0) + 1; });
+    var stateRows = Object.keys(byState).sort(function (a, b) { return byState[b] - byState[a]; }).map(function (k) {
+      return { key: k, label: CCI_STATES[k] || k, values: [byState[k]] };
+    });
+    Charts.hbars($('cci-by-state'), {
+      series: [{ label: '应用数', color: 'var(--s1)' }], rows: stateRows, fmt: fmtJob,
+      emptyTitle: noData || '没有 CCI 应用', ariaLabel: '各状态的 CCI 应用数',
+      onClick: function (r) { S.cf.state = r.key; $('cf-state').value = r.key; cciTable().page = 0; renderCci(); }
+    });
+
+    var byCluster = {};
+    apps.forEach(function (a) {
+      var k = a.cluster || '?';
+      if (!byCluster[k]) byCluster[k] = { run: 0, other: 0, display: a.cluster_display };
+      if (a.state === 'RUNNING') byCluster[k].run++; else byCluster[k].other++;
+    });
+    var clRows = clusterOrder().concat(Object.keys(byCluster).sort()).filter(function (k, i, arr) {
+      return byCluster[k] && arr.indexOf(k) === i;
+    }).map(function (k) {
+      return { key: k, label: clusterLabel(k, byCluster[k].display), values: [byCluster[k].run, byCluster[k].other] };
+    });
+    Charts.hbars($('cci-by-cluster'), {
+      series: [{ label: '运行中', color: 'var(--c-run)' }, { label: '其他状态', color: 'var(--muted-mark)' }],
+      rows: clRows, fmt: fmtJob, emptyTitle: noData || '没有 CCI 应用', ariaLabel: '各集群的 CCI 应用数',
+      onClick: function (r) { S.cf.cluster = r.key; cciTable().page = 0; renderCci(); }
+    });
+
+    var states = [['', '全部']].concat(Object.keys(byState).sort().map(function (k) { return [k, CCI_STATES[k] || k]; }));
+    if (S.cf.state && !byState[S.cf.state]) states.push([S.cf.state, CCI_STATES[S.cf.state] || S.cf.state]);
+    S.cf.state = syncSelect($('cf-state'), states, S.cf.state);
+    var cls = [['', '全部']].concat(clRows.map(function (r) { return [r.key, r.label]; }));
+    S.cf.cluster = syncSelect($('cf-cluster'), cls, S.cf.cluster);
+    $('cf-mine').disabled = !snap.config.user_name;
+
+    var shown = apps.filter(cciMatches);
+    $('cci-count').textContent = !have ? '' : shown.length === apps.length ? String(apps.length) : shown.length + ' / ' + apps.length;
+    cciTable().o.emptyTitle = noData || (apps.length ? '没有符合条件的应用' : '没有 CCI 应用');
+    cciTable().o.emptyText = !have && src.ok === false && src.error ? src.error : null;
+    cciTable().update(shown);
+  }
+
+  // =============================================================== storage
+
+  function renderStorage() {
+    var snap = S.snap;
+    var host = $('afs-main');
+    var afs = snap.afs;
+    var src = snap.sources.afs || {};
+    clear(host);
+    if (snap.setup_required) { setupCallout(host); return; }
+    if (!afs) {
+      var toSettings = true;
+      if (src.enabled === false) {
+        Charts.empty(host, '还没有 AFS 存储数据',
+          '在设置里填写 AFS 卷 ID 和目录；留空时面板会从你的任务挂载信息里自动识别（需要先设置账号名，并且你有挂载了 AFS 的任务）。');
+      } else if (src.ok === false) {
+        Charts.empty(host, 'AFS 存储获取失败', '可以在设置里检查 AFS 卷 ID 和目录，面板会按轮询间隔自动重试。');
+        if (src.error) {
+          host.appendChild(el('div', { 'class': 'alert lv-error' }, stIcon('error', '错误'), el('div', null, '获取失败：' + src.error)));
+        }
+      } else if (!src.updated_at) {
+        Charts.empty(host, '正在获取 AFS 用量…', '第一次查询可能需要十几秒。');
+        toSettings = false;
+      } else {
+        var cfg = S.config || {};
+        var dir = cfg.afs_dir || ('/' + (cfg.user_name || snap.config.user_name || ''));
+        Charts.empty(host, '没有找到这个目录的配额', '卷里没有找到目录 ' + dir + ' 的配额，请在设置里检查 AFS 目录。');
+      }
+      if (toSettings) {
+        host.appendChild(el('div', { style: { 'text-align': 'center' } },
+          el('button', { type: 'button', 'class': 'btn', onclick: function () { goTab('settings'); } }, '去设置')));
+      }
+      fill($('afs-trend'));
+      return;
+    }
+    var pct = afs.used_pct;
+    var warnPct = S.config && S.config.notify ? S.config.notify.afs_warn_pct : 90;
+    var level = isNum(pct) && pct >= Math.max(warnPct, 97) ? 'error' : isNum(pct) && pct >= warnPct ? 'warn' : '';
+    var left = el('div');
+    left.appendChild(el('div', { 'class': 'kpi-label' }, '已用 / 配额'));
+    left.appendChild(el('div', { 'class': 'afs-big' }, afs.used_text || fmtBytes(afs.used_bytes),
+      el('span', { 'class': 'kpi-unit' }, ' / ' + (afs.quota_text || fmtBytes(afs.quota_bytes)) + (isNum(pct) ? '（' + fmtNum(pct, 1) + '%）' : ''))));
+    var meterWrap = el('div', { 'class': 'afs-meter' });
+    meterWrap.appendChild(Charts.meter({
+      value: isNum(pct) ? pct : 0, max: 100, level: level,
+      ariaLabel: 'AFS 用量', valueText: isNum(pct) ? fmtNum(pct, 1) + '%' : '未知'
+    }));
+    var meterBox = meterWrap.firstChild;
+    meterBox.appendChild(el('span', { 'class': 'meter-mark', style: { left: warnPct + '%' }, 'aria-hidden': 'true' }));
+    meterWrap.appendChild(el('div', { 'class': 'afs-scale' }, el('span', null, '0'),
+      el('span', { 'class': 'afs-warn-label ' + (warnPct >= 50 ? 'is-before' : 'is-after'), style: { left: warnPct + '%' } }, '告警线 ' + warnPct + '%'),
+      el('span', null, afs.quota_text || '')));
+    left.appendChild(meterWrap);
+    if (level) {
+      left.appendChild(el('div', { 'class': 'st' }, stIcon(level === 'error' ? 'error' : 'warn', '警告'),
+        '用量已超过 ' + warnPct + '%，注意清理。'));
+    }
+    var remain = isNum(afs.quota_bytes) && isNum(afs.used_bytes) ? Math.max(0, afs.quota_bytes - afs.used_bytes) : null;
+    left.appendChild(el('p', { 'class': 'note' }, '剩余约 ' + fmtCoarseBytes(remain, afs.quota_bytes) +
+      '。sco 返回的容量只精确到 0.1 TB（约 100 GB），所以增速和写满时间是粗略估计，样本越久越准。'));
+
+    var growth = afs.growth_bytes_per_day;
+    var growthText = isNum(growth) ? (growth >= 0 ? '+' : '−') + fmtBytes(Math.abs(growth)) + ' / 天' : '数据不足（需要 6 小时以上的样本）';
+    var fullText;
+    if (isNum(afs.days_to_full)) {
+      fullText = '约 ' + fmtNum(afs.days_to_full, afs.days_to_full < 10 ? 1 : 0) + ' 天后（' +
+        fmtTime(nowSec() + afs.days_to_full * 86400).slice(0, 5) + ' 前后）';
+    } else if (isNum(growth) && growth <= 0) {
+      fullText = '用量没有增长';
+    } else {
+      fullText = '—';
+    }
+    var right = kvList([
+      ['目录', el('span', { 'class': 'mono' }, afs.dir || '—')],
+      ['卷 ID', el('span', { 'class': 'mono' }, afs.volume_id || '—')],
+      ['文件数', fmtInt(afs.used_files) + ' / ' + (isNum(afs.files_quota) ? fmtInt(afs.files_quota) : '不限')],
+      ['状态', afs.state || '—'],
+      ['近期增速', growthText],
+      ['预计写满', fullText],
+      ['数据更新', isNum(src.updated_at) ? fmtAgo(src.updated_at) + '（每 ' + Math.round((S.config ? S.config.afs_poll_seconds : 300) / 60) + ' 分钟一次）' : '—']
+    ]);
+    host.appendChild(el('div', { 'class': 'afs-grid' }, left, right));
+    if (src.ok === false && src.error) {
+      host.appendChild(el('div', { 'class': 'alert lv-error' }, stIcon('error', '错误'), el('div', null, '最近一次获取失败，显示的是上次的值：' + src.error)));
+    }
+    renderAfsTrend();
+  }
+
+  function renderAfsTrend() {
+    var host = $('afs-trend');
+    var h = S.afsHist;
+    if (!h) { fill(host, el('div', { 'class': 'loading' }, '正在加载…')); return; }
+    var pts = (h.points || []).filter(function (p) { return isNum(p.afs_used); });
+    var t1 = nowSec(), t0 = t1 - h.hours * 3600;
+    var note = '';
+    if (pts.length && pts[0].t > t0 + 86400) {
+      // Less than the full window recorded so far: fit the axis to the data.
+      t0 = Math.max(t0, pts[0].t - 1800);
+      note = '本机从 ' + fmtTime(pts[0].t) + ' 开始记录用量，还不满 7 天。';
+    }
+    $('afs-note').textContent = note;
+    Charts.line(host, {
+      times: pts.map(function (p) { return p.t; }),
+      domain: [t0, t1],
+      height: 200,
+      series: [{ label: '已用', color: 'var(--s1)', area: true, values: pts.map(function (p) { return p.afs_used / TB; }) }],
+      yFmt: function (v) { return fmtNum(v, 2) + ' TB'; },
+      yAxisFmt: function (v) { return fmtNum(v, 1) + ' TB'; },
+      emptyTitle: '还没有用量历史',
+      emptyText: '面板每隔几分钟记录一次，运行一段时间后会出现曲线。',
+      ariaLabel: 'AFS 已用容量趋势（TB）',
+      gapSeconds: 3 * 3600
+    });
+    var step = Math.max(1, Math.ceil(pts.length / 60));
+    var rows = [];
+    for (var i = pts.length - 1; i >= 0; i -= step) rows.push([fmtTime(pts[i].t), fmtBytes(pts[i].afs_used)]);
+    fill($('afs-table'), Charts.dataTable([{ label: '时间' }, { label: '已用', num: true }], rows));
+  }
+
+  // ================================================================ events
+
+  /* Merge events by id; returns the ones not seen before. */
+  function mergeEvents(list) {
+    var added = [];
+    (list || []).forEach(function (e) {
+      if (!e || !isNum(e.id)) return;
+      if (!S.events[e.id]) added.push(e);
+      S.events[e.id] = e;
+    });
+    return added;
+  }
+
+  function maxEventId() {
+    var ids = Object.keys(S.events).map(Number);
+    return ids.length ? Math.max.apply(null, ids) : 0;
+  }
+
+  function markSeen(id) {
+    S.lastSeenEvent = id;
+    setPref('last_seen_event', id);
+  }
+
+  function renderUnread() {
+    var max = maxEventId();
+    // Wait for the saved preferences before taking "everything so far" as read.
+    if (S.snap && prefs.loaded) {
+      var reset = S.lastSeenEvent !== null && S.lastSeenEvent > max && (S.snap.events || []).length > 0;
+      if (S.lastSeenEvent === null || reset) markSeen(max);   // first run, or a new database
+      else if (S.tab === 'events' && max > S.lastSeenEvent) markSeen(max);
+    }
+    var seen = S.lastSeenEvent;
+    var n = seen === null ? 0 : Object.keys(S.events).filter(function (id) { return +id > seen; }).length;
+    var badge = $('nav-events');
+    badge.textContent = n ? (n > 99 ? '99+' : String(n)) : '';
+    badge.title = n ? n + ' 条未读事件' : '';
+  }
+
+  function renderEvents() {
+    var list = Object.keys(S.events).map(function (k) { return S.events[k]; });
+    list.sort(function (a, b) { return b.id - a.id; });
+    var kinds = {};
+    list.forEach(function (e) { kinds[e.kind] = 1; });
+    var opts = [['', '全部']].concat(Object.keys(kinds).sort().map(function (k) { return [k, KINDS[k] || k]; }));
+    S.ui.evKind = syncSelect($('ev-kind'), opts, S.ui.evKind);
+    var shown = list.filter(function (e) {
+      return (!S.ui.evLevel || e.level === S.ui.evLevel) && (!S.ui.evKind || e.kind === S.ui.evKind);
+    });
+    var host = $('event-list');
+    clear(host);
+    renderUnread();
+    if (!shown.length) {
+      var li = el('li');
+      Charts.empty(li, list.length ? '没有符合条件的事件' : '还没有事件',
+        list.length ? null : '你的任务开跑、完成、失败，排队过久、存储将满、标准卡空闲等情况都会记在这里。');
+      host.appendChild(li);
+      return;
+    }
+    shown.slice(0, 300).forEach(function (e) {
+      var level = e.level === 'error' ? 'error' : e.level === 'warn' ? 'warn' : 'info';
+      host.appendChild(el('li', { 'class': 'event lv-' + level },
+        stIcon(level),
+        el('div', null,
+          el('span', { 'class': 'event-title' }, e.title || KINDS[e.kind] || e.kind),
+          el('span', { 'class': 'event-level' }, (LEVELS[e.level] || e.level) + ' · ' + (KINDS[e.kind] || e.kind))),
+        el('div', { 'class': 'event-time', title: fmtTimeFull(e.t) }, fmtTime(e.t), el('br'), el('span', { 'class': 'small' }, fmtAgo(e.t))),
+        e.body ? el('div', { 'class': 'event-body' }, e.body) : null,
+        e.job ? el('div', { 'class': 'event-actions' },
+          el('button', { type: 'button', 'class': 'btn-link', onclick: function () { openJob(e.job); } }, '查看任务 ' + e.job)) : null));
+    });
+    if (shown.length > 300) host.appendChild(el('li', { 'class': 'note' }, '只显示最近 300 条。'));
+  }
+
+  // ============================================================== settings
+
+  var NAME_RE = /^[A-Za-z0-9._\/-]*$/;
+  var UUID_RE = /^[0-9A-Fa-f-]*$/;
+  var PROFILE_RE = /^(?:[A-Za-z0-9][A-Za-z0-9._-]*)?$/;
+
+  var FIELD_GROUPS = [
+    {
+      title: '连接', items: [
+        { key: 'workspace', label: '工作空间名称', type: 'text', re: NAME_RE, max: 128, required: true, placeholder: '例如 my-workspace',
+          help: '大装置控制台里的工作空间名（workspace name），即 sco 的 --workspace-name。' },
+        { key: 'user_name', label: '我的账号名', type: 'text', re: NAME_RE, max: 128, placeholder: '你的子账号用户名',
+          help: '用来区分“我的”任务、计算标准卡占用和发提醒。留空时只显示全空间数据。' },
+        { key: 'sco_path', label: 'sco 路径', type: 'text', max: 1024, placeholder: '留空自动查找',
+          help: '留空时依次查找：环境变量 SCO_PATH、~/.sco/bin/sco、PATH 里的 sco。' },
+        { key: 'profile', label: 'sco 配置名（profile）', type: 'text', re: PROFILE_RE, max: 64, placeholder: '一般留空',
+          help: '使用 sco 的非默认 profile 时才需要填写。' }
+      ]
+    },
+    {
+      title: 'AFS 存储', items: [
+        { key: 'afs_volume_id', label: 'AFS 卷 ID', type: 'text', re: UUID_RE, max: 64, placeholder: '留空自动识别',
+          help: '留空时会从你的任务挂载信息里自动识别。' },
+        { key: 'afs_dir', label: 'AFS 目录', type: 'text', re: NAME_RE, max: 128, placeholder: '留空用 /<账号名>',
+          help: '要查看配额的目录，留空时用 /<账号名>。' }
+      ]
+    },
+    {
+      title: '采集与显示', items: [
+        { key: 'poll_seconds', label: '任务轮询间隔', type: 'int', min: 15, max: 600, unit: '秒', help: '每轮调用 sco 拉取活跃任务和新任务，一次约 2 秒。' },
+        { key: 'cci_poll_seconds', label: 'CCI 轮询间隔', type: 'int', min: 30, max: 3600, unit: '秒' },
+        { key: 'afs_poll_seconds', label: 'AFS 轮询间隔', type: 'int', min: 60, max: 86400, unit: '秒' },
+        { key: 'history_hours', label: '历史窗口', type: 'int', min: 1, max: 72, unit: '小时', help: '“近期结束”任务的时间窗口。第一次启动时，后台会回填最近 max(24, 本值) + 24 小时内提交的任务。' },
+        { key: 'retention_days', label: '数据保留', type: 'int', min: 1, max: 90, unit: '天', help: '本机数据库保留多久的历史。' },
+        { key: 'reserved_quota_gpus', label: '标准卡配额', type: 'int', min: 0, max: 1024, unit: '卡', help: '你账号的标准（RESERVED）卡数，用于“标准卡占用”和空闲提醒；0 表示不关心。' },
+        { key: 'ui_refresh_seconds', label: '界面刷新间隔', type: 'int', min: 2, max: 600, unit: '秒', help: '页面多久向本机后端取一次最新快照（不会额外调用 sco）。' },
+        { key: 'port', label: '端口', type: 'int', min: 0, max: 65535,
+          help: '命令行 serve 的默认端口，下次启动时生效；macOS 应用每次使用随机端口，不受此项影响。' },
+        { key: 'show_other_users', label: '显示其他成员', type: 'bool', help: '关闭后“成员”页只显示你自己。' }
+      ]
+    },
+    {
+      title: '通知', items: [
+        { key: 'notify.enabled', label: '启用系统通知', type: 'bool', help: '只针对你自己的任务和资源。事件页始终会记录。' },
+        { key: 'notify.job_running', label: '任务开始运行时通知', type: 'bool' },
+        { key: 'notify.job_finished', label: '任务完成或停止时通知', type: 'bool' },
+        { key: 'notify.job_failed', label: '任务失败时通知', type: 'bool' },
+        { key: 'notify.queue_long_minutes', label: '排队过久阈值', type: 'int', min: 0, max: 10080, unit: '分钟', help: '我的任务排队超过这个时间时提醒；0 表示不提醒。' },
+        { key: 'notify.afs_warn_pct', label: 'AFS 告警阈值', type: 'int', min: 1, max: 100, unit: '%', help: '用量达到这个比例时提醒一次，回落 5 个百分点后复位。' },
+        { key: 'notify.reserved_idle_minutes', label: '标准卡空闲阈值', type: 'int', min: 0, max: 1440, unit: '分钟', help: '标准卡空着超过这个时间时提醒一次。' },
+        { key: 'notify.source_error_cycles', label: '数据源失败轮数', type: 'int', min: 1, max: 100, unit: '轮', help: '某个数据源连续失败这么多轮才提醒。' }
+      ]
+    }
+  ];
+
+  var ALL_FIELDS = [];
+  FIELD_GROUPS.forEach(function (g) { g.items.forEach(function (f) { ALL_FIELDS.push(f); }); });
+  function fieldDef(key) { return ALL_FIELDS.filter(function (f) { return f.key === key; })[0]; }
+
+  function cfgGet(cfg, key) {
+    if (!cfg) return undefined;
+    var parts = key.split('.');
+    return parts.length === 2 ? (cfg[parts[0]] || {})[parts[1]] : cfg[key];
+  }
+
+  function validateField(f, raw) {
+    if (f.type === 'bool') return { value: !!raw };
+    if (f.type === 'int') {
+      var s = String(raw).trim();
+      if (!/^-?\d+$/.test(s)) return { error: f.label + '必须是整数' };
+      var n = parseInt(s, 10);
+      if (n < f.min || n > f.max) return { error: f.label + '必须在 ' + f.min + ' 到 ' + f.max + ' 之间' };
+      return { value: n };
+    }
+    var v = String(raw || '').trim();
+    if (f.required && !v) return { error: '请填写' + f.label };
+    if (f.max && v.length > f.max) return { error: f.label + '太长了（最多 ' + f.max + ' 个字符）' };
+    if (f.re && !f.re.test(v)) {
+      var what = f.re === UUID_RE ? '十六进制数字和短横线' : f.re === PROFILE_RE ? '字母、数字和 . _ -（不能以符号开头）' : '字母、数字和 . _ / -';
+      return { error: f.label + '只能包含' + what };
+    }
+    if (f.key === 'sco_path' && /[\r\n\0]/.test(v)) return { error: 'sco 路径含有非法字符' };
+    return { value: v };
+  }
+
+  function buildField(f, prefix) {
+    var id = (prefix || 'cfg-') + f.key.replace('.', '-');
+    var input;
+    if (f.type === 'bool') {
+      input = el('input', { type: 'checkbox', id: id, 'data-key': f.key });
+      return el('div', { 'class': 'field field-check', 'data-field': f.key },
+        input,
+        el('div', null,
+          el('label', { 'for': id, 'class': 'field-label' }, f.label),
+          f.help ? el('div', { 'class': 'field-help' }, f.help) : null,
+          el('div', { 'class': 'field-err', id: id + '-err', role: 'alert' })));
+    }
+    input = el('input', {
+      type: f.type === 'int' ? 'number' : 'text', id: id, 'data-key': f.key,
+      placeholder: f.placeholder || null, min: f.type === 'int' ? f.min : null, max: f.type === 'int' ? f.max : null,
+      step: f.type === 'int' ? 1 : null, inputmode: f.type === 'int' ? 'numeric' : null,
+      spellcheck: 'false', autocomplete: 'off', 'aria-describedby': id + '-help ' + id + '-err',
+      required: f.required ? true : null
+    });
+    return el('div', { 'class': 'field', 'data-field': f.key },
+      el('label', { 'for': id, 'class': 'field-label' }, f.label, f.required ? el('span', { 'class': 'muted' }, '（必填）') : null),
+      el('div', { 'class': 'field-input' }, input, f.unit ? el('span', { 'class': 'field-unit' }, f.unit) : null),
+      f.help ? el('div', { 'class': 'field-help', id: id + '-help' }, f.help) : null,
+      el('div', { 'class': 'field-err', id: id + '-err', role: 'alert' }));
+  }
+
+  function setFieldValue(root, key, v) {
+    var input = root.querySelector('[data-key="' + key + '"]');
+    if (!input) return;
+    if (input.type === 'checkbox') input.checked = !!v;
+    else input.value = v === null || v === undefined ? '' : String(v);
+  }
+
+  function readFieldValue(root, key) {
+    var input = root.querySelector('[data-key="' + key + '"]');
+    if (!input) return undefined;
+    return input.type === 'checkbox' ? input.checked : input.value;
+  }
+
+  function setFieldError(root, key, msg) {
+    var box = root.querySelector('[data-field="' + key + '"]');
+    if (!box) return;
+    box.classList.toggle('has-err', !!msg);
+    var err = box.querySelector('.field-err');
+    if (err) err.textContent = msg || '';
+    var input = box.querySelector('input');
+    if (input) {
+      if (msg) input.setAttribute('aria-invalid', 'true');
+      else input.removeAttribute('aria-invalid');
+    }
+  }
+
+  /* Validate the given keys in a form; returns {patch, errors, changed}. */
+  function collectForm(root, keys, base) {
+    var patch = {}, errors = [], changed = 0;
+    keys.forEach(function (key) {
+      var f = fieldDef(key);
+      var r = validateField(f, readFieldValue(root, key));
+      setFieldError(root, key, r.error || '');
+      if (r.error) { errors.push({ key: key, msg: r.error }); return; }
+      if (cfgGet(base, key) === r.value) return;
+      changed++;
+      var parts = key.split('.');
+      if (parts.length === 2) {
+        patch[parts[0]] = patch[parts[0]] || {};
+        patch[parts[0]][parts[1]] = r.value;
+      } else {
+        patch[key] = r.value;
+      }
+    });
+    return { patch: patch, errors: errors, changed: changed };
+  }
+
+  function mapServerError(root, msg, keys) {
+    // Server messages start with the field label or key; point at that field.
+    for (var i = 0; i < keys.length; i++) {
+      var f = fieldDef(keys[i]);
+      var bare = keys[i].split('.').pop();
+      if (msg.indexOf(f.label) === 0 || msg.indexOf(bare + ' ') === 0 || msg.indexOf(bare) === 0 ||
+          (f.label && msg.indexOf(f.label.replace(/（.*）/, '')) === 0)) {
+        setFieldError(root, keys[i], msg);
+        return keys[i];
+      }
+    }
+    return null;
+  }
+
+  var settingsBuilt = false;
+  var FORM_KEYS = ALL_FIELDS.map(function (f) { return f.key; });
+
+  function buildSettings() {
+    if (settingsBuilt) return;
+    settingsBuilt = true;
+    var host = $('cfg-fields');
+    FIELD_GROUPS.forEach(function (g) {
+      var fs = el('fieldset', null, el('legend', null, g.title));
+      var grid = el('div', { 'class': 'fields' });
+      g.items.forEach(function (f) { grid.appendChild(buildField(f, 'cfg-')); });
+      fs.appendChild(grid);
+      host.appendChild(fs);
+    });
+    var form = $('cfg-form');
+    form.addEventListener('input', updateDirty);
+    form.addEventListener('change', updateDirty);
+    form.addEventListener('submit', function (e) { e.preventDefault(); saveSettings(); });
+    $('cfg-revert').addEventListener('click', function () {
+      populateSettings();
+      showFormMsg('', false);
+    });
+
+    var exp = $('export-links');
+    var whats = [['active', '活跃任务'], ['recent', '近期结束的任务'], ['users', '成员统计'], ['clusters', '集群统计']];
+    whats.forEach(function (w) {
+      exp.appendChild(el('span', null, w[1]));
+      ['csv', 'json'].forEach(function (fmt) {
+        exp.appendChild(el('a', { href: '/api/export?what=' + w[0] + '&fmt=' + fmt, download: '' }, '下载 ' + fmt.toUpperCase()));
+      });
+    });
+
+    $('btn-doctor').addEventListener('click', runDoctorInSettings);
+    $('btn-notify-test').addEventListener('click', notifyTest);
+  }
+
+  function populateSettings() {
+    if (!S.config) return;
+    var form = $('cfg-form');
+    FORM_KEYS.forEach(function (k) {
+      setFieldValue(form, k, cfgGet(S.config, k));
+      setFieldError(form, k, '');
+    });
+    updateDirty();
+  }
+
+  /* Whether a form value shows the same setting as a config value. */
+  function sameSetting(f, formValue, cfgValue) {
+    if (f.type === 'bool') return !!formValue === !!cfgValue;
+    return String(formValue).trim() === String(cfgValue === null || cfgValue === undefined ? '' : cfgValue);
+  }
+
+  function updateDirty() {
+    if (!S.config) return 0;
+    var form = $('cfg-form');
+    var n = 0;
+    FORM_KEYS.forEach(function (k) {
+      if (!sameSetting(fieldDef(k), readFieldValue(form, k), cfgGet(S.config, k))) n++;
+    });
+    $('cfg-dirty').textContent = n ? '有 ' + n + ' 项未保存的修改' : '';
+    return n;
+  }
+
+  /* After S.config changed underneath the form (for example the backend detected the AFS
+   * volume), update the fields the user has not edited and keep the ones they have. */
+  function refreshSettingsForm(old) {
+    var form = $('cfg-form');
+    FORM_KEYS.forEach(function (k) {
+      var f = fieldDef(k);
+      var now = cfgGet(S.config, k);
+      if (sameSetting(f, readFieldValue(form, k), cfgGet(old, k)) && !sameSetting(f, readFieldValue(form, k), now)) {
+        setFieldValue(form, k, now);
+        setFieldError(form, k, '');
+      }
+    });
+    updateDirty();
+  }
+
+  function showFormMsg(msg, ok) {
+    var box = $('cfg-msg');
+    box.hidden = !msg;
+    box.className = 'form-msg' + (ok ? ' is-ok' : '');
+    box.textContent = msg || '';
+  }
+
+  function saveSettings() {
+    var form = $('cfg-form');
+    if (!S.config) { showFormMsg('还没有读到当前配置，请稍后再试。', false); return; }
+    var r = collectForm(form, FORM_KEYS, S.config);
+    if (r.errors.length) {
+      showFormMsg('有 ' + r.errors.length + ' 项填写不正确：' + r.errors[0].msg, false);
+      var first = form.querySelector('[data-key="' + r.errors[0].key + '"]');
+      if (first) first.focus();
+      return;
+    }
+    if (!r.changed) { showFormMsg('没有需要保存的修改。', true); return; }
+    var btn = $('cfg-save');
+    btn.disabled = true;
+    var portChanged = r.patch.port !== undefined;
+    var wsChanged = r.patch.workspace !== undefined;
+    api('/api/config', { method: 'POST', body: r.patch }).then(function (cfg) {
+      S.config = cfg;
+      populateSettings();
+      var msg = '已保存，采集器正在按新设置跑一轮。';
+      if (wsChanged) msg += '切换工作空间后会清空本机缓存的任务，重新回填历史。';
+      if (portChanged) msg += '端口改动在下次用命令行启动时生效，macOS 应用不受影响。';
+      showFormMsg(msg, true);
+      toast('设置已保存');
+      setTimeout(function () { loadSnapshot(true); }, 1500);
+    }, function (e) {
+      var key = e.status === 400 ? mapServerError(form, e.message, FORM_KEYS) : null;
+      showFormMsg('保存失败：' + e.message, false);
+      if (key) {
+        var input = form.querySelector('[data-key="' + key + '"]');
+        if (input) input.focus();
+      }
+    }).then(function () { btn.disabled = false; });
+  }
+
+  function renderChecks(host, checks) {
+    var ul = el('ul', { 'class': 'checks' });
+    checks.forEach(function (c) {
+      var level = c.ok ? 'good' : c.warn ? 'warn' : 'error';
+      ul.appendChild(el('li', null, stIcon(level, c.ok ? '通过' : c.warn ? '提示' : '未通过'),
+        el('div', { 'class': 'check-name' }, c.name), el('div', { 'class': 'check-detail' }, c.detail || '')));
+    });
+    fill(host, ul);
+    return checks;
+  }
+
+  function runDoctor(host) {
+    fill(host, el('div', { 'class': 'loading' }, '正在自检，通常需要几秒…'));
+    return api('/api/doctor').then(function (d) {
+      return renderChecks(host, d.checks || []);
+    }, function (e) {
+      fill(host, el('div', { 'class': 'alert lv-error' }, stIcon('error', '错误'), el('div', null, '自检失败：' + e.message)));
+      return null;
+    });
+  }
+
+  function runDoctorInSettings() {
+    var btn = $('btn-doctor');
+    btn.disabled = true;
+    runDoctor($('doctor-result')).then(function () { btn.disabled = false; });
+  }
+
+  function notifyTest() {
+    var btn = $('btn-notify-test');
+    var host = $('notify-result');
+    btn.disabled = true;
+    api('/api/notify-test', { method: 'POST' }).then(function (d) {
+      var text;
+      if (d.method === 'native-shell') text = '已交给 macOS 应用发送（它每 15 秒检查一次新事件），稍等片刻。';
+      else if (d.sent) text = '已发送（方式：' + d.method + '）。如果没有弹出，请检查系统的通知设置。';
+      else text = '这台电脑上没有可用的通知方式（' + d.method + '），事件页仍会记录。';
+      fill(host, el('div', { 'class': 'st' }, stIcon(d.sent || d.method === 'native-shell' ? 'good' : 'warn'), text));
+      setTimeout(function () { loadSnapshot(true); }, 800);
+    }, function (e) {
+      fill(host, el('div', { 'class': 'st' }, stIcon('error', '错误'), '发送失败：' + e.message));
+    }).then(function () { btn.disabled = false; });
+  }
+
+  function renderAbout() {
+    var a = S.about || {};
+    var snap = S.snap;
+    var c = snap ? snap.collector || {} : {};
+    var recent = snap && snap.sources.jobs_recent ? snap.sources.jobs_recent : {};
+    var bf = recent.backfill || null;
+    var bfText = backfillText(bf);
+    if (bf && bf.done && isNum(recent.coverage_from)) bfText += '；本机有 ' + fmtTime(recent.coverage_from) + ' 之后提交的任务';
+    fill($('about'), kvList([
+      ['版本', a.version || '—'],
+      ['模式', a.demo ? '演示（模拟数据，不调用 sco）' : '正式'],
+      ['数据目录', a.data_dir ? el('span', { 'class': 'mono' }, a.data_dir) : '—'],
+      ['Python', a.python || '—'],
+      ['采集轮次', isNum(c.cycles) ? c.cycles + ' 轮' + (isNum(c.cycle_ms) ? '，上轮 ' + (c.cycle_ms / 1000).toFixed(1) + ' 秒' : '') : '—'],
+      ['历史回填', bfText],
+      ['只读保证', '只调用 sco 的 list / describe / get-workers / dir-quota 等查询命令；不读取 AccessKey。']
+    ]));
+  }
+
+  function renderSettings() {
+    buildSettings();
+    if (S.config && !$('cfg-form').__populated) {
+      populateSettings();
+      $('cfg-form').__populated = true;
+    }
+    renderAbout();
+  }
+
+  function loadConfig(force) {
+    if (S.config && !force) { if (S.tab === 'settings') renderSettings(); return Promise.resolve(S.config); }
+    return api('/api/config').then(function (cfg) {
+      var old = S.config;
+      S.config = cfg;
+      applyServerPrefs(cfg ? cfg.ui : null);
+      if (old && settingsBuilt && $('cfg-form').__populated) refreshSettingsForm(old);
+      if (S.tab === 'settings') renderSettings();
+      return cfg;
+    }, function (e) {
+      if (!prefs.loaded) { prefs.loaded = true; renderUnread(); }
+      if (S.tab === 'settings') showFormMsg('读取配置失败：' + e.message, false);
+    });
+  }
+
+  function loadAbout() {
+    if (S.about) { renderAbout(); return; }
+    api('/api/about').then(function (a) { S.about = a; renderAbout(); }, function () { /* optional */ });
+  }
+
+  // ================================================================ wizard
+
+  var WIZ_BASIC = ['workspace', 'user_name', 'reserved_quota_gpus'];
+  var WIZ_ADV = ['sco_path', 'profile', 'afs_volume_id', 'afs_dir'];
+
+  function openWizard(force) {
+    if (S.wizard.open) return;
+    if (!force && (S.wizard.dismissed || S.wizard.saved)) return;
+    closeDrawer();
+    toggleStatusPop(false);
+    Charts.hideTip();
+    S.wizard.open = true;
+    S.wizard.returnFocus = document.activeElement;
+    $('wizard').hidden = false;
+    syncModal();
+    wizStep(1);
+  }
+
+  function closeWizard(dismiss) {
+    if (!S.wizard.open) return;
+    S.wizard.open = false;
+    $('wizard').hidden = true;
+    syncModal();
+    if (dismiss) {
+      S.wizard.dismissed = true;
+      try { window.sessionStorage.setItem('scpanel.wizardDismissed', '1'); } catch (e) { /* ignore */ }
+    }
+    var back = S.wizard.returnFocus;
+    if (back && back.isConnected && back !== document.body && back.focus) back.focus({ preventScroll: true });
+  }
+
+  function wizStep(n) {
+    S.wizard.step = n;
+    document.querySelectorAll('#wiz-steps li').forEach(function (li) {
+      var s = +li.getAttribute('data-step');
+      li.className = s === n ? 'is-current' : s < n ? 'is-done' : '';
+      if (s === n) li.setAttribute('aria-current', 'step'); else li.removeAttribute('aria-current');
+    });
+    var body = $('wiz-body'), actions = $('wiz-actions');
+    clear(body);
+    clear(actions);
+    var later = el('button', { type: 'button', 'class': 'btn-link', onclick: function () { closeWizard(true); goTab('settings'); } }, '以后再说');
+
+    if (n === 1) {
+      body.appendChild(el('p', null, '这个面板通过本机已经配置好的商汤大装置命令行工具 ', el('span', { 'class': 'code' }, 'sco'),
+        '，只读地查看工作空间里的任务、排队、CCI 应用和 AFS 存储。它不会创建、停止或删除任何任务，也不会读取你的 AccessKey。'));
+      body.appendChild(el('p', null, '开始前请确认：已经按官方文档安装了 sco，并且在终端里完成了配置（凭据只保存在 sco 自己的配置里）。'));
+      var check = el('div', { 'class': 'loading' }, '正在查找 sco…');
+      body.appendChild(check);
+      api('/api/doctor').then(function (d) {
+        if (S.wizard.step !== 1) return;
+        var checks = (d.checks || []).filter(function (c) { return c.name === '找到 sco' || c.name === 'sco 版本'; });
+        renderChecks(check, checks);
+        check.className = '';
+        var found = checks.filter(function (c) { return c.name === '找到 sco'; })[0];
+        if (found && !found.ok) {
+          check.appendChild(el('p', { 'class': 'note' }, '如果 sco 装在其他位置，可以在下一步的“高级”里填写 sco 路径。'));
+        }
+      }, function (e) {
+        fill(check, el('div', { 'class': 'alert lv-error' }, stIcon('error', '错误'), el('div', null, '检查失败：' + e.message)));
+        check.className = '';
+      });
+      actions.appendChild(later);
+      var next = el('button', { type: 'button', 'class': 'btn btn-primary', onclick: function () { wizStep(2); } }, '下一步');
+      actions.appendChild(next);
+      next.focus();
+    } else if (n === 2) {
+      body.appendChild(el('p', null, '填写工作空间名称和你的账号名。其余都可以以后在“设置”页修改。'));
+      var form = el('form', { id: 'wiz-form', novalidate: true });
+      var grid = el('div', { 'class': 'fields' });
+      WIZ_BASIC.forEach(function (k) { grid.appendChild(buildField(fieldDef(k), 'wiz-')); });
+      form.appendChild(grid);
+      var adv = el('details', null, el('summary', null, '高级（可选）'));
+      var grid2 = el('div', { 'class': 'fields' });
+      WIZ_ADV.forEach(function (k) { grid2.appendChild(buildField(fieldDef(k), 'wiz-')); });
+      adv.appendChild(grid2);
+      form.appendChild(adv);
+      var msg = el('div', { 'class': 'form-msg', role: 'alert', hidden: true });
+      form.appendChild(msg);
+      body.appendChild(form);
+      var keys = WIZ_BASIC.concat(WIZ_ADV);
+      function fillForm(cfg) { keys.forEach(function (k) { setFieldValue(form, k, cfgGet(cfg, k)); }); }
+      if (S.config) fillForm(S.config);
+      // Always start from the configuration the backend has now.
+      loadConfig(true).then(function (cfg) { if (cfg && S.wizard.step === 2) fillForm(cfg); });
+      var save = el('button', { type: 'submit', 'class': 'btn btn-primary', form: 'wiz-form' }, '保存并检查');
+      form.addEventListener('submit', function (e) {
+        e.preventDefault();
+        // The basic fields are always sent; advanced ones only when they differ from the backend.
+        var r1 = collectForm(form, WIZ_BASIC, {});
+        var r2 = collectForm(form, WIZ_ADV, S.config || {});
+        var r = { errors: r1.errors.concat(r2.errors), patch: r1.patch };
+        Object.keys(r2.patch).forEach(function (k) { r.patch[k] = r2.patch[k]; });
+        if (r.errors.length) {
+          var first = form.querySelector('[data-key="' + r.errors[0].key + '"]');
+          if (WIZ_ADV.indexOf(r.errors[0].key) >= 0) adv.open = true;
+          if (first) first.focus();
+          return;
+        }
+        save.disabled = true;
+        api('/api/config', { method: 'POST', body: r.patch }).then(function (cfg) {
+          S.config = cfg;
+          S.wizard.saved = !!(cfg && cfg.workspace);
+          $('cfg-form').__populated = false;
+          wizStep(3);
+          setTimeout(function () { loadSnapshot(true); }, 1500);
+        }, function (e2) {
+          var key = e2.status === 400 ? mapServerError(form, e2.message, keys) : null;
+          if (key && WIZ_ADV.indexOf(key) >= 0) adv.open = true;
+          msg.hidden = false;
+          msg.textContent = '保存失败：' + e2.message;
+        }).then(function () { save.disabled = false; });
+      });
+      actions.appendChild(later);
+      actions.appendChild(el('button', { type: 'button', 'class': 'btn', onclick: function () { wizStep(1); } }, '上一步'));
+      actions.appendChild(save);
+      var ws = form.querySelector('[data-key="workspace"]');
+      if (ws) setTimeout(function () { ws.focus(); }, 0);
+    } else {
+      body.appendChild(el('p', null, '已保存。下面是环境自检的结果：'));
+      var res = el('div');
+      body.appendChild(res);
+      var summary = el('p', { 'class': 'note' });
+      body.appendChild(summary);
+      runDoctor(res).then(function (checks) {
+        if (!checks) return;
+        var bad = checks.filter(function (c) { return !c.ok && !c.warn; });
+        summary.textContent = bad.length
+          ? '有 ' + bad.length + ' 项没通过。可以返回修改，或先进入面板，以后在“设置”页重新自检。'
+          : '一切正常。首次采集需要十几秒，历史任务会在后台回填。';
+      });
+      actions.appendChild(el('button', { type: 'button', 'class': 'btn', onclick: function () { wizStep(2); } }, '返回修改'));
+      var enter = el('button', {
+        type: 'button', 'class': 'btn btn-primary',
+        onclick: function () { closeWizard(false); goTab('overview'); loadSnapshot(true); }
+      }, '进入面板');
+      actions.appendChild(enter);
+      enter.focus();
+    }
+  }
+
+  // ================================================================ loading
+
+  function scheduleSnapshot() {
+    clearTimeout(S.snapTimer);
+    var sec = S.snap && S.snap.config && S.snap.config.ui_refresh_seconds ? S.snap.config.ui_refresh_seconds : 5;
+    if (S.connErr) sec = Math.min(Math.max(sec, 5), 15);
+    if (document.hidden) sec = Math.max(sec, 30);
+    S.snapTimer = setTimeout(function () { loadSnapshot(false); }, sec * 1000);
+  }
+
+  function loadSnapshot(forceRender) {
+    return api('/api/snapshot').then(function (snap) {
+      var changed = !S.snap || forceRender || S.snap.generated_at !== snap.generated_at ||
+        S.snap.setup_required !== snap.setup_required;
+      var wasConnErr = !!S.connErr;
+      S.snap = snap;
+      S.connErr = null;
+      var added = mergeEvents(snap.events);
+      var detected = added.some(function (e) { return e.kind === 'afs_detected'; });
+      if (S.config && (detected || S.config.workspace !== snap.config.workspace || S.config.user_name !== snap.config.user_name)) {
+        loadConfig(true);
+      }
+      renderHeader();
+      if (changed || wasConnErr) {
+        backgroundRender = !forceRender;
+        try { renderTab(); } finally { backgroundRender = false; }
+      }
+      if (snap.setup_required) openWizard(false);
+    }, function (e) {
+      S.connErr = e;
+      renderHeader();
+    }).then(scheduleSnapshot);
+  }
+
+  function loadHistory(force) {
+    var hours = +S.ui.trendRange || 24;
+    var fresh = S.history && S.history.hours === hours && Date.now() - S.historyAt < 55000;
+    if (fresh && !force) { if (S.tab === 'overview' && S.snap) renderTrend(); return; }
+    if (S.historyLoading) return;
+    S.historyLoading = true;
+    if (S.history && S.history.hours !== hours) { /* keep the old frame dimmed */ }
+    if (S.tab === 'overview' && S.snap && !S.snap.setup_required) renderTrend();
+    api('/api/history?hours=' + hours).then(function (h) {
+      S.history = h;
+      S.historyAt = Date.now();
+      S.historyError = null;
+    }, function (e) {
+      S.historyError = e.message;
+    }).then(function () {
+      S.historyLoading = false;
+      if (+S.ui.trendRange !== hours) { loadHistory(true); return; }
+      if (S.tab === 'overview' && S.snap && !S.snap.setup_required) renderTrend();
+    });
+  }
+
+  function loadSpark(force) {
+    if (!force && S.spark && Date.now() - S.sparkAt < 55000) return;
+    api('/api/history?hours=6').then(function (h) {
+      S.spark = h;
+      S.sparkAt = Date.now();
+      if (S.tab === 'overview' && S.snap && !S.snap.setup_required) renderKpis();
+    }, function () { /* sparklines are optional */ });
+  }
+
+  function loadWaits(force) {
+    var hours = +S.ui.qHours || 24;
+    var fresh = S.waits && S.waits.hours === hours && Date.now() - S.waitsAt < 55000;
+    if (fresh && !force) return;
+    if (S.waitsLoading) return;
+    S.waitsLoading = true;
+    if (S.tab === 'queue' && S.snap) renderQueue();
+    api('/api/waits?hours=' + hours).then(function (w) {
+      S.waits = w;
+      S.waitsAt = Date.now();
+      S.waitsError = null;
+    }, function (e) {
+      S.waitsError = e.message;
+    }).then(function () {
+      S.waitsLoading = false;
+      if (+S.ui.qHours !== hours) { loadWaits(true); return; }
+      if (S.tab === 'queue' && S.snap) renderQueue();
+    });
+  }
+
+  function loadAfsHistory(force) {
+    if (!force && S.afsHist && Date.now() - S.afsHistAt < 55000) return;
+    api('/api/history?hours=168').then(function (h) {
+      S.afsHist = h;
+      S.afsHistAt = Date.now();
+      if (S.tab === 'storage' && S.snap && S.snap.afs) renderAfsTrend();
+    }, function () {
+      S.afsHist = { hours: 168, points: [] };
+    });
+  }
+
+  function loadEvents() {
+    if (S.eventsLoaded) { renderEvents(); return; }
+    var after = Math.max(0, maxEventId() - 500);
+    api('/api/events?after=' + after + '&limit=500').then(function (d) {
+      S.eventsLoaded = true;
+      mergeEvents(d.events);
+      if (S.tab === 'events') renderEvents();
+    }, function () { renderEvents(); });
+  }
+
+  function slowLoop() {
+    if (document.hidden) return;
+    if (S.tab !== 'overview') loadSpark(false);
+    loadForTab(true);
+  }
+
+  // ================================================================== init
+
+  function bind() {
+    bindSeg($('theme-seg'), function (v) { applyTheme(v, true); });
+    $('btn-refresh').addEventListener('click', doRefresh);
+    $('status').addEventListener('click', function (e) { e.stopPropagation(); toggleStatusPop(); });
+    $('alert-chip').addEventListener('click', function () { goTab('overview'); });
+    document.addEventListener('click', function (e) {
+      var pop = $('status-pop');
+      if (!pop.hidden && !pop.contains(e.target)) toggleStatusPop(false);
+    });
+    document.addEventListener('keydown', function (e) {
+      if (e.key !== 'Escape') return;
+      if (!$('status-pop').hidden) { toggleStatusPop(false); $('status').focus(); return; }
+      if (!$('drawer').hidden) { closeDrawer(); return; }
+      if (S.wizard.open) closeWizard(true);
+    });
+    window.addEventListener('hashchange', function () { showTab(window.location.hash.slice(1)); });
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden) { loadSnapshot(false); slowLoop(); }
+    });
+    window.addEventListener('scroll', Charts.hideTip, { passive: true });
+
+    // overview trend controls
+    $('trend-scope').addEventListener('change', function () {
+      S.ui.trendScope = S.ui.trendScopeWanted = this.value;
+      setPref('trend_scope', this.value);
+      renderTrend();
+    });
+    setSeg($('trend-metric'), S.ui.trendMetric);
+    bindSeg($('trend-metric'), function (v) { S.ui.trendMetric = v; setPref('trend_metric', v); renderTrend(); });
+    setSeg($('trend-range'), S.ui.trendRange);
+    bindSeg($('trend-range'), function (v) { S.ui.trendRange = +v; setPref('trend_range', +v); loadHistory(true); });
+
+    // job filters
+    $('jf-mine').addEventListener('change', function () { S.jf.mine = this.checked; resetJobPages(); renderJobs(); });
+    $('jf-cluster').addEventListener('change', function () { S.jf.cluster = this.value; resetJobPages(); renderJobs(); });
+    $('jf-phase').addEventListener('change', function () { S.jf.phase = this.value; resetJobPages(); renderJobs(); });
+    $('jf-quota').addEventListener('change', function () { S.jf.quota = this.value; resetJobPages(); renderJobs(); });
+    var qTimer = null;
+    $('jf-q').addEventListener('input', function () {
+      var v = this.value;
+      clearTimeout(qTimer);
+      qTimer = setTimeout(function () { S.jf.q = v; resetJobPages(); if (S.snap) renderJobs(); }, 150);
+    });
+    $('jf-clear').addEventListener('click', function () { setJobFilters({}); if (S.snap) renderJobs(); });
+
+    // queue
+    setSeg($('q-hours'), S.ui.qHours);
+    bindSeg($('q-hours'), function (v) { S.ui.qHours = +v; setPref('queue_hours', +v); loadWaits(true); });
+    setSeg($('q-quota'), S.ui.qQuota);
+    bindSeg($('q-quota'), function (v) { S.ui.qQuota = v; setPref('queue_quota', v); if (S.snap) renderQueue(); });
+
+    // CCI filters
+    $('cf-mine').addEventListener('change', function () { S.cf.mine = this.checked; cciTable().page = 0; renderCci(); });
+    $('cf-state').addEventListener('change', function () { S.cf.state = this.value; cciTable().page = 0; renderCci(); });
+    $('cf-cluster').addEventListener('change', function () { S.cf.cluster = this.value; cciTable().page = 0; renderCci(); });
+    var cTimer = null;
+    $('cf-q').addEventListener('input', function () {
+      var v = this.value;
+      clearTimeout(cTimer);
+      cTimer = setTimeout(function () { S.cf.q = v; cciTable().page = 0; if (S.snap) renderCci(); }, 150);
+    });
+
+    // events
+    setSeg($('ev-level'), S.ui.evLevel);
+    bindSeg($('ev-level'), function (v) { S.ui.evLevel = v; renderEvents(); });
+    $('ev-kind').addEventListener('change', function () { S.ui.evKind = this.value; renderEvents(); });
+
+    // drawer
+    $('drawer-close').addEventListener('click', closeDrawer);
+    $('drawer-backdrop').addEventListener('click', closeDrawer);
+  }
+
+  function resetJobPages() {
+    if (_jobTables) { _jobTables.active.page = 0; _jobTables.recent.page = 0; }
+  }
+
+  function init() {
+    applyTheme(themePref(), false);
+    bind();
+    showTab(window.location.hash.slice(1) || 'overview');
+    loadSnapshot(true);
+    loadConfig(true);
+    setInterval(tick, 1000);
+    setInterval(slowLoop, 60000);
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+})();

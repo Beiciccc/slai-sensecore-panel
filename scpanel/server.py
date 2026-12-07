@@ -1,0 +1,514 @@
+"""Local HTTP server: the web UI and a token-protected JSON API, bound to 127.0.0.1."""
+
+import csv
+import hmac
+import html
+import io
+import json
+import logging
+import os
+import platform
+import secrets
+import socketserver
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, unquote, urlsplit
+
+from . import __version__
+from . import config as config_mod
+from . import metrics, model, paths
+from .collector import doctor_checks
+from .sco import JOB_NAME_RE, ScoError
+
+log = logging.getLogger("scpanel.server")
+
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+       "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'")
+# The cookie name carries the port: browsers share cookies across ports of one host, so
+# each panel instance needs its own name.
+COOKIE_PREFIX = "scpanel_t_"
+TOKEN_HEADER = "X-SCPanel-Token"
+MAX_BODY = 65536
+MAX_RECENT_JOBS = 2000
+
+CONTENT_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".ico": "image/x-icon",
+    ".json": "application/json; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+    ".woff2": "font/woff2",
+}
+
+LANDING = ("<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
+           "<title>SLAI 算力面板</title></head><body style=\"font-family:-apple-system,"
+           "sans-serif;padding:3em;line-height:1.6\"><h1>SLAI 算力面板</h1>"
+           "<p>请从应用菜单或命令行打印的链接打开。</p></body></html>")
+
+TIME_FIELDS = ("created", "started", "completed", "suspended", "updated")
+
+# index.html carries this empty tag. When the page is opened with the token (the ?t= link
+# or the X-SCPanel-Token header) it is filled in, so the front end can keep the token and
+# send it in the X-SCPanel-Token header. The cookie never carries the token: it holds a
+# separate secret that only allows GET requests.
+TOKEN_META = b'<meta name="scpanel-token" content="">'
+HTML_TAG = b'<html lang="zh-CN">'
+
+
+def _iso_utc(t):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t)) if t else ""
+
+
+def build_summary(snap):
+    """Small status block for the menu bar; ``mine`` is None when no account name is set."""
+    s = snap["summary"]
+    keys = ("running_gpus", "queued_gpus", "running_jobs", "queued_jobs")
+    has_me = bool(snap["config"].get("user_name"))
+    mine = {k: s["mine"][k] for k in keys} if has_me else None
+    ws = {k: s["ws"][k] for k in keys}
+    src = snap["sources"]["jobs_active"]
+    if snap["setup_required"]:
+        status = "setup"
+    elif src["ok"] is False and (src["updated_at"] is None or src.get("fails", 0) >= 3
+                                 or src.get("error_kind") in ("auth", "not_installed")):
+        status = "error"
+    elif src["ok"] is not True or any(v.get("stale") for v in snap["sources"].values()):
+        status = "stale"
+    else:
+        status = "ok"
+    if snap["setup_required"]:
+        title = "未设置"
+    else:
+        base = mine if has_me else ws
+        title = "▶%d ⏳%d" % (base["running_jobs"], base["queued_jobs"])
+    return {"status": status, "title": title, "mine": mine, "ws": ws,
+            "alerts": len(snap["alerts"]), "updated_at": _iso_utc(src.get("updated_at")),
+            "demo": snap.get("demo", False)}
+
+
+def _flatten(row, prefix=""):
+    out = {}
+    for k, v in row.items():
+        key = prefix + k
+        if isinstance(v, dict):
+            out.update(_flatten(v, key + "."))
+        elif isinstance(v, list):
+            out[key] = json.dumps(v, ensure_ascii=False)
+        elif k in TIME_FIELDS and isinstance(v, (int, float)) and not isinstance(v, bool):
+            out[key] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(v))
+        else:
+            out[key] = v
+    return out
+
+
+def _csv_safe(v):
+    if isinstance(v, bool):
+        return "true" if v else "false"  # as in the JSON export
+    if isinstance(v, str) and v[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + v
+    return "" if v is None else v
+
+
+def _ordered(row, fields):
+    """``row`` with ``fields`` first, in that order; any other keys follow as they come."""
+    out = {k: row[k] for k in fields if k in row}
+    out.update((k, v) for k, v in row.items() if k not in out)
+    return out
+
+
+def to_csv(rows, fields=()):
+    """CSV text. ``fields`` fixes the order of the leading columns (and the header of an
+    empty export); columns not listed follow in the order they first appear."""
+    flat = [_flatten(r) for r in rows]
+    fields = list(fields)
+    known = set(fields)
+    for r in flat:
+        for k in r:
+            if k not in known:
+                known.add(k)
+                fields.append(k)
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(fields)
+    for r in flat:
+        w.writerow([_csv_safe(r.get(f)) for f in fields])
+    return "﻿" + buf.getvalue()
+
+
+def _int_arg(q, key, default, lo, hi):
+    try:
+        v = int((q.get(key) or [default])[0])
+    except (TypeError, ValueError):
+        v = default
+    return max(lo, min(hi, v))
+
+
+class PanelApp:
+    """Everything the request handler needs."""
+
+    def __init__(self, cfg_store, store, collector, sco, notifier=None, data_dir="", demo=False,
+                 token=None, clock=time.time):
+        self.cfg_store = cfg_store
+        self.store = store
+        self.collector = collector
+        self.sco = sco
+        self.notifier = notifier
+        self.data_dir = data_dir
+        self.demo = demo
+        self.token = token or secrets.token_urlsafe(24)
+        self.cookie_secret = secrets.token_urlsafe(24)
+        self.clock = clock
+
+
+class PanelHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def server_bind(self):
+        # Skip the reverse DNS lookup done by HTTPServer.server_bind.
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "scpanel/" + __version__
+    sys_version = ""
+
+    @property
+    def app(self):
+        return self.server.app
+
+    def log_message(self, fmt, *args):
+        # Only the path is logged; the query string may carry the token.
+        log.debug("%s %s", self.command, urlsplit(self.path).path)
+
+    # ------------------------------------------------------------ helpers
+
+    def _host_ok(self):
+        host = (self.headers.get("Host") or "").strip().lower()
+        port = self.server.server_address[1]
+        return host in ("127.0.0.1:%d" % port, "localhost:%d" % port)
+
+    @staticmethod
+    def _equal(value, secret):
+        return bool(value) and hmac.compare_digest(value.encode("utf-8"), secret.encode("utf-8"))
+
+    def _match(self, value):
+        return self._equal(value, self.app.token)
+
+    def _header_ok(self):
+        return self._match(self.headers.get(TOKEN_HEADER) or "")
+
+    def _cookie_name(self):
+        return COOKIE_PREFIX + str(self.server.server_address[1])
+
+    def _cookie_ok(self):
+        # Parsed by hand: other local web apps on 127.0.0.1 set cookies of all shapes, and
+        # one malformed cookie must not hide ours.
+        name = self._cookie_name()
+        for raw in self.headers.get_all("Cookie") or ():
+            for part in raw.split(";"):
+                k, sep, v = part.strip().partition("=")
+                if sep and k.strip() == name and self._equal(v.strip().strip('"'), self.app.cookie_secret):
+                    return True
+        return False
+
+    def _send(self, status, body, ctype, headers=None):
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Security-Policy", CSP)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _json(self, status, obj, headers=None):
+        body = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        self._send(status, body, "application/json; charset=utf-8", headers)
+
+    def _error(self, status, message, **extra):
+        payload = {"error": message}
+        payload.update(extra)
+        self._json(status, payload)
+
+    # ------------------------------------------------------------- routing
+
+    def do_GET(self):
+        if not self._host_ok():
+            return self._error(403, "forbidden host")
+        parts = urlsplit(self.path)
+        path, q = parts.path, parse_qs(parts.query)
+        try:
+            if path in ("/", "/index.html"):
+                return self._index(q)
+            if path in ("/favicon.svg", "/favicon.ico"):
+                return self._favicon()
+            if path.startswith("/static/"):
+                return self._static(path[len("/static/"):])
+            if path.startswith("/api/"):
+                if path != "/api/health" and not (self._header_ok() or self._cookie_ok()):
+                    return self._error(401, "unauthorized")
+                handler = GET_ROUTES.get(path)
+                if handler is None:
+                    return self._error(404, "not found")
+                return handler(self, q)
+            return self._error(404, "not found")
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception:
+            log.exception("GET %s failed", path)
+            try:
+                self._error(500, "internal error")
+            except OSError:
+                pass
+
+    def do_POST(self):
+        if not self._host_ok():
+            return self._error(403, "forbidden host")
+        path = urlsplit(self.path).path
+        if not self._header_ok():
+            return self._error(403, "missing or invalid %s header" % TOKEN_HEADER)
+        origin = self.headers.get("Origin")
+        port = self.server.server_address[1]
+        if origin and origin.lower() not in ("http://127.0.0.1:%d" % port, "http://localhost:%d" % port):
+            return self._error(403, "forbidden origin")
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return self._error(400, "bad Content-Length")
+        if length > MAX_BODY:
+            return self._error(413, "request too large")
+        raw = self.rfile.read(length) if length > 0 else b""
+        body = None
+        if raw.strip():
+            try:
+                body = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                return self._error(400, "请求体不是合法的 JSON")
+        handler = POST_ROUTES.get(path)
+        if handler is None:
+            return self._error(404, "not found")
+        try:
+            return handler(self, body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception:
+            log.exception("POST %s failed", path)
+            self._error(500, "internal error")
+
+    # ------------------------------------------------------------ pages
+
+    def _index(self, q):
+        headers = {}
+        t = (q.get("t") or [""])[0]
+        with_token = False
+        if t and self._match(t):
+            headers["Set-Cookie"] = "%s=%s; HttpOnly; SameSite=Strict; Path=/" % (
+                self._cookie_name(), self.app.cookie_secret)
+            with_token = True
+        elif self._header_ok():
+            with_token = True
+        elif not self._cookie_ok():
+            return self._send(401, LANDING.encode("utf-8"), "text/html; charset=utf-8")
+        index = os.path.join(paths.web_dir(), "index.html")
+        try:
+            with open(index, "rb") as f:
+                body = f.read()
+        except OSError:
+            body = LANDING.replace("请从应用菜单或命令行打印的链接打开。", "界面文件缺失。").encode("utf-8")
+        if with_token:
+            filled = '<meta name="scpanel-token" content="%s">' % html.escape(self.app.token, quote=True)
+            body = body.replace(TOKEN_META, filled.encode("utf-8"), 1)
+        # Paint the saved theme on the first frame instead of after /api/config returns.
+        try:
+            theme = (self.app.cfg_store.get().get("ui") or {}).get("theme")
+        except Exception:
+            theme = None
+        if theme in ("light", "dark"):
+            body = body.replace(HTML_TAG, b'<html lang="zh-CN" data-theme="' + theme.encode("ascii") + b'">', 1)
+        self._send(200, body, "text/html; charset=utf-8", headers)
+
+    def _favicon(self):
+        icon = os.path.join(paths.web_dir(), "favicon.svg")
+        if not os.path.isfile(icon):
+            return self._error(404, "not found")
+        with open(icon, "rb") as f:
+            self._send(200, f.read(), "image/svg+xml")
+
+    def _static(self, rel):
+        if not (self._cookie_ok() or self._header_ok()):
+            return self._error(401, "unauthorized")
+        rel = unquote(rel)
+        segments = rel.split("/")
+        if (not rel or "\\" in rel or "\x00" in rel or rel.startswith("/")
+                or any(s in ("", ".", "..") for s in segments)):
+            return self._error(404, "not found")
+        base = os.path.realpath(paths.web_dir())
+        full = os.path.realpath(os.path.join(base, *segments))
+        if not full.startswith(base + os.sep) or not os.path.isfile(full):
+            return self._error(404, "not found")
+        ctype = CONTENT_TYPES.get(os.path.splitext(full)[1].lower(), "application/octet-stream")
+        with open(full, "rb") as f:
+            self._send(200, f.read(), ctype)
+
+    # -------------------------------------------------------------- API
+
+    def api_health(self, q):
+        self._json(200, {"ok": True, "version": __version__})
+
+    def api_about(self, q):
+        self._json(200, {"version": __version__, "demo": self.app.demo, "data_dir": self.app.data_dir,
+                         "python": platform.python_version()})
+
+    def api_snapshot(self, q):
+        self._json(200, self.app.collector.snapshot())
+
+    def api_summary(self, q):
+        self._json(200, build_summary(self.app.collector.snapshot()))
+
+    def api_history(self, q):
+        cfg = self.app.cfg_store.get()
+        hours = _int_arg(q, "hours", 24, 1, cfg["retention_days"] * 24)
+        now = self.app.clock()
+        points = metrics.downsample(self.app.store.history_since(now - hours * 3600), 600)
+        self._json(200, {"hours": hours, "points": points})
+
+    def api_waits(self, q):
+        hours = _int_arg(q, "hours", 24, 1, 24 * 7)
+        now = self.app.clock()
+        jobs = self.app.store.jobs_started_since(now - hours * 3600)
+        self._json(200, metrics.waits_report(jobs, now, hours))
+
+    def api_jobs(self, q):
+        scope = (q.get("scope") or ["active"])[0]
+        if scope == "active":
+            return self._json(200, {"jobs": self.app.collector.snapshot()["jobs"]})
+        if scope != "recent":
+            return self._error(400, "scope 只能是 active 或 recent")
+        cfg = self.app.cfg_store.get()
+        hours = _int_arg(q, "hours", 24, 1, cfg["retention_days"] * 24)
+        now = self.app.clock()
+        jobs = [model.refresh(j, now, cfg["user_name"])
+                for j in self.app.store.jobs_created_since(now - hours * 3600) if not model.is_active(j)]
+        jobs.sort(key=lambda j: j.get("created") or 0, reverse=True)
+        self._json(200, {"jobs": jobs[:MAX_RECENT_JOBS]})
+
+    def api_job(self, q):
+        name = (q.get("name") or [""])[0]
+        if not JOB_NAME_RE.match(name):
+            return self._error(400, "invalid job name")
+        cfg = self.app.cfg_store.get()
+        if not cfg["workspace"]:
+            return self._error(409, "尚未设置工作空间")
+        now = self.app.clock()
+        sco = self.app.sco
+        try:
+            job = model.normalize_job(sco.describe_job(cfg["workspace"], name), cfg["user_name"], now)
+        except ScoError as e:
+            return self._error(404 if e.kind == "not_found" else 502, e.message, kind=e.kind)
+        self.app.store.upsert_jobs([job], seen=now)
+        result = {"job": job, "workers": []}
+        if model.is_active(job):
+            try:
+                result["workers"] = sco.get_workers(cfg["workspace"], name)
+            except ScoError as e:
+                result["workers_error"] = e.message
+        self._json(200, result)
+
+    def api_events(self, q):
+        after = _int_arg(q, "after", 0, 0, 2 ** 62)
+        limit = _int_arg(q, "limit", 100, 1, 500)
+        self._json(200, {"events": self.app.store.events_after(after, limit)})
+
+    def api_config_get(self, q):
+        self._json(200, self.app.cfg_store.get())
+
+    def api_export(self, q):
+        what = (q.get("what") or ["active"])[0]
+        fmt = (q.get("fmt") or ["csv"])[0]
+        key = {"active": "jobs", "recent": "recent", "users": "users", "clusters": "clusters"}.get(what)
+        if key is None or fmt not in ("csv", "json"):
+            return self._error(400, "what 或 fmt 参数不正确")
+        rows = self.app.collector.snapshot()[key]
+        # Active and recent jobs come from different places (memory and the database), so
+        # give both the same fixed column order.
+        fields = model.JOB_FIELDS if key in ("jobs", "recent") else ()
+        name = "scpanel-%s-%s.%s" % (what, time.strftime("%Y%m%d-%H%M"), fmt)
+        headers = {"Content-Disposition": 'attachment; filename="%s"' % name}
+        if fmt == "json":
+            body = json.dumps([_ordered(r, fields) for r in rows], ensure_ascii=False, indent=1)
+            return self._send(200, body.encode("utf-8"), "application/json; charset=utf-8", headers)
+        self._send(200, to_csv(rows, fields).encode("utf-8"), "text/csv; charset=utf-8", headers)
+
+    def api_doctor(self, q):
+        checks = doctor_checks(self.app.cfg_store.get(), self.app.sco, self.app.data_dir)
+        self._json(200, {"checks": checks})
+
+    def api_config_post(self, body):
+        if not isinstance(body, dict):
+            return self._error(400, "请求体必须是 JSON 对象")
+        try:
+            cfg = self.app.cfg_store.update(body, from_api=True)
+        except config_mod.ConfigError as e:
+            return self._error(400, str(e))
+        if set(body) - {"ui"}:
+            # Display preferences alone do not need a new collection round.
+            self.app.collector.wake()
+        self._json(200, cfg)
+
+    def api_refresh(self, body):
+        self.app.collector.wake()
+        self._json(200, {"ok": True})
+
+    def api_notify_test(self, body):
+        notifier = self.app.notifier
+        sent = notifier.send("测试通知", "这是一条测试通知，通知功能正常。") if notifier else False
+        self.app.store.add_event(self.app.clock(), "warn", "notify_test", "测试通知",
+                                 "这是一条测试通知，通知功能正常。")
+        self._json(200, {"ok": True, "sent": sent, "method": notifier.method() if notifier else "none"})
+
+
+GET_ROUTES = {
+    "/api/health": Handler.api_health,
+    "/api/about": Handler.api_about,
+    "/api/snapshot": Handler.api_snapshot,
+    "/api/summary": Handler.api_summary,
+    "/api/history": Handler.api_history,
+    "/api/waits": Handler.api_waits,
+    "/api/jobs": Handler.api_jobs,
+    "/api/job": Handler.api_job,
+    "/api/events": Handler.api_events,
+    "/api/config": Handler.api_config_get,
+    "/api/export": Handler.api_export,
+    "/api/doctor": Handler.api_doctor,
+}
+
+POST_ROUTES = {
+    "/api/config": Handler.api_config_post,
+    "/api/refresh": Handler.api_refresh,
+    "/api/notify-test": Handler.api_notify_test,
+}
+
+
+def make_server(app, port, host="127.0.0.1", fallback=True):
+    """Bind the server. If ``port`` is taken and ``fallback`` is true, use a random free port;
+    otherwise the OSError propagates (an explicitly requested port must not move silently)."""
+    try:
+        httpd = PanelHTTPServer((host, port), Handler)
+    except OSError as e:
+        if port == 0 or not fallback:
+            raise
+        log.warning("port %d unavailable (%s), using a random port", port, e.strerror or e)
+        httpd = PanelHTTPServer((host, 0), Handler)
+    httpd.app = app
+    return httpd
