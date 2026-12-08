@@ -1520,7 +1520,14 @@ class BackendTests(unittest.TestCase):
                    open_window=lambda *a, **kw: "fake")
         sh.tray = FakeTray(sh)
         b = sh.backend
-        self.addCleanup(b.stop)
+        # Stop inline, not with addCleanup: cleanups run after tearDown has removed the
+        # temporary folder, and Windows cannot delete a database that is still open.
+        try:
+            self._restart_while_polling(sh, b)
+        finally:
+            b.stop()
+
+    def _restart_while_polling(self, sh, b):
         self.assertTrue(b.start())
         polls = []
         release = b._release
