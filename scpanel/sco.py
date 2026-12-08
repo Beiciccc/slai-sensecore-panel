@@ -8,6 +8,7 @@ printed by ``sco`` also live here.
 import calendar
 import json
 import logging
+import ntpath
 import os
 import re
 import shutil
@@ -17,6 +18,12 @@ import threading
 import time
 
 log = logging.getLogger("scpanel.sco")
+
+_WINDOWS = os.name == "nt"
+# The subprocess module defines these only on Windows.
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+CREATE_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+TASKKILL_TIMEOUT = 5
 
 ALLOWED_COMMANDS = (
     ("acp", "jobs", "list"),
@@ -414,19 +421,69 @@ def parse_afs(text):
 
 # ---------------------------------------------------------------- runner
 
-def find_executable(configured=""):
-    """Locate sco: configured path, $SCO_PATH, ~/.sco/bin/sco, then PATH."""
-    exe_name = "sco.exe" if os.name == "nt" else "sco"
-    candidates = []
+def sco_candidates(configured="", environ=None, windows=None):
+    """Paths where sco may be installed, most specific first (PATH is searched after these).
+
+    The official installers put sco in ``$SCO_HOME/bin`` when that is set and in
+    ``~/.sco/bin`` otherwise. On Windows the installer script prefers ``%HOME%`` over the
+    user profile folder when HOME is set, so that location is tried as well.
+    """
+    env = os.environ if environ is None else environ
+    windows = _WINDOWS if windows is None else windows
+    exe_name = "sco.exe" if windows else "sco"
+    found = []
+
+    def add(path):
+        if path and path not in found:
+            found.append(path)
+
     if configured:
-        candidates.append(os.path.expanduser(configured))
-    if os.environ.get("SCO_PATH"):
-        candidates.append(os.path.expanduser(os.environ["SCO_PATH"]))
-    candidates.append(os.path.join(os.path.expanduser("~"), ".sco", "bin", exe_name))
-    for c in candidates:
+        add(os.path.expanduser(configured))
+    if env.get("SCO_PATH"):
+        add(os.path.expanduser(env["SCO_PATH"]))
+    if env.get("SCO_HOME"):
+        add(os.path.join(os.path.expanduser(env["SCO_HOME"]), "bin", exe_name))
+    add(os.path.join(os.path.expanduser("~"), ".sco", "bin", exe_name))
+    if windows and env.get("HOME"):
+        add(os.path.join(env["HOME"], ".sco", "bin", exe_name))
+    return found
+
+
+def find_executable(configured=""):
+    """Locate sco: the configured path, $SCO_PATH, the install locations, then PATH."""
+    for c in sco_candidates(configured):
         if os.path.isfile(c) and os.access(c, os.X_OK):
             return c
-    return shutil.which(exe_name)
+    return shutil.which("sco.exe" if _WINDOWS else "sco")
+
+
+def _system_tool(name, environ=None):
+    """Full path of a program in the Windows system folder, so a file of the same name in
+    the working directory or early on PATH is never run instead."""
+    env = os.environ if environ is None else environ
+    root = env.get("SystemRoot") or env.get("SYSTEMROOT") or env.get("windir")
+    if root:
+        path = ntpath.join(root, "System32", name)
+        if os.path.isfile(path):
+            return path
+    return name
+
+
+def taskkill_tree(pid):
+    """Windows: kill process ``pid`` and all its descendants. True on success.
+
+    The sco launcher starts the regional sco.exe as a child; killing only the launcher would
+    leave that child running and holding our output pipes open.
+    """
+    try:
+        result = subprocess.run([_system_tool("taskkill.exe"), "/F", "/T", "/PID", str(int(pid))],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, timeout=TASKKILL_TIMEOUT,
+                                creationflags=CREATE_NO_WINDOW, check=False)
+    except (OSError, subprocess.SubprocessError, ValueError) as e:
+        log.warning("taskkill failed: %s", e)
+        return False
+    return result.returncode == 0
 
 
 class Sco:
@@ -456,11 +513,14 @@ class Sco:
             raise ScoError("not_installed", "找不到 sco 可执行文件")
         env = dict(os.environ)
         env["NO_COLOR"] = "1"
-        # Table output prints times in the local zone; ask for UTC (the parser also
-        # applies the printed offset, so this is a second safeguard).
+        # Table output prints times in the local zone; ask for UTC. Go ignores TZ on
+        # Windows, so the parser applying the printed UTC offset is what makes times right.
         env["TZ"] = "UTC"
         kwargs = {}
-        if os.name == "posix":
+        if _WINDOWS:
+            # No console window may flash up when the windowless desktop app runs sco.exe.
+            kwargs["creationflags"] = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+        elif os.name == "posix":
             kwargs["start_new_session"] = True
         with self._procs_lock:
             if self._closed:
@@ -484,6 +544,14 @@ class Sco:
 
     @staticmethod
     def _signal(proc):
+        if _WINDOWS:
+            if taskkill_tree(proc.pid):
+                return
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            return
         try:
             if os.name == "posix":
                 os.killpg(proc.pid, signal.SIGKILL)

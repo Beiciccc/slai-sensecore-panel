@@ -601,7 +601,7 @@ class StopTests(unittest.TestCase):
     def test_stop_kills_running_sco_calls(self):
         with tempfile.TemporaryDirectory() as d:
             script = os.path.join(d, "sco")
-            with open(script, "w") as f:
+            with open(script, "w", encoding="utf-8") as f:
                 f.write("#!/bin/sh\nsleep 30\n")
             os.chmod(script, stat.S_IRWXU)
             cfg = ConfigStore(os.path.join(d, "config.json"))

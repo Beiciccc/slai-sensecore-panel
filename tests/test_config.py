@@ -3,6 +3,7 @@ import os
 import stat
 import tempfile
 import unittest
+from unittest import mock
 
 import _util  # noqa: F401  (sets sys.path)
 
@@ -114,7 +115,7 @@ class TrustedScoTests(unittest.TestCase):
 
     def make(self, name, mode=0o700, where=None):
         path = os.path.join(where or self.dir, name)
-        with open(path, "w") as f:
+        with open(path, "w", encoding="utf-8") as f:
             f.write("#!/bin/sh\n")
         os.chmod(path, mode)
         return path
@@ -179,7 +180,7 @@ class TrustedScoTests(unittest.TestCase):
         self.assertEqual(apply_patch(hand, {"sco_path": ""}, from_api=True)["sco_path"], "")
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "config.json")
-            with open(path, "w") as f:
+            with open(path, "w", encoding="utf-8") as f:
                 json.dump({"sco_path": fake}, f)
             cs = ConfigStore(path)
             self.assertEqual(cs.get()["sco_path"], fake)
@@ -188,7 +189,86 @@ class TrustedScoTests(unittest.TestCase):
             self.assertEqual(cs.update({"sco_path": fake + "2"})["sco_path"], fake + "2")
 
 
+class WindowsTrustedScoTests(unittest.TestCase):
+    """The Windows rules (run anywhere): sco.exe is accepted unless it is in a temp folder."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        base = self.tmp.name
+        self.temp = os.path.join(base, "Temp")
+        self.tmp2 = os.path.join(base, "Tmp")
+        self.safe = os.path.join(base, "Programs", "sco", "bin")
+        for d in (self.temp, self.tmp2, self.safe):
+            os.makedirs(d)
+        patches = [mock.patch.object(config, "_WINDOWS", True),
+                   mock.patch.dict(os.environ, {"TEMP": self.temp, "TMP": self.tmp2})]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    @staticmethod
+    def make(where, name="sco.exe"):
+        path = os.path.join(where, name)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(path, stat.S_IRWXU)
+        return path
+
+    def rejected(self, path):
+        with self.assertRaises(ConfigError) as ctx:
+            check_trusted_sco(path)
+        msg = str(ctx.exception)
+        self.assertTrue(msg.startswith("sco 路径"), msg)
+        self.assertIn("config.json", msg)
+        return msg
+
+    def test_accepts_sco_outside_temp(self):
+        check_trusted_sco(self.make(self.safe))
+        check_trusted_sco(self.make(self.safe, "sco"))
+        other = os.path.join(self.safe, "upper")
+        os.mkdir(other)
+        check_trusted_sco(self.make(other, "SCO.EXE"))
+        self.assertIn("文件名", self.rejected(self.make(self.safe, "sco.cmd")))
+
+    def test_rejects_temp_folders(self):
+        for root in (self.temp, self.tmp2):
+            nested = os.path.join(root, "x")
+            os.makedirs(nested, exist_ok=True)
+            self.assertIn("临时目录", self.rejected(self.make(root)))
+            self.assertIn("临时目录", self.rejected(self.make(nested)))
+        if os.name == "nt":
+            # Paths are case-insensitive there.
+            self.assertIn("临时目录", self.rejected(self.make(self.temp).upper()))
+
+    def test_rejects_link_into_temp(self):
+        target = self.make(self.temp)
+        link = os.path.join(self.safe, "sco.exe")
+        try:
+            os.symlink(target, link)
+        except (OSError, NotImplementedError):
+            self.skipTest("cannot create symbolic links here")
+        self.assertIn("临时目录", self.rejected(link))
+
+    def test_unset_temp_variables(self):
+        with mock.patch.dict(os.environ, {"TEMP": "", "TMP": ""}):
+            check_trusted_sco(self.make(self.temp))
+
+
 class StoreTests(unittest.TestCase):
+    def test_saved_file_has_single_line_endings(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "config.json")
+            config.write_json_atomic(path, {"a": 1, "b": "中文"})
+            with open(path, "rb") as f:
+                raw = f.read()
+            self.assertNotIn(b"\r\r", raw)
+            if os.name != "nt":
+                self.assertNotIn(b"\r", raw)
+            self.assertEqual(json.loads(raw.decode("utf-8")), {"a": 1, "b": "中文"})
+
     def test_roundtrip_and_permissions(self):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "config.json")
@@ -207,7 +287,7 @@ class StoreTests(unittest.TestCase):
     def test_bad_file_values_fall_back(self):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "config.json")
-            with open(path, "w") as f:
+            with open(path, "w", encoding="utf-8") as f:
                 json.dump({"poll_seconds": 3, "workspace": "ok-ws", "extra": 1, "notify": {"afs_warn_pct": 500}}, f)
             cfg = ConfigStore(path).get()
             self.assertEqual(cfg["poll_seconds"], 30)
@@ -219,22 +299,22 @@ class StoreTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "config.json")
             for bad in ("{not json", "[1, 2]"):
-                with open(path, "w") as f:
+                with open(path, "w", encoding="utf-8") as f:
                     f.write(bad)
                 self.assertEqual(ConfigStore(path).get(), config.DEFAULTS)
                 # The broken file is kept next to the new one, not overwritten.
-                with open(path + ".invalid") as f:
+                with open(path + ".invalid", encoding="utf-8") as f:
                     self.assertEqual(f.read(), bad)
-                with open(path) as f:
+                with open(path, encoding="utf-8") as f:
                     self.assertEqual(json.load(f), config.DEFAULTS)
 
     @staticmethod
     def edit_by_hand(path, change):
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             data = json.load(f)
         data.update(change)
         mtime = os.stat(path).st_mtime_ns
-        with open(path, "w") as f:
+        with open(path, "w", encoding="utf-8") as f:
             json.dump(data, f)
         os.utime(path, ns=(mtime + 5 * 10 ** 9, mtime + 5 * 10 ** 9))
 
@@ -251,7 +331,7 @@ class StoreTests(unittest.TestCase):
             self.assertEqual(cfg["workspace"], "demo-ws")
             self.assertEqual(cfg["ui"], {"theme": "light"})
             self.assertEqual(cs.get(), cfg)
-            with open(path) as f:
+            with open(path, encoding="utf-8") as f:
                 self.assertEqual(json.load(f), cfg)
             # Its own saves are not mistaken for hand edits.
             cs.update({"ui": {"theme": "dark"}})
@@ -262,13 +342,13 @@ class StoreTests(unittest.TestCase):
             path = os.path.join(d, "config.json")
             cs = ConfigStore(path)
             mtime = os.stat(path).st_mtime_ns
-            with open(path, "w") as f:
+            with open(path, "w", encoding="utf-8") as f:
                 f.write('{"workspace": "demo-ws",')
             os.utime(path, ns=(mtime + 5 * 10 ** 9, mtime + 5 * 10 ** 9))
             with self.assertRaises(ConfigError) as ctx:
                 cs.update({"ui": {"theme": "dark"}})
             self.assertIn("config.json", str(ctx.exception))
-            with open(path) as f:
+            with open(path, encoding="utf-8") as f:
                 self.assertEqual(f.read(), '{"workspace": "demo-ws",')
             self.assertEqual(cs.get()["ui"], {})
 

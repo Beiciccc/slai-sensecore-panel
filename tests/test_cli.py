@@ -1,3 +1,4 @@
+import errno
 import io
 import json
 import logging
@@ -7,15 +8,19 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import types
 import unittest
+import urllib.error
 import urllib.request
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
 
 from _util import NOW, ROOT
 
 from scpanel import __main__ as cli
-from scpanel import paths
+from scpanel import __version__, paths
 from scpanel.collector import Collector
 from scpanel.config import ConfigStore
 from scpanel.demo import FakeSco
@@ -40,7 +45,34 @@ class ArgTests(unittest.TestCase):
         buf = io.StringIO()
         with redirect_stdout(buf):
             self.assertEqual(cli.main(["version"]), 0)
-        self.assertEqual(buf.getvalue().strip(), "scpanel 0.1.0")
+        self.assertEqual(buf.getvalue().strip(), "scpanel %s" % __version__)
+        self.assertEqual(__version__, "0.2.0")
+
+    def test_app_command(self):
+        a = cli.parse_args(["app"])
+        self.assertEqual((a.cmd, a.demo, a.background, a.quit, a.autostart, a.self_test, a.data_dir),
+                         ("app", False, False, False, None, None, None))
+        a = cli.parse_args(["--demo", "app", "--background", "--data-dir", "d"])
+        self.assertEqual((a.cmd, a.demo, a.background, a.data_dir), ("app", True, True, "d"))
+        self.assertTrue(cli.parse_args(["app", "--quit"]).quit)
+        self.assertEqual(cli.parse_args(["app", "--autostart", "on"]).autostart, "on")
+        self.assertEqual(cli.parse_args(["app", "--autostart", "off"]).autostart, "off")
+        self.assertEqual(cli.parse_args(["app", "--demo", "--self-test", "st.json"]).self_test, "st.json")
+        self.assertIn("app", cli.COMMANDS)
+        with redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                cli.parse_args(["app", "--autostart", "maybe"])
+            with self.assertRaises(SystemExit):
+                cli.parse_args(["serve", "--background"])
+
+    def test_app_is_handed_to_the_desktop_package(self):
+        seen = []
+        fake = types.ModuleType("scpanel.desktop")
+        fake.main = lambda args: seen.append(args) or 7
+        with mock.patch.dict(sys.modules, {"scpanel.desktop": fake}):
+            self.assertEqual(cli.main(["app", "--background", "--demo"]), 7)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual((seen[0].cmd, seen[0].background, seen[0].demo), ("app", True, True))
 
 
 class RenderTests(unittest.TestCase):
@@ -125,7 +157,7 @@ class FileModeTests(unittest.TestCase):
 
     def test_log_files_stay_private_after_rotation(self):
         path = os.path.join(self.tmp.name, "panel.log")
-        with open(path, "w") as f:
+        with open(path, "w", encoding="utf-8") as f:
             f.write("old\n")
         os.chmod(path, 0o644)
         cli.setup_logging(path)
@@ -138,10 +170,141 @@ class FileModeTests(unittest.TestCase):
             self.assertEqual(_mode(p), 0o600, p)
 
 
+class StdioTests(unittest.TestCase):
+    def test_missing_streams_go_to_devnull(self):
+        with mock.patch.object(sys, "stdout", None), mock.patch.object(sys, "stderr", None):
+            cli.prepare_stdio()
+            try:
+                self.assertEqual(sys.stdout.name, os.devnull)
+                self.assertEqual(sys.stderr.name, os.devnull)
+                print("✓ 中文")
+                sys.stderr.write("✗\n")
+            finally:
+                sys.stdout.close()
+                sys.stderr.close()
+
+    def test_windows_replaces_unencodable_characters(self):
+        raw = io.BytesIO()
+        gbk = io.TextIOWrapper(raw, encoding="gbk")
+        with mock.patch.object(cli, "_WINDOWS", True), mock.patch.object(sys, "stdout", gbk), \
+                mock.patch.object(sys, "stderr", io.StringIO()):
+            cli.prepare_stdio()  # a StringIO has no reconfigure(); that is fine
+            print("✓ 自检通过")
+            gbk.flush()
+        self.assertEqual(raw.getvalue().decode("gbk"), "? 自检通过\n")
+
+    @unittest.skipIf(os.name == "nt", "checks the POSIX branch")
+    def test_posix_streams_are_left_alone(self):
+        stream = mock.Mock()
+        with mock.patch.object(sys, "stdout", stream):
+            cli.prepare_stdio()
+        stream.reconfigure.assert_not_called()
+
+
+class FakeKernel32:
+    def __init__(self, handle=42):
+        self.handle = handle
+        self.calls = []
+
+    def OpenProcess(self, access, inherit, pid):
+        self.calls.append(("OpenProcess", access, inherit, pid))
+        return self.handle
+
+    def WaitForSingleObject(self, handle, ms):
+        self.calls.append(("WaitForSingleObject", handle, ms))
+        return 0
+
+    def CloseHandle(self, handle):
+        self.calls.append(("CloseHandle", handle))
+        return 1
+
+
+class WindowsCommandTests(unittest.TestCase):
+    """Windows branches of the command line, run anywhere with the system calls replaced."""
+
+    def watch(self, kernel, last_error=0):
+        fired = threading.Event()
+        with mock.patch.object(cli, "_WINDOWS", True), \
+                mock.patch.object(cli, "_kernel32", return_value=kernel), \
+                mock.patch.object(cli, "_last_error", return_value=last_error), \
+                mock.patch.object(cli.os, "getppid", return_value=1234):
+            cli._watch_parent(fired.set)
+        return fired.wait(5)
+
+    def test_watch_parent_waits_on_the_process_handle(self):
+        k = FakeKernel32()
+        self.assertTrue(self.watch(k))
+        for _ in range(100):
+            if ("CloseHandle", 42) in k.calls:
+                break
+            time.sleep(0.01)
+        self.assertEqual(k.calls, [("OpenProcess", cli.SYNCHRONIZE, False, 1234),
+                                   ("WaitForSingleObject", 42, cli.INFINITE),
+                                   ("CloseHandle", 42)])
+        self.assertEqual((cli.SYNCHRONIZE, cli.INFINITE), (0x00100000, 0xFFFFFFFF))
+
+    def test_watch_parent_when_parent_is_gone_or_hidden(self):
+        # No such process: the parent exited already.
+        self.assertTrue(self.watch(FakeKernel32(handle=None), last_error=cli.ERROR_INVALID_PARAMETER))
+        # Access denied: nothing to watch, nothing fired.
+        k = FakeKernel32(handle=None)
+        self.assertFalse(self.watch(k, last_error=5))
+        self.assertEqual([c[0] for c in k.calls], ["OpenProcess"])
+        # No ctypes support at all.
+        with mock.patch.object(cli, "_WINDOWS", True), \
+                mock.patch.object(cli, "_kernel32", side_effect=AttributeError("WinDLL")):
+            self.assertIsNone(cli._parent_waiter(1234))
+
+    def test_screen_clearing(self):
+        with mock.patch.object(cli, "_WINDOWS", True), \
+                mock.patch.object(cli, "_enable_vt", return_value=False), \
+                mock.patch.object(cli.os, "system") as system:
+            cli._screen_clearer()()
+        system.assert_called_once_with("cls")
+        buf = io.StringIO()
+        with mock.patch.object(cli, "_WINDOWS", True), \
+                mock.patch.object(cli, "_enable_vt", return_value=True), \
+                mock.patch.object(cli.os, "system") as system, redirect_stdout(buf):
+            cli._screen_clearer()()
+        system.assert_not_called()
+        self.assertEqual(buf.getvalue(), "\x1b[H\x1b[2J")
+        # Without kernel32 (not Windows) enabling ANSI codes simply fails.
+        with mock.patch.object(cli, "_kernel32", side_effect=AttributeError("WinDLL")):
+            self.assertFalse(cli._enable_vt())
+
+    def test_port_error_reasons(self):
+        self.assertEqual(cli._port_error_reason(OSError(errno.EADDRINUSE, "in use")), "已被占用")
+        with mock.patch.object(cli, "_WINDOWS", True):
+            self.assertEqual(cli._port_error_reason(OSError(10013, "forbidden")), "已被占用或被系统保留")
+        with mock.patch.object(cli, "_WINDOWS", False):
+            self.assertIn("forbidden", cli._port_error_reason(OSError(10013, "forbidden")))
+
+    def test_serve_reports_reserved_port(self):
+        with tempfile.TemporaryDirectory() as d:
+            args = cli.parse_args(["serve", "--demo", "--no-browser", "--port", "8800", "--data-dir", d])
+            err = io.StringIO()
+            with mock.patch.object(cli, "_WINDOWS", True), \
+                    mock.patch.object(cli, "make_server", side_effect=OSError(10013, "forbidden")), \
+                    redirect_stderr(err):
+                self.assertEqual(cli.cmd_serve(args), 1)
+            _reset_logging()
+        self.assertIn("端口 8800 已被占用或被系统保留", err.getvalue())
+
+
+def _reset_logging():
+    logger = logging.getLogger("scpanel")
+    for h in list(logger.handlers):
+        logger.removeHandler(h)
+        h.close()
+    logger.addHandler(logging.NullHandler())
+
+
 def _env(home):
     env = dict(os.environ)
     env["SCPANEL_HOME"] = home
     env["PYTHONPATH"] = ROOT
+    # Pipes on Windows use the ANSI code page unless told otherwise.
+    env["PYTHONIOENCODING"] = "utf-8"
     return env
 
 
@@ -174,9 +337,46 @@ class ProcessTests(unittest.TestCase):
                 t0 = time.time()
                 proc.terminate()
                 rest, _ = proc.communicate(timeout=20)
-            self.assertEqual(proc.returncode, 0)
+            if os.name != "nt":
+                # terminate() sends SIGTERM, which the panel handles by shutting down cleanly.
+                # On Windows it is TerminateProcess, a hard kill with exit code 1.
+                self.assertEqual(proc.returncode, 0)
             self.assertLess(time.time() - t0, 4)  # within the app shell's grace period
             self.assertEqual(rest, b"")  # nothing else on stdout after the ready line
+
+    @unittest.skipIf(os.name == "nt", "uses a shell script as the browser")
+    def test_serve_opens_the_browser_with_a_launch_code(self):
+        with tempfile.TemporaryDirectory() as home:
+            record = os.path.join(home, "opened.txt")
+            browser = os.path.join(home, "browser.sh")
+            with open(browser, "w", encoding="utf-8") as f:
+                f.write('#!/bin/sh\nprintf "%%s" "$1" > "%s.tmp" && mv "%s.tmp" "%s"\n'
+                        % (record, record, record))
+            os.chmod(browser, stat.S_IRWXU)
+            env = _env(home)
+            env["BROWSER"] = browser
+            proc = subprocess.Popen([sys.executable, "-m", "scpanel", "serve", "--demo", "--announce",
+                                     "--port", "0"], cwd=ROOT, env=env,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                ready = json.loads(proc.stdout.readline().decode("utf-8"))
+                deadline = time.time() + 30
+                while not os.path.exists(record) and time.time() < deadline:
+                    time.sleep(0.05)
+                with open(record, encoding="utf-8") as f:
+                    opened = f.read()
+                base = "http://127.0.0.1:%d" % ready["port"]
+                self.assertTrue(opened.startswith(base + "/?c="), opened)
+                self.assertNotIn(ready["token"], opened)
+                with urllib.request.urlopen(opened, timeout=10) as r:
+                    self.assertIn('content="%s"' % ready["token"], r.read().decode("utf-8"))
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(opened, timeout=10)
+                self.assertEqual(ctx.exception.code, 401)
+                ctx.exception.close()
+            finally:
+                proc.terminate()
+                proc.communicate(timeout=20)
 
     def test_busy_explicit_port_exits(self):
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

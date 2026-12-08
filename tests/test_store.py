@@ -27,8 +27,12 @@ class StoreTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_wal(self):
-        with sqlite3.connect(self.path) as db:
+        # Closed right away: on Windows an open database file cannot be deleted afterwards.
+        db = sqlite3.connect(self.path)
+        try:
             self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+        finally:
+            db.close()
 
     def test_newer_update_wins(self):
         self.store.upsert_jobs([job("pt-a", "running", NOW - 100, started=NOW - 100)], seen=NOW)

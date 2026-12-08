@@ -11,6 +11,11 @@ import threading
 
 log = logging.getLogger("scpanel.config")
 
+_WINDOWS = os.name == "nt"
+# Without O_BINARY, a descriptor from os.open is in text mode on Windows and the C runtime
+# turns every "\n" into "\r\n" a second time, after the text layer already did.
+O_BINARY = getattr(os, "O_BINARY", 0)
+
 DEFAULTS = {
     "sco_path": "",
     "profile": "",
@@ -196,13 +201,26 @@ _SCO_PATH_HINT = ("如果确实要用这个文件，请先退出面板，再直�
                   "（数据目录在设置页底部的“关于”里），然后重新打开。")
 
 
+def _inside(path, root):
+    """True if ``path`` is ``root`` or lies below it (case-insensitive where the OS is)."""
+    p = os.path.normcase(os.path.realpath(path))
+    for r in {os.path.abspath(root), os.path.realpath(root)}:
+        r = os.path.normcase(r)
+        try:
+            if os.path.commonpath([p, r]) == r:
+                return True
+        except ValueError:
+            pass  # different drives
+    return False
+
+
 def check_trusted_sco(path):
     """Raise ConfigError unless ``path`` looks like a sco binary only its owner can change.
 
     Applied when sco_path is changed through the HTTP API, so a leaked API token cannot
     point the panel at an arbitrary program. Editing config.json by hand is not limited.
     """
-    names = ("sco", "sco.exe") if os.name == "nt" else ("sco",)
+    names = ("sco", "sco.exe") if _WINDOWS else ("sco",)
 
     def fail(reason):
         raise ConfigError("%s%s" % (reason, _SCO_PATH_HINT))
@@ -210,11 +228,22 @@ def check_trusted_sco(path):
     path = os.path.expanduser(path)
     if not os.path.isabs(path):
         fail("sco 路径必须是绝对路径。")
-    if os.path.basename(path) not in names:
+    name = os.path.basename(path)
+    if _WINDOWS:
+        name = name.lower()  # file names are case-insensitive there
+    if name not in names:
         fail("sco 路径的文件名必须是 %s。" % " 或 ".join(names))
     real = os.path.realpath(path)
     if not os.path.isfile(real) or not os.access(real, os.X_OK):
         fail("sco 路径不是可执行文件。")
+    if _WINDOWS:
+        # File ACLs are not checked on Windows. The temporary folders are refused because
+        # any program running as the user drops files there.
+        for var in ("TEMP", "TMP"):
+            root = os.environ.get(var)
+            if root and (_inside(path, root) or _inside(real, root)):
+                fail("sco 路径在临时目录 %s 里，各种程序都会往那里放文件。" % root)
+        return
     if os.name != "posix":
         return
     trusted = (os.getuid(), 0)
@@ -299,7 +328,7 @@ def public_config(cfg):
 
 def write_json_atomic(path, data):
     tmp = path + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | O_BINARY, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2, sort_keys=True)
         f.write("\n")

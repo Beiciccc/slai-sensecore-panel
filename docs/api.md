@@ -1,6 +1,6 @@
 # HTTP 接口与快照格式
 
-本文描述 `scpanel/server.py` 实际提供的接口，版本 0.1.0。前端页面、macOS 外壳和你自己的脚本都通过这些接口取数据。
+本文描述 `scpanel/server.py` 实际提供的接口，版本 0.2.0。前端页面、macOS 外壳和你自己的脚本都通过这些接口取数据。
 所有接口都只在本机 `127.0.0.1` 上提供，返回 UTF-8 JSON（导出接口除外）。
 
 ## 启动与发现
@@ -13,6 +13,10 @@
 
 令牌由 `secrets.token_urlsafe(24)` 在每次启动时生成，在进程退出前一直有效，不写入任何文件，也不写进日志（请求日志只记录路径，不记录查询串）。
 启动时还会另外生成一个同样长度的随机 cookie 密钥，见下文。
+
+没有加 `--no-browser` 时，`serve` 打开默认浏览器用的链接是 `http://127.0.0.1:<端口>/?c=<一次性启动码>`，不带令牌（见下文“一次性启动码”）。
+Windows 和 Linux 桌面应用（`python3 -m scpanel app`）在自己的进程里运行同一个服务，不打印链接，也不支持 `--announce`；
+它打开面板窗口和“在浏览器中打开”用的也是一次性启动码。它的“重启后端”沿用原来的令牌和 cookie 密钥，并尽量沿用原来的端口。
 
 ## 访问控制
 
@@ -27,17 +31,33 @@
 
 页面入口：
 
-- `GET /` 或 `GET /index.html`：带有效的 `?t=<令牌>` 时设置 cookie `scpanel_t_<端口>=<cookie 密钥>; HttpOnly; SameSite=Strict; Path=/`
-  并返回页面；带有效的 cookie 或 `X-SCPanel-Token` 请求头时也返回页面；否则返回 401 和一个简短的说明页（“请从应用菜单或命令行打印的链接打开”）。
+- `GET /` 或 `GET /index.html`：带有效的 `?t=<令牌>` 或有效的 `?c=<一次性启动码>` 时设置 cookie
+  `scpanel_t_<端口>=<cookie 密钥>; HttpOnly; SameSite=Strict; Path=/` 并返回页面；带有效的 cookie 或 `X-SCPanel-Token` 请求头时也返回页面；
+  否则返回 401 和一个简短的说明页（“请从应用菜单或命令行打印的链接打开”）。
 - cookie 的值是启动时单独生成的密钥，不是令牌，所以拿到 cookie 也不能发 POST。浏览器不按端口区分 cookie，
   名字里带上端口号后，同一台机器上的几个面板互不覆盖。解析 `Cookie` 头时逐项按 `;` 和 `=` 拆开，其他本地网页应用留下的格式不规范的 cookie 会被忽略。
-- 只有当这次页面请求本身带了有效的 `?t=` 或请求头时，页面里的 `<meta name="scpanel-token" content="">` 才会填入令牌；
+- 只有当这次页面请求本身带了有效的 `?t=`、有效的 `?c=` 或请求头时，页面里的 `<meta name="scpanel-token" content="">` 才会填入令牌；
   只凭 cookie 打开的页面里它是空的。所以前端在拿到令牌（来自 meta 或 `?t=`）后把它存进 `localStorage` 的 `scpanel_token`
   （`localStorage` 按来源隔离，端口不同就互不可见），把 `?t=` 从地址栏去掉，之后的请求都用它加 `X-SCPanel-Token` 请求头。
-  后端重启后令牌和 cookie 密钥都会换新，旧页面的请求会得到 401 或 403，页面顶部提示“会话已过期”，并继续显示最后一次取到的数据。
+  `?c=` 留在地址栏里也没关系：它已经用过，刷新页面时靠 cookie 和 `localStorage` 里的令牌。
+  后端重启后令牌和 cookie 密钥都会换新（Windows、Linux 桌面应用的“重启后端”除外），旧页面的请求会得到 401 或 403，
+  页面顶部提示“会话已过期”，并继续显示最后一次取到的数据。
 - 配置里 `ui.theme` 是 `light` 或 `dark` 时，返回的页面会写成 `<html lang="zh-CN" data-theme="…">`，第一帧就按保存的主题绘制。
 - `GET /favicon.svg`、`GET /favicon.ico`：图标，不需要令牌。
 - `GET /static/<文件>`：`scpanel/web/` 下的静态文件。含 `..`、空段、反斜杠或解析后不在该目录内的路径一律 404。
+
+### 一次性启动码（`GET /?c=<码>`）
+
+程序自己启动浏览器时，链接会出现在浏览器进程的命令行里，并在浏览器运行期间一直可见；在 Linux 上任何用户都能从
+`/proc/<pid>/cmdline` 读到。所以这类链接不带令牌，而是带一个一次性启动码：
+
+- 启动码由 `PanelApp.issue_launch_code(ttl=120)` 生成（`secrets.token_urlsafe(18)`，24 个 URL 安全字符），
+  `PanelApp.launch_url()` 返回 `http://127.0.0.1:<端口>/?c=<新码>`。同时最多保留 32 个未用的启动码，再多时丢掉最早的。
+- 未用过、并且在 120 秒内（按单调时钟）的启动码与 `?t=<令牌>` 效果相同：返回 200，页面里填入令牌，并设置 cookie。
+- 启动码在第一次匹配时就作废，不管它是否已经过期；并发请求同一个码时只有一个成功。用过、过期或不认识的启动码当作没带令牌：
+  没有 cookie 时返回 401 说明页，有 cookie 时返回不含令牌的页面，都不设置 cookie。
+- 同时带有效的 `?t=` 时以令牌为准，启动码不会被用掉。`Host` 头不对的请求在检查启动码之前就返回 403，也不会用掉启动码。
+- 启动码只对页面入口有效，不能用来访问 `/api/*`、`/static/*`，也不能放在 `X-SCPanel-Token` 请求头里。
 
 所有响应都带：
 
@@ -55,7 +75,7 @@ Cache-Control: no-store
 
 | 方法和路径 | 说明 |
 |---|---|
-| `GET /api/health` | `{"ok": true, "version": "0.1.0"}`，不需要令牌 |
+| `GET /api/health` | `{"ok": true, "version": "0.2.0"}`，不需要令牌 |
 | `GET /api/about` | `{"version", "demo", "data_dir", "python"}` |
 | `GET /api/snapshot` | 完整快照，见下文 |
 | `GET /api/summary` | 菜单栏用的小摘要 |
@@ -157,6 +177,7 @@ worker 信息不保存。
 ```
 
 事件类型见下文。macOS 外壳启动时先取最新 id 作为基线，之后每 15 秒用 `after` 轮询。
+Windows、Linux 桌面应用不轮询这个接口：它和后端在同一个进程里，采集器产生事件时直接调用它的通知器。
 
 ### GET /api/config 与 POST /api/config
 
@@ -170,10 +191,11 @@ worker 信息不保存。
 成功时返回新的完整配置，并唤醒采集线程按新配置立即跑一轮。只改 `ui` 时不唤醒采集线程、不重新同步，也不产生事件。
 如果面板运行期间 `config.json` 被手动改过（按修改时间、大小和 inode 判断），保存前先读回文件内容，再在它上面应用这次更新，
 所以手动修改不会被覆盖。读回的文件不是合法的 JSON 对象时返回 400，文件和配置都保持不变。
-`port` 只影响命令行 `serve`，下次启动才生效；macOS 应用总是用随机端口。
+`port` 只影响命令行 `serve`，下次启动才生效；桌面应用（macOS、Windows、Linux）总是用随机端口。
 
 - `sco_path`：通过这个接口只能改成空字符串（自动查找），或同时满足以下条件的路径：绝对路径；文件名是 `sco`（Windows 上也可以是 `sco.exe`）；
   是普通的可执行文件；属于当前用户或 root；同组用户和其他用户都不能写；所在目录不是所有用户都可写（符号链接两端的目录都检查）。
+  Windows 上文件名不区分大小写，不检查属主和写权限，改为要求路径（字面路径和解析符号链接后的路径都算）不在 `%TEMP%`、`%TMP%` 下。
   不满足时返回 400，说明以“sco 路径”开头，指出哪一条不满足，并提示先退出面板、直接编辑数据目录里的 `config.json`、再重新打开。
   值没有变化时不检查。手动编辑 `config.json` 和环境变量 `SCO_PATH` 不受这个限制。
   这样即使令牌泄露，也不能借面板运行任意程序。`profile` 仍按原来的字符规则校验。
@@ -186,7 +208,16 @@ worker 信息不保存。
 
 - `/api/refresh`：唤醒采集线程立即跑一轮，返回 `{"ok": true}`。
 - `/api/notify-test`：发一条测试通知，并写入一条 `warn` 级别、类型为 `notify_test` 的事件（供 macOS 外壳转成原生通知）。
-  返回 `{"ok": true, "sent": true, "method": "osascript"}`，`method` 可能是 `osascript`、`notify-send`、`native-shell`（由外壳发）或 `none`。
+  返回 `{"ok": true, "sent": true, "method": "osascript"}`。`method` 是当前通知器的发送方式：
+
+  | `method` | 含义 |
+  |---|---|
+  | `osascript` | macOS，命令行 `serve` 直接发 |
+  | `notify-send` | Linux，命令行 `serve` 直接发 |
+  | `powershell-toast` | Windows，命令行 `serve` 用 Windows PowerShell 弹出 Toast（以 Windows PowerShell 的名义显示） |
+  | `native-shell` | 后端不发，由 macOS 外壳按事件转发（`SCPANEL_NATIVE_NOTIFY=1`） |
+  | `desktop-shell` | Windows、Linux 桌面应用：通知已交给托盘，在 2 秒内成批显示；`sent` 只表示已经入队 |
+  | `none` | 这台电脑上没有可用的通知方式，只记录事件 |
 
 ### GET /api/export
 

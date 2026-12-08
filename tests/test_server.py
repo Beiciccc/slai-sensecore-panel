@@ -4,6 +4,7 @@ import http.client
 import io
 import json
 import os
+import socket
 import stat
 import tempfile
 import threading
@@ -12,11 +13,12 @@ from unittest import mock
 
 import _util  # noqa: F401
 
-from scpanel import model
+from scpanel import __version__, model
+from scpanel import server as server_mod
 from scpanel.collector import Collector
 from scpanel.config import ConfigStore
 from scpanel.demo import FakeSco
-from scpanel.server import CSP, PanelApp, build_summary, make_server, to_csv
+from scpanel.server import CSP, PanelApp, PanelHTTPServer, build_summary, make_server, to_csv
 from scpanel.store import Store
 
 # Cookies other local web apps on 127.0.0.1 may set; none of them may hide the panel's own.
@@ -38,6 +40,7 @@ class ServerTests(unittest.TestCase):
         cls.app = PanelApp(cls.cfg, cls.store, cls.collector, cls.sco, None, data_dir=d, demo=True)
         cls.httpd = make_server(cls.app, 0)
         cls.port = cls.httpd.server_address[1]
+        cls.app.port = cls.port
         cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
         cls.thread.start()
 
@@ -83,7 +86,7 @@ class ServerTests(unittest.TestCase):
     def test_health_without_token(self):
         resp, data = self.request("GET", "/api/health")
         self.assertEqual(resp.status, 200)
-        self.assertEqual(json.loads(data), {"ok": True, "version": "0.1.0"})
+        self.assertEqual(json.loads(data), {"ok": True, "version": __version__})
 
     def test_snapshot_requires_token(self):
         resp, _ = self.request("GET", "/api/snapshot")
@@ -203,6 +206,78 @@ class ServerTests(unittest.TestCase):
         resp, body = self.request("GET", "/")
         self.assertNotIn(self.app.token, body.decode())
 
+    # -------------------------------------------------------- launch codes
+
+    def assert_page_with_token(self, resp, body):
+        self.assertEqual(resp.status, 200)
+        self.assertIn('<meta name="scpanel-token" content="%s">' % self.app.token, body.decode())
+        cookie = resp.getheader("Set-Cookie")
+        self.assertTrue(cookie.startswith("%s=%s;" % (self.cookie_name(), self.app.cookie_secret)), cookie)
+        for attr in ("HttpOnly", "SameSite=Strict", "Path=/"):
+            self.assertIn(attr, cookie)
+
+    def assert_page_without_token(self, resp, body, cookie):
+        self.assertEqual(resp.status, 200 if cookie else 401)
+        self.assertNotIn(self.app.token, body.decode())
+        self.assertIsNone(resp.getheader("Set-Cookie"))
+
+    def test_launch_code_opens_the_page_once(self):
+        code = self.app.issue_launch_code()
+        self.assertNotIn(self.app.token, code)
+        self.assertGreaterEqual(len(code), 24)
+        resp, body = self.request("GET", "/?c=%s" % code)
+        self.assert_page_with_token(resp, body)
+        # Used up: the same link is now a link without a token.
+        resp, body = self.request("GET", "/?c=%s" % code)
+        self.assert_page_without_token(resp, body, cookie=False)
+        self.assertIn("请从应用菜单或命令行打印的链接打开", body.decode())
+        resp, body = self.request("GET", "/?c=%s" % code, cookie=True)
+        self.assert_page_without_token(resp, body, cookie=True)
+        self.assertIn('<meta name="scpanel-token" content="">', body.decode())
+
+    def test_launch_url(self):
+        url = self.app.launch_url()
+        prefix = "http://127.0.0.1:%d/?c=" % self.port
+        self.assertTrue(url.startswith(prefix), url)
+        self.assertNotIn(self.app.token, url)
+        self.assertNotEqual(url, self.app.launch_url())  # a new code every time
+        resp, body = self.request("GET", url[len("http://127.0.0.1:%d" % self.port):])
+        self.assert_page_with_token(resp, body)
+        unbound = PanelApp(self.cfg, self.store, self.collector, self.sco)
+        with self.assertRaises(RuntimeError):
+            unbound.launch_url()
+
+    def test_expired_wrong_and_foreign_codes(self):
+        expired = self.app.issue_launch_code(ttl=0)
+        for c in (expired, "wrong", "", self.app.token, self.app.cookie_secret, "%E4%B8%AD"):
+            resp, body = self.request("GET", "/?c=%s" % c)
+            self.assert_page_without_token(resp, body, cookie=False)
+            resp, body = self.request("GET", "/?c=%s" % c, cookie=True)
+            self.assert_page_without_token(resp, body, cookie=True)
+        # The token still works next to a bad code, and does not use up a good one.
+        code = self.app.issue_launch_code()
+        resp, body = self.request("GET", "/?c=wrong&t=%s" % self.app.token)
+        self.assert_page_with_token(resp, body)
+        resp, body = self.request("GET", "/?c=%s&t=%s" % (code, self.app.token))
+        self.assert_page_with_token(resp, body)
+        resp, body = self.request("GET", "/?c=%s" % code)
+        self.assert_page_with_token(resp, body)
+
+    def test_launch_code_does_not_open_the_api(self):
+        code = self.app.issue_launch_code()
+        for path in ("/api/snapshot?c=%s" % code, "/static/app.js?c=%s" % code):
+            resp, _ = self.request("GET", path)
+            self.assertEqual(resp.status, 401, path)
+        resp, _ = self.request("POST", "/api/refresh", token=code)
+        self.assertEqual(resp.status, 403)
+        resp, _ = self.request("GET", "/api/snapshot", token=code)
+        self.assertEqual(resp.status, 401)
+        # Wrong Host: refused before the code is looked at, so it stays usable.
+        resp, _ = self.request("GET", "/?c=%s" % code, host="evil.example.com")
+        self.assertEqual(resp.status, 403)
+        resp, body = self.request("GET", "/?c=%s" % code)
+        self.assert_page_with_token(resp, body)
+
     def test_index_carries_saved_theme(self):
         resp, body = self.request("GET", "/", cookie=True)
         self.assertIn('<html lang="zh-CN">', body.decode())
@@ -218,7 +293,7 @@ class ServerTests(unittest.TestCase):
         resp, _ = self.request("GET", "/api/about")
         self.assertIn(resp.status, (401, 403))
         about = self.get_json("/api/about")
-        self.assertEqual(about["version"], "0.1.0")
+        self.assertEqual(about["version"], __version__)
         self.assertTrue(about["demo"])
         self.assertEqual(about["data_dir"], self.tmp.name)
         self.assertIn("python", about)
@@ -372,7 +447,7 @@ class ServerTests(unittest.TestCase):
             fake = os.path.join(d, "not-sco.sh")
             sco = os.path.join(d, "sco")
             for path in (fake, sco):
-                with open(path, "w") as f:
+                with open(path, "w", encoding="utf-8") as f:
                     f.write("#!/bin/sh\n")
                 os.chmod(path, stat.S_IRWXU)
             with mock.patch.object(self.app.collector, "wake"):
@@ -465,6 +540,102 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(resp.status, 404)
         resp, _ = self.request("GET", "/nope")
         self.assertEqual(resp.status, 404)
+
+
+class LaunchCodeTests(unittest.TestCase):
+    def setUp(self):
+        self.app = PanelApp(None, None, None, None)
+
+    def test_single_use(self):
+        code = self.app.issue_launch_code()
+        self.assertTrue(self.app.redeem_launch_code(code))
+        self.assertFalse(self.app.redeem_launch_code(code))
+        for bad in ("", None, "x", code + "x", code[:-1]):
+            self.assertFalse(self.app.redeem_launch_code(bad))
+
+    def test_expiry(self):
+        t = [1000.0]
+        with mock.patch.object(server_mod.time, "monotonic", side_effect=lambda: t[0]):
+            code = self.app.issue_launch_code(ttl=120)
+            other = self.app.issue_launch_code(ttl=120)
+            t[0] += 119
+            self.assertTrue(self.app.redeem_launch_code(code))
+            t[0] += 1
+            self.assertFalse(self.app.redeem_launch_code(other))
+            # An expired code is dropped as well, not kept around.
+            self.assertEqual(self.app._launch_codes, {})
+        self.assertEqual(server_mod.LAUNCH_CODE_TTL, 120)
+        self.assertFalse(self.app.redeem_launch_code(self.app.issue_launch_code(ttl=0)))
+
+    def test_outstanding_codes_are_bounded(self):
+        codes = [self.app.issue_launch_code() for _ in range(server_mod.MAX_LAUNCH_CODES + 5)]
+        self.assertEqual(len(self.app._launch_codes), server_mod.MAX_LAUNCH_CODES)
+        self.assertFalse(self.app.redeem_launch_code(codes[0]))  # the oldest made room
+        self.assertTrue(self.app.redeem_launch_code(codes[-1]))
+
+    def test_codes_are_unique_and_url_safe(self):
+        codes = {self.app.issue_launch_code() for _ in range(20)}
+        self.assertEqual(len(codes), 20)
+        for c in codes:
+            self.assertRegex(c, r"^[A-Za-z0-9_-]{24}$")
+
+    def test_thread_safe_single_use(self):
+        for _ in range(20):
+            code = self.app.issue_launch_code()
+            barrier = threading.Barrier(8)
+            wins = []
+
+            def redeem():
+                barrier.wait()
+                wins.append(self.app.redeem_launch_code(code))
+
+            threads = [threading.Thread(target=redeem) for _ in range(8)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(10)
+            self.assertEqual(sorted(wins), [False] * 7 + [True])
+
+
+class ExclusiveBindTests(unittest.TestCase):
+    """On Windows the server owns its port with SO_EXCLUSIVEADDRUSE instead of SO_REUSEADDR."""
+
+    def bind_with(self, windows):
+        sock = mock.MagicMock()
+        sock.getsockname.return_value = ("127.0.0.1", 54321)
+        with mock.patch.object(server_mod, "_WINDOWS", windows):
+            httpd = PanelHTTPServer(("127.0.0.1", 0), server_mod.Handler, bind_and_activate=False)
+            real = httpd.socket
+            httpd.socket = sock
+            try:
+                httpd.server_bind()
+            finally:
+                real.close()
+        return httpd, sock
+
+    def test_windows_branch(self):
+        httpd, sock = self.bind_with(True)
+        self.assertFalse(httpd.allow_reuse_address)
+        calls = [c for c in sock.mock_calls if c[0] in ("setsockopt", "bind")]
+        self.assertEqual(calls[0], mock.call.setsockopt(socket.SOL_SOCKET, server_mod.SO_EXCLUSIVEADDRUSE, 1))
+        self.assertEqual(calls[-1], mock.call.bind(("127.0.0.1", 0)))
+        for c in calls:
+            if c[0] == "setsockopt":
+                self.assertNotEqual(c[1][1], socket.SO_REUSEADDR)
+        self.assertEqual(httpd.server_port, 54321)
+        self.assertEqual(httpd.server_name, "127.0.0.1")
+        # The Windows headers define SO_EXCLUSIVEADDRUSE as ~SO_REUSEADDR.
+        self.assertEqual(server_mod.SO_EXCLUSIVEADDRUSE, getattr(socket, "SO_EXCLUSIVEADDRUSE", ~4))
+
+    @unittest.skipIf(os.name == "nt", "checks the POSIX branch")
+    def test_posix_branch(self):
+        httpd, sock = self.bind_with(False)
+        self.assertTrue(httpd.allow_reuse_address)
+        opts = [c[1][1] for c in sock.mock_calls if c[0] == "setsockopt"]
+        self.assertNotIn(server_mod.SO_EXCLUSIVEADDRUSE, opts)
+
+    def test_class_setting_matches_platform(self):
+        self.assertEqual(PanelHTTPServer.allow_reuse_address, os.name != "nt")
 
 
 if __name__ == "__main__":

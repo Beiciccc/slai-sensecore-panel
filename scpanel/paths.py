@@ -6,20 +6,27 @@ import sys
 APP_DIR_NAME = "SCPanel"
 
 
-def data_dir(override=None):
-    """Return the data directory (not created)."""
+def data_dir(override=None, platform=None, environ=None):
+    """Return the data directory (not created).
+
+    ``platform`` and ``environ`` default to ``sys.platform`` and ``os.environ``; tests pass
+    other values to check the rules of another system.
+    """
+    env = os.environ if environ is None else environ
+    platform = platform or sys.platform
     if override:
         return os.path.abspath(os.path.expanduser(override))
-    env = os.environ.get("SCPANEL_HOME")
-    if env:
-        return os.path.abspath(os.path.expanduser(env))
+    if env.get("SCPANEL_HOME"):
+        return os.path.abspath(os.path.expanduser(env["SCPANEL_HOME"]))
     home = os.path.expanduser("~")
-    if sys.platform == "darwin":
+    if platform == "darwin":
         return os.path.join(home, "Library", "Application Support", APP_DIR_NAME)
-    if os.name == "nt":
-        base = os.environ.get("APPDATA") or os.path.join(home, "AppData", "Roaming")
+    if platform == "win32":
+        # The database and logs belong to this computer: under the roaming profile they
+        # would be copied around at every sign-in on a domain account.
+        base = env.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
         return os.path.join(base, APP_DIR_NAME)
-    base = os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
+    base = env.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
     return os.path.join(base, "scpanel")
 
 
@@ -48,6 +55,21 @@ def db_path(base):
 
 def log_path(base):
     return os.path.join(base, "panel.log")
+
+
+def desktop_lock_path(base):
+    """Lock file held by the running desktop app (one app per data directory)."""
+    return os.path.join(base, "desktop.lock")
+
+
+def desktop_state_path(base):
+    """Port and secret of the running desktop app's control channel."""
+    return os.path.join(base, "desktop.json")
+
+
+def webview_dir(base):
+    """Browser profile of the app window, kept apart from the user's own browser profile."""
+    return os.path.join(base, "webview")
 
 
 def web_dir():

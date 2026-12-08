@@ -9,7 +9,9 @@ import logging
 import os
 import platform
 import secrets
+import socket
 import socketserver
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -30,6 +32,12 @@ COOKIE_PREFIX = "scpanel_t_"
 TOKEN_HEADER = "X-SCPanel-Token"
 MAX_BODY = 65536
 MAX_RECENT_JOBS = 2000
+LAUNCH_CODE_TTL = 120
+MAX_LAUNCH_CODES = 32
+
+_WINDOWS = os.name == "nt"
+# Defined by the socket module only on Windows; the Windows headers define it as ~SO_REUSEADDR.
+SO_EXCLUSIVEADDRUSE = getattr(socket, "SO_EXCLUSIVEADDRUSE", ~socket.SO_REUSEADDR)
 
 CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -161,12 +169,62 @@ class PanelApp:
         self.token = token or secrets.token_urlsafe(24)
         self.cookie_secret = secrets.token_urlsafe(24)
         self.clock = clock
+        # Port the server listens on; set by whoever calls make_server (see launch_url).
+        self.port = None
+        self._launch_codes = {}  # code -> time.monotonic() deadline
+        self._launch_lock = threading.Lock()
+
+    # One-time launch codes stand in for the token in links that other programs see. The
+    # desktop app opens its window by starting a browser with the link on its command line,
+    # and on Linux every user can read any process's command line in /proc. A code works
+    # once and only for a short while, so a copy read from there is worthless.
+
+    def issue_launch_code(self, ttl=LAUNCH_CODE_TTL):
+        """Return a new code that opens the page like ``?t=<token>``: once, within ``ttl`` s."""
+        code = secrets.token_urlsafe(18)
+        now = time.monotonic()
+        with self._launch_lock:
+            for c, deadline in list(self._launch_codes.items()):
+                if deadline <= now:
+                    del self._launch_codes[c]
+            while len(self._launch_codes) >= MAX_LAUNCH_CODES:
+                del self._launch_codes[min(self._launch_codes, key=self._launch_codes.get)]
+            self._launch_codes[code] = now + ttl
+        return code
+
+    def redeem_launch_code(self, code):
+        """True if ``code`` is an unused, unexpired launch code; it is used up either way."""
+        if not code:
+            return False
+        given = code.encode("utf-8", "replace")
+        now = time.monotonic()
+        with self._launch_lock:
+            match = None
+            for c in self._launch_codes:
+                if hmac.compare_digest(c.encode("ascii"), given):
+                    match = c
+            if match is None:
+                return False
+            return now < self._launch_codes.pop(match)
+
+    def launch_url(self):
+        """Link that opens the panel once, carrying a fresh launch code instead of the token."""
+        if self.port is None:
+            raise RuntimeError("PanelApp.port is not set")
+        return "http://127.0.0.1:%d/?c=%s" % (self.port, self.issue_launch_code())
 
 
 class PanelHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
+    # On Windows SO_REUSEADDR lets a second socket bind a port that is already listening,
+    # so a busy port would go unnoticed and another program could take ours over.
+    # SO_EXCLUSIVEADDRUSE (set in server_bind) is the Windows way to own a port.
+    allow_reuse_address = not _WINDOWS
 
     def server_bind(self):
+        if _WINDOWS:
+            self.allow_reuse_address = False
+            self.socket.setsockopt(socket.SOL_SOCKET, SO_EXCLUSIVEADDRUSE, 1)
         # Skip the reverse DNS lookup done by HTTPServer.server_bind.
         socketserver.TCPServer.server_bind(self)
         host, port = self.server_address[:2]
@@ -311,8 +369,10 @@ class Handler(BaseHTTPRequestHandler):
     def _index(self, q):
         headers = {}
         t = (q.get("t") or [""])[0]
+        c = (q.get("c") or [""])[0]
         with_token = False
-        if t and self._match(t):
+        # A used or expired launch code counts as no token at all.
+        if (t and self._match(t)) or (c and self.app.redeem_launch_code(c)):
             headers["Set-Cookie"] = "%s=%s; HttpOnly; SameSite=Strict; Path=/" % (
                 self._cookie_name(), self.app.cookie_secret)
             with_token = True

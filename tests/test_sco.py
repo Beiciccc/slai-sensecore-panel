@@ -186,10 +186,11 @@ class ErrorTests(unittest.TestCase):
         s = ScriptedSco(lambda a: (0, "No jobs found\n", "A new version is available. Run sco update\n"))
         self.assertEqual(s.list_jobs("demo-ws"), [])
 
+    @unittest.skipIf(os.name == "nt", "uses a shell script as sco")
     def test_timeout_kills_process(self):
         with tempfile.TemporaryDirectory() as d:
             script = os.path.join(d, "slow-sco")
-            with open(script, "w") as f:
+            with open(script, "w", encoding="utf-8") as f:
                 f.write("#!/bin/sh\nsleep 30\n")
             os.chmod(script, stat.S_IRWXU)
             s = Sco(path=script, timeout=1)
@@ -201,27 +202,30 @@ class ErrorTests(unittest.TestCase):
 
     def test_not_installed(self):
         with tempfile.TemporaryDirectory() as d:
-            env = {"HOME": d, "PATH": d}
+            env = {"HOME": d, "USERPROFILE": d, "PATH": d}
             with mock.patch.dict(os.environ, env):
                 os.environ.pop("SCO_PATH", None)
+                os.environ.pop("SCO_HOME", None)
                 s = Sco(path="")
                 with self.assertRaises(ScoError) as ctx:
                     s.version()
         self.assertEqual(ctx.exception.kind, "not_installed")
 
+    @unittest.skipIf(os.name == "nt", "uses a shell script as sco")
     def test_sco_runs_with_utc_time_zone(self):
         with tempfile.TemporaryDirectory() as d:
             script = os.path.join(d, "sco")
-            with open(script, "w") as f:
+            with open(script, "w", encoding="utf-8") as f:
                 f.write('#!/bin/sh\necho "Version: tz-$TZ" >&2\n')
             os.chmod(script, stat.S_IRWXU)
             with mock.patch.dict(os.environ, {"TZ": "Asia/Shanghai"}):
                 self.assertEqual(Sco(path=script).version(), "tz-UTC")
 
+    @unittest.skipIf(os.name == "nt", "uses a shell script as sco")
     def test_kill_all_stops_running_calls(self):
         with tempfile.TemporaryDirectory() as d:
             script = os.path.join(d, "sco")
-            with open(script, "w") as f:
+            with open(script, "w", encoding="utf-8") as f:
                 f.write("#!/bin/sh\nsleep 30\necho done\n")  # the shell has a child: kill the group
             os.chmod(script, stat.S_IRWXU)
             s = Sco(path=script, timeout=60)
@@ -256,12 +260,173 @@ class ErrorTests(unittest.TestCase):
     def test_find_executable_order(self):
         with tempfile.TemporaryDirectory() as d:
             exe = os.path.join(d, "my-sco")
-            with open(exe, "w") as f:
+            with open(exe, "w", encoding="utf-8") as f:
                 f.write("#!/bin/sh\n")
             os.chmod(exe, stat.S_IRWXU)
             with mock.patch.dict(os.environ, {"SCO_PATH": exe, "HOME": d, "PATH": d}):
                 self.assertEqual(sco_mod.find_executable(""), exe)
                 self.assertEqual(sco_mod.find_executable(exe), exe)
+
+
+def _make_exe(path):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("#!/bin/sh\n")
+    os.chmod(path, stat.S_IRWXU)
+    return path
+
+
+class FindExecutableTests(unittest.TestCase):
+    def test_search_order_with_real_files(self):
+        name = "sco.exe" if os.name == "nt" else "sco"
+        with tempfile.TemporaryDirectory() as d:
+            configured = _make_exe(os.path.join(d, "configured", name))
+            from_env = _make_exe(os.path.join(d, "env", name))
+            sco_home = os.path.join(d, "scohome")
+            in_sco_home = _make_exe(os.path.join(sco_home, "bin", name))
+            home = os.path.join(d, "home")
+            in_home = _make_exe(os.path.join(home, ".sco", "bin", name))
+            on_path = _make_exe(os.path.join(d, "path", name))
+            env = {"SCO_PATH": from_env, "SCO_HOME": sco_home, "HOME": home, "USERPROFILE": home,
+                   "PATH": os.path.dirname(on_path)}
+            with mock.patch.dict(os.environ, env):
+                find = sco_mod.find_executable
+                self.assertEqual(find(configured), configured)
+                self.assertEqual(find(os.path.join(d, "missing", name)), from_env)
+                os.remove(from_env)
+                self.assertEqual(find(""), in_sco_home)
+                os.remove(in_sco_home)
+                self.assertEqual(find(""), in_home)
+                os.remove(in_home)
+                self.assertEqual(os.path.normcase(find("")), os.path.normcase(on_path))
+                os.remove(on_path)
+                self.assertIsNone(find(""))
+
+    def test_candidates_on_posix(self):
+        with mock.patch.dict(os.environ, {"HOME": "/home/u"}):
+            env = {"SCO_PATH": "/opt/sco", "SCO_HOME": "/srv/sco", "HOME": "/home/other"}
+            self.assertEqual(sco_mod.sco_candidates("/cfg/sco", env, windows=False), [
+                "/cfg/sco", "/opt/sco", os.path.join("/srv/sco", "bin", "sco"),
+                os.path.join(os.path.expanduser("~"), ".sco", "bin", "sco")])
+            # %HOME% is a Windows-only location; on POSIX it is the home directory anyway.
+            self.assertEqual(sco_mod.sco_candidates("", {}, windows=False),
+                             [os.path.join(os.path.expanduser("~"), ".sco", "bin", "sco")])
+
+    def test_candidates_on_windows(self):
+        profile = os.path.expanduser("~")
+        env = {"SCO_PATH": "C:\\tools\\sco.exe", "SCO_HOME": "D:\\sco", "HOME": "E:\\home"}
+        self.assertEqual(sco_mod.sco_candidates("", env, windows=True), [
+            "C:\\tools\\sco.exe",
+            os.path.join("D:\\sco", "bin", "sco.exe"),
+            os.path.join(profile, ".sco", "bin", "sco.exe"),
+            os.path.join("E:\\home", ".sco", "bin", "sco.exe")])
+        # Without HOME, or with HOME equal to the profile folder, the location appears once.
+        self.assertEqual(sco_mod.sco_candidates("", {}, windows=True),
+                         [os.path.join(profile, ".sco", "bin", "sco.exe")])
+        self.assertEqual(sco_mod.sco_candidates("", {"HOME": profile}, windows=True),
+                         [os.path.join(profile, ".sco", "bin", "sco.exe")])
+
+    def test_windows_looks_for_sco_exe_on_path(self):
+        with mock.patch.object(sco_mod, "_WINDOWS", True), \
+                mock.patch.object(sco_mod, "sco_candidates", return_value=[]), \
+                mock.patch.object(sco_mod.shutil, "which", return_value=None) as which:
+            self.assertIsNone(sco_mod.find_executable(""))
+        which.assert_called_once_with("sco.exe")
+
+
+class FakeProc:
+    def __init__(self, pid=4242):
+        self.pid = pid
+        self.returncode = 0
+        self.killed = 0
+
+    def communicate(self, timeout=None):
+        return b"Version: 1.0\n", b""
+
+    def kill(self):
+        self.killed += 1
+
+
+class WindowsProcessTests(unittest.TestCase):
+    """The Windows branches, run anywhere with the process calls replaced."""
+
+    def test_exec_hides_console_and_uses_new_process_group(self):
+        proc = FakeProc()
+        with mock.patch.object(sco_mod, "_WINDOWS", True), \
+                mock.patch.object(Sco, "executable", return_value="C:\\sco\\sco.exe"), \
+                mock.patch.object(sco_mod.subprocess, "Popen", return_value=proc) as popen:
+            rc, out, err = Sco()._exec(["version"], 10)
+        self.assertEqual((rc, out), (0, "Version: 1.0\n"))
+        args, kwargs = popen.call_args
+        self.assertEqual(args[0], ["C:\\sco\\sco.exe", "version"])
+        self.assertEqual(kwargs["creationflags"],
+                         sco_mod.CREATE_NO_WINDOW | sco_mod.CREATE_NEW_PROCESS_GROUP)
+        self.assertEqual(sco_mod.CREATE_NO_WINDOW, 0x08000000)
+        self.assertEqual(sco_mod.CREATE_NEW_PROCESS_GROUP, 0x00000200)
+        self.assertNotIn("start_new_session", kwargs)
+        self.assertNotIn("shell", kwargs)
+        self.assertEqual(kwargs["env"]["TZ"], "UTC")
+
+    @unittest.skipIf(os.name == "nt", "checks the POSIX branch")
+    def test_exec_on_posix_starts_new_session(self):
+        with mock.patch.object(Sco, "executable", return_value="/opt/sco"), \
+                mock.patch.object(sco_mod.subprocess, "Popen", return_value=FakeProc()) as popen:
+            Sco()._exec(["version"], 10)
+        kwargs = popen.call_args[1]
+        self.assertTrue(kwargs["start_new_session"])
+        self.assertNotIn("creationflags", kwargs)
+
+    def test_signal_kills_the_process_tree_with_taskkill(self):
+        proc = FakeProc(pid=777)
+        done = mock.Mock(returncode=0)
+        with mock.patch.object(sco_mod, "_WINDOWS", True), \
+                mock.patch.object(sco_mod, "_system_tool", return_value="taskkill.exe"), \
+                mock.patch.object(sco_mod.subprocess, "run", return_value=done) as run:
+            Sco._signal(proc)
+        self.assertEqual(proc.killed, 0)
+        args, kwargs = run.call_args
+        self.assertEqual(args[0], ["taskkill.exe", "/F", "/T", "/PID", "777"])
+        self.assertEqual(kwargs["creationflags"], sco_mod.CREATE_NO_WINDOW)
+        self.assertEqual(kwargs["timeout"], 5)
+        self.assertEqual(kwargs["stdin"], sco_mod.subprocess.DEVNULL)
+        self.assertNotIn("shell", kwargs)
+
+    def test_signal_falls_back_to_kill(self):
+        failures = [mock.Mock(returncode=128), OSError("no taskkill"),
+                    sco_mod.subprocess.TimeoutExpired("taskkill", 5)]
+        for failure in failures:
+            proc = FakeProc()
+            kw = {"side_effect": failure} if isinstance(failure, Exception) else {"return_value": failure}
+            with mock.patch.object(sco_mod, "_WINDOWS", True), \
+                    mock.patch.object(sco_mod.subprocess, "run", **kw):
+                Sco._signal(proc)
+            self.assertEqual(proc.killed, 1, failure)
+        # A process that is gone already does not raise.
+        proc = FakeProc()
+        proc.kill = mock.Mock(side_effect=OSError("gone"))
+        with mock.patch.object(sco_mod, "_WINDOWS", True), \
+                mock.patch.object(sco_mod, "taskkill_tree", return_value=False):
+            Sco._signal(proc)
+        proc.kill.assert_called_once_with()
+
+    def test_kill_all_uses_taskkill_on_windows(self):
+        s = Sco()
+        procs = [FakeProc(pid=11), FakeProc(pid=12)]
+        s._procs.update(procs)
+        with mock.patch.object(sco_mod, "_WINDOWS", True), \
+                mock.patch.object(sco_mod, "taskkill_tree", return_value=True) as tk:
+            self.assertEqual(s.kill_all(), 2)
+        self.assertEqual(sorted(c[0][0] for c in tk.call_args_list), [11, 12])
+
+    def test_taskkill_comes_from_the_system_folder(self):
+        root = "C:\\Windows"
+        expected = "C:\\Windows\\System32\\taskkill.exe"
+        with mock.patch.object(sco_mod.os.path, "isfile", side_effect=lambda p: p == expected):
+            self.assertEqual(sco_mod._system_tool("taskkill.exe", {"SystemRoot": root}), expected)
+            self.assertEqual(sco_mod._system_tool("taskkill.exe", {"SYSTEMROOT": root}), expected)
+            self.assertEqual(sco_mod._system_tool("taskkill.exe", {}), "taskkill.exe")
+        with mock.patch.object(sco_mod.os.path, "isfile", return_value=False):
+            self.assertEqual(sco_mod._system_tool("taskkill.exe", {"SystemRoot": root}), "taskkill.exe")
 
 
 class PaginationTests(unittest.TestCase):
@@ -451,6 +616,19 @@ class TableTimeTests(unittest.TestCase):
         self.assertEqual(parse_table_time("2026-12-0801:15:09.848918+0800 CST"), utc)
         self.assertIsNone(parse_table_time("not a time"))
         self.assertIsNone(parse_table_time(""))
+
+    def test_windows_local_time(self):
+        # Go ignores TZ on Windows, so sco there prints the computer's own zone and offset.
+        utc = 1796663709.0  # 2026-12-07 17:15:09 UTC
+        self.assertEqual(parse_table_time("2026-12-08 01:15:09.848918 +0800 CST"), utc)
+        self.assertEqual(parse_table_time("2026-12-07 12:15:09.848918 -0500 EST"), utc)
+        lines = fixture_text("cci.txt").splitlines()
+        swap = {"7:15:09.8489": "2:15:09.8489", "18 +0000 GMT": "18 -0500 EST"}
+        for i in (4, 5, 6):
+            for old, new in swap.items():
+                lines[i] = lines[i].replace(old, new)
+        apps = parse_cci("\n".join(lines), me="L900000001")
+        self.assertEqual(apps[0]["created"], utc)
 
     def test_cci_table_in_china_time(self):
         # The same table as the fixture, printed by sco on a Mac set to China Standard Time.

@@ -28,9 +28,10 @@
     if (t && t !== stored) {
       try { window.localStorage.setItem(TOKEN_KEY, t); } catch (e) { /* storage may be unavailable */ }
     }
-    if (url.searchParams.has('t')) {
-      // Keep the token out of the address bar and history.
+    if (url.searchParams.has('t') || url.searchParams.has('c')) {
+      // Keep the token and the one-time launch code (already used) out of the address bar and history.
       url.searchParams.delete('t');
+      url.searchParams.delete('c');
       window.history.replaceState(null, '', url.pathname + url.search + url.hash);
     }
     return t;
@@ -2588,9 +2589,10 @@
     api('/api/notify-test', { method: 'POST' }).then(function (d) {
       var text;
       if (d.method === 'native-shell') text = '已交给 macOS 应用发送（它每 15 秒检查一次新事件），稍等片刻。';
+      else if (d.method === 'desktop-shell') text = '已交给桌面应用发送，稍等片刻。';
       else if (d.sent) text = '已发送（方式：' + d.method + '）。如果没有弹出，请检查系统的通知设置。';
       else text = '这台电脑上没有可用的通知方式（' + d.method + '），事件页仍会记录。';
-      fill(host, el('div', { 'class': 'st' }, stIcon(d.sent || d.method === 'native-shell' ? 'good' : 'warn'), text));
+      fill(host, el('div', { 'class': 'st' }, stIcon(d.sent || d.method === 'native-shell' || d.method === 'desktop-shell' ? 'good' : 'warn'), text));
       setTimeout(function () { loadSnapshot(true); }, 800);
     }, function (e) {
       fill(host, el('div', { 'class': 'st' }, stIcon('error', '错误'), '发送失败：' + e.message));

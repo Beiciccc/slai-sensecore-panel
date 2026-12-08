@@ -22,6 +22,10 @@ jobs:
             os: ubuntu-24.04
           - python-version: "3.12"
             os: ubuntu-latest
+          - python-version: "3.9"
+            os: windows-latest
+          - python-version: "3.12"
+            os: windows-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -33,13 +37,18 @@ jobs:
         run: python -m unittest discover -s tests -v
 
       - name: Demo snapshot smoke test
+        # bash everywhere (Git Bash on Windows), so one script covers every system. On
+        # Windows, output redirected to a file uses the ANSI code page and characters it
+        # cannot hold are replaced (this step makes sure that does not crash), so the check
+        # reads the file with errors="replace".
+        shell: bash
         env:
           SCPANEL_HOME: ${{ runner.temp }}/scpanel-home
         run: |
           python -m scpanel version
           python -m scpanel snapshot --demo > "$RUNNER_TEMP/snapshot.txt"
           python -m scpanel snapshot --demo --json > "$RUNNER_TEMP/snapshot.json"
-          python -c "import json, sys; s = json.load(open(sys.argv[1])); assert s['demo'] and not s['setup_required'] and s['jobs']" "$RUNNER_TEMP/snapshot.json"
+          python -c "import json, sys; s = json.load(open(sys.argv[1], encoding='utf-8', errors='replace')); assert s['demo'] and not s['setup_required'] and s['jobs']" "$RUNNER_TEMP/snapshot.json"
 
       - name: Check front-end syntax
         run: |
@@ -77,3 +86,394 @@ jobs:
           lipo -info "$APP/Contents/MacOS/SLAIPanel"
           codesign --verify --deep --strict "$APP"
           if find "$APP" -name __pycache__ | grep -q .; then echo "unexpected __pycache__ in bundle"; exit 1; fi
+
+  windows-app:
+    name: Windows app (build, self-test, installer)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        # PowerShell 7 reads the step scripts as UTF-8, so the Chinese names below match.
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Inno Setup 6.3 or later
+        # The installer script needs 6.3 (x64compatible). Use the compiler on the image when
+        # it is recent enough, otherwise install the current one; build.ps1 finds it on PATH.
+        run: |
+          function Find-Iscc {
+            $found = foreach ($root in @(${env:ProgramFiles(x86)}, $env:ProgramFiles)) {
+              if ($root) { Get-ChildItem -Path (Join-Path $root 'Inno Setup *\ISCC.exe') -ErrorAction SilentlyContinue }
+            }
+            $found | Sort-Object { $_.VersionInfo.FileMajorPart }, { $_.VersionInfo.FileMinorPart } -Descending |
+              Select-Object -First 1
+          }
+          function Get-FileVersion($item) {
+            $v = $item.VersionInfo
+            [version]::new($v.FileMajorPart, $v.FileMinorPart, $v.FileBuildPart)
+          }
+          $iscc = Find-Iscc
+          if (-not $iscc -or (Get-FileVersion $iscc) -lt [version]'6.3.0') {
+            choco upgrade innosetup --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "choco upgrade innosetup failed (exit code $LASTEXITCODE)" }
+            $iscc = Find-Iscc
+          }
+          if (-not $iscc) { throw 'Inno Setup compiler not found' }
+          Write-Host "Inno Setup compiler $(Get-FileVersion $iscc): $($iscc.FullName)"
+          $iscc.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Build (PyInstaller folder, portable zip, installer)
+        run: ./packaging/windows/build.ps1
+
+      - name: Check the build output
+        run: |
+          $version = (python -c "import scpanel; print(scpanel.__version__)").Trim()
+          "SCPANEL_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $app = Join-Path $env:GITHUB_WORKSPACE 'dist\SLAI Panel'
+          $expected = @(
+            "$app\SLAI Panel.exe",
+            "$app\scpanel.exe",
+            "$app\_internal\scpanel\web\index.html",
+            "$app\_internal\scpanel\desktop\icons\tray.ico",
+            "$app\_internal\scpanel\desktop\icons\app.ico",
+            "$env:GITHUB_WORKSPACE\dist\SLAI-Panel-${version}-windows-x64.zip",
+            "$env:GITHUB_WORKSPACE\dist\SLAI-Panel-Setup-${version}-x64.exe"
+          )
+          foreach ($path in $expected) {
+            if (-not (Test-Path -LiteralPath $path)) { throw "missing from the build: $path" }
+          }
+          $info = (Get-Item -LiteralPath "$app\SLAI Panel.exe").VersionInfo
+          $info | Format-List ProductName, FileDescription, ProductVersion, FileVersion, LegalCopyright
+          if ($info.ProductName -ne 'SLAI 算力面板') { throw "unexpected ProductName: $($info.ProductName)" }
+          if ($info.ProductVersion -ne $version) { throw "unexpected ProductVersion: $($info.ProductVersion)" }
+
+      - name: Self-test of the portable build
+        run: |
+          $env:SCPANEL_HOME = Join-Path $env:RUNNER_TEMP 'home-portable'
+          $result = Join-Path $env:RUNNER_TEMP 'selftest-portable.json'
+          $exe = Join-Path $env:GITHUB_WORKSPACE 'dist\SLAI Panel\SLAI Panel.exe'
+          $p = Start-Process -FilePath $exe -ArgumentList '--demo', '--self-test', "`"$result`"" -Wait -PassThru
+          $r = $null
+          if (Test-Path -LiteralPath $result) {
+            Get-Content -Raw -Encoding utf8 -LiteralPath $result
+            $r = Get-Content -Raw -Encoding utf8 -LiteralPath $result | ConvertFrom-Json
+          }
+          $log = Join-Path $env:SCPANEL_HOME 'demo\panel.log'
+          if (Select-String -LiteralPath $log -Pattern 'Traceback|LoadImageW failed|tray icon unavailable' -Quiet -ErrorAction SilentlyContinue) {
+            Write-Host '::warning::panel.log of the portable self-test reports errors; see the windows-logs artifact'
+          }
+          if ($p.ExitCode -ne 0 -or -not $r -or -not $r.ok -or $r.tray -ne 'win32') {
+            Get-Content -Tail 80 -Encoding utf8 -LiteralPath $log -ErrorAction SilentlyContinue
+            throw "self-test failed (exit code $($p.ExitCode), tray $($r.tray))"
+          }
+
+      - name: Command line smoke test (scpanel.exe)
+        run: |
+          $env:SCPANEL_HOME = Join-Path $env:RUNNER_TEMP 'home-cli'
+          $cli = Join-Path $env:GITHUB_WORKSPACE 'dist\SLAI Panel\scpanel.exe'
+          $out = & $cli version
+          if ($LASTEXITCODE -ne 0 -or "$out".Trim() -ne "scpanel ${env:SCPANEL_VERSION}") { throw "unexpected version output: $out" }
+          $json = & $cli snapshot --demo --json
+          if ($LASTEXITCODE -ne 0) { throw "snapshot --demo failed (exit code $LASTEXITCODE)" }
+          $s = ($json | Out-String) | ConvertFrom-Json -AsHashtable
+          if (-not $s['demo'] -or $s['setup_required'] -or $s['jobs'].Count -eq 0) { throw 'unexpected demo snapshot' }
+          # Nothing is running on this data directory, so this only reports that and succeeds.
+          & $cli app --demo --quit
+          if ($LASTEXITCODE -ne 0) { throw "app --quit failed (exit code $LASTEXITCODE)" }
+
+      - name: Silent install
+        run: |
+          $setup = "$env:GITHUB_WORKSPACE\dist\SLAI-Panel-Setup-${env:SCPANEL_VERSION}-x64.exe"
+          $log = Join-Path $env:RUNNER_TEMP 'setup.log'
+          $p = Start-Process -FilePath $setup -Wait -PassThru `
+            -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/CURRENTUSER', '/NORESTART', "/LOG=`"$log`""
+          if ($p.ExitCode -ne 0) { throw "setup exited with $($p.ExitCode)" }
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\SLAI Panel'
+          foreach ($name in 'SLAI Panel.exe', 'scpanel.exe', 'unins000.exe') {
+            if (-not (Test-Path -LiteralPath (Join-Path $dir $name))) { throw "not installed: $dir\$name" }
+          }
+          $shortcut = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\SLAI 算力面板.lnk'
+          if (-not (Test-Path -LiteralPath $shortcut)) { throw "Start menu shortcut missing: $shortcut" }
+          # Starting at sign-in is an unticked task, so a silent install must not turn it on.
+          $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+          if (Get-ItemProperty -Path $run -Name 'SLAI Panel' -ErrorAction SilentlyContinue) {
+            throw 'the Run value exists although the autostart task was not selected'
+          }
+
+      - name: Self-test of the installed app
+        run: |
+          $env:SCPANEL_HOME = Join-Path $env:RUNNER_TEMP 'home-installed'
+          $result = Join-Path $env:RUNNER_TEMP 'selftest-installed.json'
+          $exe = Join-Path $env:LOCALAPPDATA 'Programs\SLAI Panel\SLAI Panel.exe'
+          $p = Start-Process -FilePath $exe -ArgumentList '--demo', '--self-test', "`"$result`"" -Wait -PassThru
+          $r = $null
+          if (Test-Path -LiteralPath $result) {
+            Get-Content -Raw -Encoding utf8 -LiteralPath $result
+            $r = Get-Content -Raw -Encoding utf8 -LiteralPath $result | ConvertFrom-Json
+          }
+          if ($p.ExitCode -ne 0 -or -not $r -or -not $r.ok -or $r.tray -ne 'win32') {
+            Get-Content -Tail 80 -Encoding utf8 -LiteralPath (Join-Path $env:SCPANEL_HOME 'demo\panel.log') -ErrorAction SilentlyContinue
+            throw "self-test failed (exit code $($p.ExitCode), tray $($r.tray))"
+          }
+
+      - name: Silent uninstall
+        run: |
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\SLAI Panel'
+          $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+          $shortcut = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\SLAI 算力面板.lnk'
+          # The app can turn autostart on by itself; the uninstaller has to remove that value too.
+          New-ItemProperty -Path $run -Name 'SLAI Panel' -PropertyType String -Force `
+            -Value "`"$dir\SLAI Panel.exe`" --background" | Out-Null
+          $p = Start-Process -FilePath (Join-Path $dir 'unins000.exe') -Wait -PassThru `
+            -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+          if ($p.ExitCode -ne 0) { throw "uninstaller exited with $($p.ExitCode)" }
+          # The uninstaller hands over to a copy of itself in %TEMP%, so the process started
+          # above can end before the work is done.
+          $deadline = (Get-Date).AddSeconds(90)
+          while (((Test-Path -LiteralPath $dir) -or
+                  (Get-ItemProperty -Path $run -Name 'SLAI Panel' -ErrorAction SilentlyContinue)) -and
+                 (Get-Date) -lt $deadline) {
+            Start-Sleep -Seconds 2
+          }
+          if (Test-Path -LiteralPath $dir) {
+            Get-ChildItem -Recurse -LiteralPath $dir | Select-Object -First 40 FullName
+            throw "install folder still exists: $dir"
+          }
+          if (Get-ItemProperty -Path $run -Name 'SLAI Panel' -ErrorAction SilentlyContinue) {
+            throw 'the uninstaller left the Run value behind'
+          }
+          if (Test-Path -LiteralPath $shortcut) { throw "Start menu shortcut still exists: $shortcut" }
+
+      - name: Upload the Windows packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: |
+            dist/SLAI-Panel-*-windows-x64.zip
+            dist/SLAI-Panel-Setup-*-x64.exe
+          if-no-files-found: error
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-logs
+          path: |
+            ${{ runner.temp }}/home-*/demo/panel.log*
+            ${{ runner.temp }}/selftest-*.json
+            ${{ runner.temp }}/setup.log
+          if-no-files-found: ignore
+
+  linux-app:
+    name: Linux app (tray, install.sh, binary)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the desktop packages
+        # The system python3 (3.12 on Ubuntu 24.04) is the one python3-gi is built for.
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q xvfb xauth python3-gi gir1.2-gtk-3.0 \
+            gir1.2-ayatanaappindicator3-0.1 libnotify-bin dbus-x11 desktop-file-utils
+          /usr/bin/python3 --version
+          echo "SCPANEL_VERSION=$(/usr/bin/python3 -c 'import scpanel; print(scpanel.__version__)')" >> "$GITHUB_ENV"
+
+      - name: Prepare the self-test check
+        run: |
+          cat > "$RUNNER_TEMP/check_selftest.py" <<'EOF'
+          """Print a self-test result; fail unless it passed with the expected kind of tray."""
+          import json
+          import sys
+
+          path, tray = sys.argv[1], sys.argv[2]
+          with open(path, encoding="utf-8") as f:
+              result = json.load(f)
+          print(json.dumps(result, ensure_ascii=False, indent=1))
+          if not result.get("ok") or result.get("tray") != tray:
+              sys.exit("self-test failed, or ran with tray %r instead of %r"
+                       % (result.get("tray"), tray))
+          EOF
+
+      - name: Self-test from source with a tray (Xvfb)
+        env:
+          SCPANEL_HOME: ${{ runner.temp }}/home-tray
+        run: |
+          status=0
+          xvfb-run -a dbus-run-session -- /usr/bin/python3 -m scpanel app --demo \
+            --self-test "$RUNNER_TEMP/selftest-tray.json" || status=$?
+          /usr/bin/python3 "$RUNNER_TEMP/check_selftest.py" "$RUNNER_TEMP/selftest-tray.json" appindicator
+          test "$status" -eq 0
+
+      - name: Self-test from source without a display
+        env:
+          SCPANEL_HOME: ${{ runner.temp }}/home-headless
+        run: |
+          status=0
+          env -u DISPLAY -u WAYLAND_DISPLAY /usr/bin/python3 -m scpanel app --demo \
+            --self-test "$RUNNER_TEMP/selftest-headless.json" || status=$?
+          /usr/bin/python3 "$RUNNER_TEMP/check_selftest.py" "$RUNNER_TEMP/selftest-headless.json" headless
+          test "$status" -eq 0
+
+      - name: Source install with install.sh
+        run: |
+          # A fake home directory; the runner sets XDG_* to the real one.
+          export HOME="$RUNNER_TEMP/fakehome"
+          unset XDG_DATA_HOME XDG_CONFIG_HOME
+          mkdir -p "$HOME"
+          L="$HOME/.local/bin/slai-panel"
+          D="$HOME/.local/share"
+          sh packaging/linux/install.sh
+
+          test -x "$L"
+          test -f "$D/slai-panel/lib/scpanel/__main__.py"
+          test -x "$D/slai-panel/install.sh"
+          desktop-file-validate "$D/applications/slai-panel.desktop"
+          for size in 48 128 256 512; do
+            test -f "$D/icons/hicolor/${size}x${size}/apps/slai-panel.png"
+          done
+          test "$("$L" version)" = "scpanel $SCPANEL_VERSION"
+
+          status=0
+          xvfb-run -a dbus-run-session -- "$L" app --demo \
+            --self-test "$RUNNER_TEMP/selftest-installed.json" || status=$?
+          /usr/bin/python3 "$RUNNER_TEMP/check_selftest.py" "$RUNNER_TEMP/selftest-installed.json" appindicator
+          test "$status" -eq 0
+
+          # The login item names the launcher, so it keeps working across updates.
+          "$L" app --autostart on
+          desktop-file-validate "$HOME/.config/autostart/slai-panel.desktop"
+          grep -Fx "Exec=$L app --background" "$HOME/.config/autostart/slai-panel.desktop"
+
+          sh "$D/slai-panel/install.sh" --uninstall
+          test ! -e "$L"
+          test ! -e "$D/applications/slai-panel.desktop"
+          test ! -e "$HOME/.config/autostart/slai-panel.desktop"
+          test ! -e "$D/icons/hicolor/48x48/apps/slai-panel.png"
+          test ! -e "$D/slai-panel"
+          test -d "$D/scpanel/demo"  # the data directory is kept
+
+      - name: Build the binary (python:3.11-slim-bullseye, glibc 2.31)
+        run: docker run --rm -v "$PWD":/src -w /src python:3.11-slim-bullseye sh packaging/linux/build.sh
+
+      - name: Binary install from the release archive
+        run: |
+          export HOME="$RUNNER_TEMP/fakehome-bin"
+          unset XDG_DATA_HOME XDG_CONFIG_HOME
+          mkdir -p "$HOME" "$RUNNER_TEMP/release"
+          ARCHIVE="dist/slai-panel-$SCPANEL_VERSION-linux-x86_64.tar.gz"
+          tar -tzf "$ARCHIVE" | head -n 20
+          tar -xzf "$ARCHIVE" -C "$RUNNER_TEMP/release"
+          REL="$RUNNER_TEMP/release/slai-panel-$SCPANEL_VERSION"
+          test -x "$REL/install.sh"
+          test -x "$REL/slai-panel/slai-panel"
+          test -f "$REL/README.txt"
+          L="$HOME/.local/bin/slai-panel"
+          D="$HOME/.local/share"
+          sh "$REL/install.sh"
+
+          test -x "$D/slai-panel/bundle/slai-panel"
+          desktop-file-validate "$D/applications/slai-panel.desktop"
+          test -f "$D/icons/hicolor/256x256/apps/slai-panel.png"
+          test "$("$L" version)" = "scpanel $SCPANEL_VERSION"
+
+          # PyGObject cannot be bundled, so the binary runs without a tray even on a display.
+          status=0
+          xvfb-run -a dbus-run-session -- "$L" app --demo \
+            --self-test "$RUNNER_TEMP/selftest-binary.json" || status=$?
+          /usr/bin/python3 "$RUNNER_TEMP/check_selftest.py" "$RUNNER_TEMP/selftest-binary.json" headless
+          test "$status" -eq 0
+
+          sh "$D/slai-panel/install.sh" --uninstall
+          test ! -e "$L"
+          test ! -e "$D/slai-panel"
+
+      - name: Upload the Linux package
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-release
+          path: dist/slai-panel-*-linux-*.tar.gz
+          if-no-files-found: error
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-logs
+          path: |
+            ${{ runner.temp }}/home-*/demo/panel.log*
+            ${{ runner.temp }}/fakehome*/.local/share/scpanel/demo/panel.log*
+            ${{ runner.temp }}/selftest-*.json
+          if-no-files-found: ignore
+          include-hidden-files: true
+
+  release:
+    name: GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, macos-app, windows-app, linux-app]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the tag against the version
+        run: |
+          version="$(python3 -c 'import scpanel; print(scpanel.__version__)')"
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match version $version in scpanel/__init__.py"
+            exit 1
+          fi
+          echo "SCPANEL_VERSION=$version" >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "*-release"
+          path: release
+          merge-multiple: true
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V="$SCPANEL_VERSION"
+          cd release
+          files="SLAI-Panel-Setup-$V-x64.exe SLAI-Panel-$V-windows-x64.zip slai-panel-$V-linux-x86_64.tar.gz"
+          for f in $files; do
+            test -f "$f" || { echo "::error::missing release file $f"; exit 1; }
+          done
+          sha256sum $files > SHA256SUMS.txt
+          cat > "$RUNNER_TEMP/notes.md" <<'EOF'
+          ## 下载哪个文件
+
+          | 文件 | 用途 |
+          |---|---|
+          | `SLAI-Panel-Setup-@VERSION@-x64.exe` | Windows 10/11（64 位）安装包：只装给当前用户，不需要管理员权限 |
+          | `SLAI-Panel-@VERSION@-windows-x64.zip` | Windows 便携版：解压后运行 `SLAI Panel.exe` |
+          | `slai-panel-@VERSION@-linux-x86_64.tar.gz` | Linux（x86_64）预编译版：解压后在目录里运行 `./install.sh` |
+          | `SHA256SUMS.txt` | 以上文件的 SHA-256 校验值 |
+
+          - macOS 不提供预编译包：请克隆仓库后运行 `./macos/install.sh`，在本机构建并安装。
+          - Windows 版没有代码签名，第一次运行时 SmartScreen 可能拦截，点“更多信息”再点“仍要运行”。
+          - Linux 预编译版没有托盘图标；需要托盘图标请用源码安装（`sh packaging/linux/install.sh`）。
+          - 各个版本都需要先装好官方命令行 `sco`，并自己运行 `sco init` 完成初始化。
+
+          安装和使用说明见 [README](@REPO_URL@#readme)。
+          EOF
+          sed -i -e "s|@VERSION@|$V|g" -e "s|@REPO_URL@|$GITHUB_SERVER_URL/$GITHUB_REPOSITORY|g" "$RUNNER_TEMP/notes.md"
+          prerelease=""
+          case "$V" in
+            *[a-z]*) prerelease="--prerelease" ;;  # e.g. 0.3.0rc1
+          esac
+          gh release create "$GITHUB_REF_NAME" $files SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --verify-tag $prerelease \
+            --title "SLAI 算力面板 $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md"

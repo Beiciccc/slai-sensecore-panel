@@ -1,10 +1,9 @@
-"""Command line: python3 -m scpanel [serve|doctor|top|snapshot|version]."""
+"""Command line: python3 -m scpanel [serve|app|doctor|top|snapshot|version]."""
 
 import argparse
 import errno
 import json
 import logging
-import logging.handlers
 import os
 import shutil
 import signal
@@ -15,69 +14,67 @@ import unicodedata
 import webbrowser
 
 from . import __version__
-from . import config as config_mod
 from . import paths
-from .collector import SOURCE_LABELS, Collector, doctor_checks
-from .notify import Notifier
-from .sco import Sco
+from .collector import SOURCE_LABELS, doctor_checks
+from .runtime import PrivateRotatingFileHandler, build, setup_logging  # noqa: F401 (re-exported)
 from .server import PanelApp, make_server
-from .store import Store
 
-COMMANDS = ("serve", "doctor", "top", "snapshot", "version")
+COMMANDS = ("serve", "app", "doctor", "top", "snapshot", "version")
 PHASE_CN = {"queued": "排队", "starting": "启动中", "running": "运行", "recovering": "恢复中",
             "stopping": "停止中", "succeeded": "完成", "failed": "失败", "stopped": "已停止",
             "deleted": "已删除", "unknown": "未知"}
 QUOTA_CN = {"SPOT": "闲时", "RESERVED": "标准"}
 
+_WINDOWS = os.name == "nt"
 
-class PrivateRotatingFileHandler(logging.handlers.RotatingFileHandler):
-    """Rotating log whose files (including each new one after a rollover) are mode 0600."""
-
-    def _open(self):
-        fd = os.open(self.baseFilename, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-        try:
-            os.chmod(self.baseFilename, 0o600)  # files left by older versions
-        except OSError:
-            pass
-        return os.fdopen(fd, self.mode, encoding=self.encoding, errors=getattr(self, "errors", None))
+# Windows API constants used below.
+STD_OUTPUT_HANDLE = 0xFFFFFFF5  # (DWORD)-11
+ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
+SYNCHRONIZE = 0x00100000
+INFINITE = 0xFFFFFFFF
+ERROR_INVALID_PARAMETER = 87
+WSAEACCES = 10013
 
 
-def setup_logging(log_file, to_stderr=False):
-    logger = logging.getLogger("scpanel")
-    logger.setLevel(logging.INFO)
-    logger.propagate = False
-    for h in list(logger.handlers):
-        logger.removeHandler(h)
-        h.close()
-    fmt = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
-    fh = PrivateRotatingFileHandler(log_file, maxBytes=1000000, backupCount=3, encoding="utf-8")
-    fh.setFormatter(fmt)
-    logger.addHandler(fh)
-    if to_stderr:
-        sh = logging.StreamHandler(sys.stderr)
-        sh.setLevel(logging.WARNING)
-        sh.setFormatter(fmt)
-        logger.addHandler(sh)
+def _kernel32():
+    """kernel32 with prototypes for the calls made here (Windows only).
+
+    A private WinDLL instance, so the prototypes do not clash with other modules that
+    describe the same functions on ``ctypes.windll.kernel32``.
+    """
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.GetStdHandle.argtypes = [wintypes.DWORD]
+    k.GetStdHandle.restype = wintypes.HANDLE
+    k.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    k.GetConsoleMode.restype = wintypes.BOOL
+    k.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k.SetConsoleMode.restype = wintypes.BOOL
+    k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k.OpenProcess.restype = wintypes.HANDLE
+    k.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k.WaitForSingleObject.restype = wintypes.DWORD
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    k.CloseHandle.restype = wintypes.BOOL
+    return k
 
 
-def build(args, log_to_stderr=False):
-    base = paths.ensure_dir(paths.data_dir(args.data_dir))
-    if args.demo:
-        base = paths.ensure_dir(paths.demo_dir(base))
-    setup_logging(paths.log_path(base), log_to_stderr)
-    cfg_store = config_mod.ConfigStore(paths.config_path(base), demo=args.demo)
-    store = Store(paths.db_path(base))
-    if args.demo:
-        from .demo import FakeSco, seed_history
-        sco = FakeSco(latency=0.2)
-        cfg = cfg_store.get()
-        seed_history(store, sco.world, cfg["user_name"], time.time())
-    else:
-        cfg = cfg_store.get()
-        sco = Sco(cfg["sco_path"], cfg["profile"])
-    notifier = Notifier()
-    collector = Collector(cfg_store, store, sco, notifier, demo=args.demo)
-    return base, cfg_store, store, sco, notifier, collector
+def prepare_stdio():
+    """Make printing safe on Windows.
+
+    A console or pipe using a legacy code page (GBK on Chinese systems) cannot encode
+    characters such as ✓, and a program built without a console has no stdout/stderr at all.
+    """
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name)
+        if stream is None:
+            setattr(sys, name, open(os.devnull, "w", encoding="utf-8"))
+        elif _WINDOWS:
+            try:
+                stream.reconfigure(errors="replace")
+            except (AttributeError, ValueError, OSError):
+                pass  # not a regular text stream (e.g. replaced by a test)
 
 
 # ------------------------------------------------------------------- text output
@@ -198,18 +195,68 @@ def render_text(snap, width=100, now=None):
 
 # ---------------------------------------------------------------------- commands
 
-def _watch_parent(callback):
-    """Exit when the launching process goes away (e.g. the app shell was killed)."""
-    ppid = os.getppid()
+def _last_error():
+    import ctypes
+    return ctypes.get_last_error()
 
-    def run():
-        while True:
-            time.sleep(3)
-            if os.getppid() != ppid:
-                callback()
-                return
+
+def _parent_waiter(ppid):
+    """Windows: a function that returns once process ``ppid`` has exited, or None if that
+    process cannot be watched (for example when it runs with higher privileges)."""
+    try:
+        k = _kernel32()
+    except (OSError, AttributeError, ImportError, ValueError):
+        return None
+    handle = k.OpenProcess(SYNCHRONIZE, False, ppid)
+    if not handle:
+        if _last_error() == ERROR_INVALID_PARAMETER:
+            return lambda: None  # no such process: the parent is already gone
+        return None
+
+    def wait():
+        try:
+            k.WaitForSingleObject(handle, INFINITE)
+        finally:
+            k.CloseHandle(handle)
+
+    return wait
+
+
+def _watch_parent(callback):
+    """Call ``callback`` when the launching process goes away (e.g. the app shell was killed).
+
+    On POSIX an orphan is adopted by another process, so its parent id changes. On Windows
+    the parent id never changes, so the parent's process handle is waited on instead.
+    """
+    ppid = os.getppid()
+    if _WINDOWS:
+        wait = _parent_waiter(ppid)
+        if wait is None:
+            logging.getLogger("scpanel").warning("cannot watch parent process %d", ppid)
+            return
+
+        def run():
+            wait()
+            callback()
+    else:
+        def run():
+            while True:
+                time.sleep(3)
+                if os.getppid() != ppid:
+                    callback()
+                    return
 
     threading.Thread(target=run, name="parent-watch", daemon=True).start()
+
+
+def _port_error_reason(e):
+    if e.errno == errno.EADDRINUSE:
+        return "已被占用"
+    if _WINDOWS and e.errno == getattr(errno, "WSAEACCES", WSAEACCES):
+        # Taken by a program that asked for exclusive use, or inside a range Windows keeps
+        # for itself (Hyper-V and WinNAT reserve blocks of ports).
+        return "已被占用或被系统保留"
+    return "无法使用（%s）" % (e.strerror or e)
 
 
 def cmd_serve(args):
@@ -222,17 +269,14 @@ def cmd_serve(args):
         # is part of a setup (e.g. an SSH tunnel) and must not change silently.
         httpd = make_server(app, port, fallback=args.port is None)
     except OSError as e:
-        if e.errno == errno.EADDRINUSE:
-            reason = "已被占用"
-        else:
-            reason = "无法使用（%s）" % (e.strerror or e)
         sys.stderr.write("端口 %d %s，面板没有启动。请换一个端口，或去掉 --port 让面板自动选择。\n"
-                         % (port, reason))
+                         % (port, _port_error_reason(e)))
         sys.stderr.flush()
         collector.stop()
         store.close()
         return 1
     port = httpd.server_address[1]
+    app.port = port
     url = "http://127.0.0.1:%d/?t=%s" % (port, app.token)
     stopping = threading.Event()
 
@@ -243,18 +287,22 @@ def cmd_serve(args):
 
     signal.signal(signal.SIGINT, shutdown)
     signal.signal(signal.SIGTERM, shutdown)
+    if hasattr(signal, "SIGBREAK"):
+        signal.signal(signal.SIGBREAK, shutdown)  # Ctrl-Break in a Windows console
     collector.start()
     if args.announce:
         sys.stdout.write(json.dumps({"event": "ready", "port": port, "token": app.token, "url": url}) + "\n")
         sys.stdout.flush()
-        sys.stdout = open(os.devnull, "w")
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
         _watch_parent(shutdown)
     else:
         print("SLAI 算力面板已启动：%s" % url)
         print("数据目录：%s    按 Ctrl-C 退出" % base)
         sys.stdout.flush()
     if not args.no_browser:
-        webbrowser.open(url)
+        # The browser gets the link on its command line, which other users may be able to
+        # read; a one-time launch code is useless to them, the token is not.
+        webbrowser.open(app.launch_url())
     logging.getLogger("scpanel").info("serving on 127.0.0.1:%d (demo=%s)", port, args.demo)
     try:
         httpd.serve_forever(poll_interval=0.5)
@@ -271,6 +319,12 @@ def cmd_serve(args):
         except (OSError, ValueError):
             pass
     os._exit(0)
+
+
+def cmd_app(args):
+    # Imported here: only this command needs the desktop shell and its platform modules.
+    from .desktop import main as desktop_main
+    return desktop_main(args)
 
 
 def cmd_doctor(args):
@@ -300,13 +354,39 @@ def cmd_snapshot(args):
     return 0
 
 
+def _enable_vt():
+    """Let the Windows console interpret ANSI escape codes; False if it cannot."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k = _kernel32()
+        handle = k.GetStdHandle(STD_OUTPUT_HANDLE)
+        mode = wintypes.DWORD()
+        if not handle or not k.GetConsoleMode(handle, ctypes.byref(mode)):
+            return False
+        return bool(k.SetConsoleMode(handle, mode.value | ENABLE_VIRTUAL_TERMINAL_PROCESSING))
+    except (OSError, AttributeError, ImportError, ValueError):
+        return False
+
+
+def _screen_clearer():
+    """Function that clears the terminal before each frame of ``top``."""
+    if _WINDOWS and not _enable_vt():
+        # Consoles before Windows 10 (and some redirections) do not understand ANSI codes.
+        return lambda: os.system("cls")
+    return lambda: sys.stdout.write("\x1b[H\x1b[2J")
+
+
 def cmd_top(args):
     base, cfg_store, store, sco, notifier, collector = build(args)
+    clear = _screen_clearer()
     collector.start()
     try:
         while True:
             cols = shutil.get_terminal_size((100, 40)).columns
-            sys.stdout.write("\x1b[H\x1b[2J" + render_text(collector.snapshot(), cols))
+            text = render_text(collector.snapshot(), cols)
+            clear()
+            sys.stdout.write(text)
             sys.stdout.write("\n（Ctrl-C 退出）\n")
             sys.stdout.flush()
             time.sleep(2)
@@ -334,6 +414,11 @@ def parse_args(argv):
     p.add_argument("--port", type=int, default=None, help="端口；0 表示随机")
     p.add_argument("--no-browser", action="store_true", help="不自动打开浏览器")
     p.add_argument("--announce", action="store_true", help="就绪后在标准输出打印一行 JSON")
+    p = sub.add_parser("app", parents=[common], help="桌面应用：托盘图标和面板窗口（Windows、Linux）")
+    p.add_argument("--background", action="store_true", help="启动时不打开面板窗口")
+    p.add_argument("--quit", action="store_true", help="让正在运行的桌面应用退出")
+    p.add_argument("--autostart", choices=("on", "off"), help="打开或关闭开机自动启动，然后退出")
+    p.add_argument("--self-test", metavar="PATH", help="启动、自检、退出，结果 JSON 写到 PATH")
     sub.add_parser("doctor", parents=[common], help="环境自检")
     sub.add_parser("top", parents=[common], help="终端实时摘要")
     p = sub.add_parser("snapshot", parents=[common], help="采集一次并打印")
@@ -343,11 +428,13 @@ def parse_args(argv):
 
 
 def main(argv=None):
+    prepare_stdio()
     args = parse_args(sys.argv[1:] if argv is None else argv)
     if args.cmd == "version":
         print("scpanel %s" % __version__)
         return 0
-    handler = {"serve": cmd_serve, "doctor": cmd_doctor, "top": cmd_top, "snapshot": cmd_snapshot}[args.cmd]
+    handler = {"serve": cmd_serve, "app": cmd_app, "doctor": cmd_doctor, "top": cmd_top,
+               "snapshot": cmd_snapshot}[args.cmd]
     return handler(args)
 
 

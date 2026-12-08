@@ -115,7 +115,8 @@
 **收不到系统通知。**
 - macOS 应用：到“系统设置 → 通知”里允许“SLAI 算力面板”。第一次启动时系统会询问，如果当时点了“不允许”，需要在这里手动打开。
 - 直接运行 `python3 -m scpanel` 时，通知通过 `osascript` 发出，会以“脚本编辑器”的名义出现，需要允许“脚本编辑器”发送通知。
-- Linux 需要安装 `notify-send`（通常在 `libnotify-bin` 包里）。Windows 不发系统通知。
+- Linux 需要安装 `notify-send`（通常在 `libnotify-bin` 包里）。
+- Windows 应用的通知从托盘图标弹出；直接运行 `python -m scpanel` 时通过 PowerShell 发出，会以“Windows PowerShell”的名义出现。收不到时到“设置 → 系统 → 通知”里检查，并确认没有开“专注”或“勿扰”。
 - 检查“设置 → 通知”里的总开关和各类开关，再点“发送测试通知”试一下。
 
 **通知太多。**
@@ -143,8 +144,8 @@ macOS 应用每次换端口、重启后端后都还在；浏览器的本地存�
 
 **怎么清空本地数据或卸载？**
 1. 退出应用；如果开了“开机自动启动”，先在菜单里关掉。
-2. 删除 `~/Applications/SLAI Panel.app`。
-3. 删除数据目录：macOS 是 `~/Library/Application Support/SCPanel`，Linux 是 `~/.local/share/scpanel`，Windows 是 `%APPDATA%\SCPanel`。
+2. 删除应用：macOS 删 `~/Applications/SLAI Panel.app`；Windows 在“设置 → 应用”里卸载“SLAI 算力面板”（便携版直接删文件夹）；Linux 运行 `sh ~/.local/share/slai-panel/install.sh --uninstall`。
+3. 删除数据目录：macOS 是 `~/Library/Application Support/SCPanel`，Linux 是 `~/.local/share/scpanel`，Windows 是 `%LOCALAPPDATA%\SCPanel`（0.1.0 版在 Windows 上用的是 `%APPDATA%\SCPanel`）。
 4. macOS 上还可以删除记住窗口位置的偏好文件 `~/Library/Preferences/io.github.beiciccc.scpanel.plist`。
 
 `sco` 和它的凭据是独立安装的，卸载面板不会影响它们。
