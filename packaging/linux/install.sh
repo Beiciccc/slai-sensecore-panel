@@ -355,7 +355,9 @@ fi
 
 # An existing login item is left to the app: "refresh" keeps an item the user switched off,
 # keeps its --data-dir, and rewrites the item only if the program it names is gone (say a
-# binary install replaced by a source one). Writing it afresh here would undo both choices.
+# binary install replaced by a source one) or it starts the app from a source checkout
+# (python3 -m scpanel with Path=), which this install replaces. Writing it afresh here would
+# undo the user's choices.
 if [ -f "$AUTOSTART_FILE" ]; then
     from_home "$LAUNCHER" app --autostart refresh >/dev/null 2>&1 || true
 fi

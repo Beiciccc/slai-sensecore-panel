@@ -959,9 +959,10 @@ def autostart_command(args):
              err=True)
         return 1
     if mode == "refresh":
-        # Run by the installers after an update: only an entry whose program is gone is
-        # rewritten, keeping its own --data-dir, so the user's choices survive (see
-        # autostart.refresh). --data-dir given here is not used for that reason.
+        # Run by install.sh after an update: only an entry whose program is gone, or one that
+        # starts the app from a source checkout, is rewritten, keeping its own --data-dir, so
+        # the user's choices survive (see autostart.refresh). --data-dir given here is not
+        # used for that reason.
         try:
             result = autostart.refresh()
         except autostart.AutostartError as e:

@@ -421,7 +421,8 @@ def parse_args(argv):
     p.add_argument("--quit", action="store_true", help="让正在运行的桌面应用退出")
     p.add_argument("--autostart", choices=("on", "off", "refresh"),
                    help="打开（on）或关闭（off）开机自动启动，然后退出；refresh 只在自启项指向的"
-                        "程序已不存在时按本次安装重写它（保留原来的 --data-dir）")
+                        "程序已不存在、或它是从仓库直接运行时写下的时候，按本次安装重写它"
+                        "（保留原来的 --data-dir）")
     p.add_argument("--self-test", metavar="PATH", help="启动、自检、退出，结果 JSON 写到 PATH")
     sub.add_parser("doctor", parents=[common], help="环境自检")
     sub.add_parser("top", parents=[common], help="终端实时摘要")
