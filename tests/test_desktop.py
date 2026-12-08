@@ -1237,7 +1237,8 @@ class AutostartTests(unittest.TestCase):
 
             def write_source_entry(extra=""):
                 text = autostart.desktop_entry(source_cmd).replace(
-                    "[Desktop Entry]\n", "[Desktop Entry]\nPath=%s\n" % clone) + extra
+                    "[Desktop Entry]\n",
+                    "[Desktop Entry]\nPath=%s\n" % autostart._string_value(clone)) + extra
                 with open(path, "w", encoding="utf-8") as f:
                     f.write(text)
                 return text
