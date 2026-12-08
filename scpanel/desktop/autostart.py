@@ -435,15 +435,56 @@ def data_dir_argument(argv):
     return None
 
 
+def _runs_from_source(argv, workdir):
+    """Whether a login command starts the package from a source tree (a checkout).
+
+    Such commands run the interpreter, which always exists, so the program check alone never
+    finds them stale: "-m scpanel" with a Path= folder on Linux, or the -c form on Windows."""
+    if workdir:
+        return True
+    if argv[1:3] == ["-m", "scpanel"]:
+        return True
+    return "-c" in argv[1:2] and len(argv) > 2 and "scpanel" in argv[2]
+
+
+def _source_tree(argv, workdir):
+    """The folder a source-tree login command imports the package from, if it can be told."""
+    if workdir:
+        return workdir
+    if "-c" in argv[1:2] and len(argv) > 2:
+        m = re.search(r"sys\.path\.insert\(0,\s*('(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\")\)", argv[2])
+        if m:
+            try:
+                return ast.literal_eval(m.group(1))
+            except (ValueError, SyntaxError):
+                return None
+    return None
+
+
+def _stale_source_entry(argv, workdir, env, frozen):
+    """A login command that starts a source tree is stale when this process is an installed
+    copy (the install supersedes the checkout, which may be deleted next) or when the source
+    tree it imports from is gone."""
+    if not _runs_from_source(argv, workdir):
+        return False
+    frozen_now = getattr(sys, "frozen", False) if frozen is None else frozen
+    if frozen_now or env.get(LAUNCHER_ENV):
+        return True
+    tree = _source_tree(argv, workdir)
+    return bool(tree) and not os.path.isfile(os.path.join(tree, "scpanel", "__init__.py"))
+
+
 def refresh(platform=None, env=None, reg=None, frozen=None):
     """Repair the login item after an install moved the program it starts.
 
     Returns "missing" (no login item), "disabled" (switched off by the user, left alone),
-    "current" (the program it starts still exists, left alone) or "updated" (rewritten for
-    this installation, keeping its --data-dir). Raises AutostartError when it cannot read or
+    "current" (it still starts this installation, left alone) or "updated" (rewritten for
+    this installation, keeping its --data-dir). An item that starts the program from a source
+    checkout counts as outdated once an installed copy runs this, or once the checkout is gone. Raises AutostartError when it cannot read or
     write the item."""
     p = _platform(platform)
     env = os.environ if env is None else env
+    workdir = None
     try:
         if p == "win32":
             value = _win_get(reg)
@@ -465,13 +506,15 @@ def refresh(platform=None, env=None, reg=None, frozen=None):
                 argv = parse_exec(_desktop_value(text, "Exec") or "")
             except ValueError:
                 argv = []  # an entry nobody can start; rewrite it
+            workdir = _desktop_value(text, "Path")
+            workdir = _unescape_string(workdir) if workdir else None
         else:
             raise AutostartError("这个系统上不支持开机自动启动")
     except OSError as e:
         raise AutostartError("无法读取开机自动启动项：%s" % (e.strerror or e))
-    if argv and _program_exists(argv[0]):
+    if argv and _program_exists(argv[0]) and not _stale_source_entry(argv, workdir, env, frozen):
         return "current"
     data_dir = data_dir_argument(argv)
-    log.info("autostart entry starts a missing program (%r); rewriting it", argv[:1])
+    log.info("autostart entry no longer starts this installation (%r); rewriting it", argv[:1])
     set_enabled(True, p, env, reg=reg, data_dir=data_dir, frozen=frozen)
     return "updated"

@@ -743,6 +743,11 @@ class ModuleTest(unittest.TestCase):
         self.assertIsNone(w.find_window(api, title, None))
         self.assertIsNone(w.find_window(api, title, {5}))
         self.assertIsNone(w.find_window(api, "不存在", {9}))
+        # A window learned by its handle counts even when its owner is not a PID of ours
+        # (the browser was already running and took the window over).
+        self.assertEqual(w.find_window(api, title, set(), hwnds={0x40}), 0x40)
+        self.assertEqual(w.find_window(api, title, {5}, hwnds={0x40}), 0x40)
+        self.assertIsNone(w.find_window(api, title, set(), hwnds={0x99}))
 
     def test_find_window_skips_foreign_windows(self):
         # The windows the review found raised by mistake: a GitHub release page in Edge

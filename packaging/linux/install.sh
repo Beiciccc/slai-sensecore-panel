@@ -204,9 +204,11 @@ fi
 # puts the program folder first on sys.path, drops '' (the current directory) and then runs
 # the package the way "python -m scpanel" does. Plain -m would put the current directory
 # first, so a checkout or a stray json.py in the folder the app is started from would be
-# imported instead of the installed copy. Filtering out '' (rather than replacing
-# sys.path[0]) is also right when PYTHONSAFEPATH has already left it out.
-RUN_CODE='import sys, runpy; sys.path[:] = [sys.argv.pop(1)] + [p for p in sys.path if p != ""]; runpy.run_module("scpanel", run_name="__main__", alter_sys=True)'
+# imported instead of the installed copy. Only sys (built in, never read from a folder) is
+# imported before the path is fixed: runpy itself pulls in re, typing, enum and more, which a
+# stray ~/re.py would otherwise replace. Filtering out '' (rather than replacing sys.path[0])
+# is also right when PYTHONSAFEPATH has already left it out.
+RUN_CODE='import sys; sys.path[:] = [sys.argv.pop(1)] + [p for p in sys.path if p != ""]; import runpy; runpy.run_module("scpanel", run_name="__main__", alter_sys=True)'
 
 mkdir -p "$APP_DIR"
 STAGE="$APP_DIR/.install.$$"

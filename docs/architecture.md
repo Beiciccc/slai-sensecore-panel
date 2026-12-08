@@ -201,7 +201,7 @@ Windows 和 Linux 应用是 `scpanel/desktop/` 下的 Python 外壳（`python3 -
 - 服务只绑定 `127.0.0.1`，并校验 `Host` 头只能是 `127.0.0.1:<端口>` 或 `localhost:<端口>`，防 DNS 重绑定。
   Windows 的 `SO_REUSEADDR` 允许另一个程序绑定同一个正在监听的端口，所以 Windows 上不设它，改为在绑定前设置 `SO_EXCLUSIVEADDRUSE`
   独占端口（桌面外壳的控制通道也一样）。
-- 每次启动生成两个随机值：API 令牌和 cookie 密钥，进程退出前一直有效。打开 `?t=<令牌>` 时设置名为 `scpanel_t_<端口>` 的
+- 每次启动生成两个随机值：API 令牌和 cookie 密钥，一直用到进程退出；唯一的例外是 Windows、Linux 桌面应用的“重启后端”换到了别的端口，这时两者都换新（见下文“进程内后端”）。打开 `?t=<令牌>` 时设置名为 `scpanel_t_<端口>` 的
   HttpOnly、SameSite=Strict cookie，值是 cookie 密钥而不是令牌，所以 cookie 泄露也不能拿来发 POST。名字带端口号是因为浏览器不按端口区分 cookie；
   `Cookie` 头手工逐项解析，别的本地网页应用留下的格式不规范的 cookie 不会让它失效。
 - 只有带有效 `?t=`、有效的一次性启动码 `?c=` 或请求头的页面请求，返回的页面里才填入令牌。前端把令牌存进 `localStorage`（按来源隔离，含端口），
@@ -354,8 +354,11 @@ Windows 和 Linux 应用是 `scpanel/desktop/` 下的 Python 外壳（`python3 -
   子进程结束时由等待它的线程从集合里删掉。`win32.find_window` 只接受这些进程（并且不是自己进程）的窗口，窗口类以 `Chrome_WidgetWin_` 开头，
   标题正好是面板标题或以“ · 面板标题”结尾（`is_app_window_title`）。普通浏览器窗口的标题以“ - Microsoft Edge”之类结尾，
   所以提到面板名的网页（例如 GitHub 的 Releases 页）、安装向导和另一份副本（例如演示副本）的窗口都不会被调出来。
-  集合为空时（外壳重启过，或者用的是默认浏览器）直接开新窗口。启动浏览器前先把前台权限交给它，否则新窗口可能出现在其他窗口后面。
-  后端换了端口后旧窗口已经失效，这时也直接开新窗口。Linux 上没有可靠的办法把别的程序的窗口调到前面，每次都开新窗口。
+  如果同一配置的浏览器在外壳启动前就开着（例如开着面板窗口时退出应用再打开），新窗口会交给那个浏览器，刚启动的进程立即退出，
+  PID 就认不出窗口了。所以开窗前先列出当前所有面板标题的窗口，开窗后在后台每 0.5 秒再列一次（最多 30 秒），新出现的窗口句柄也记进
+  `BrowserProcesses`；`find_window` 接受这些句柄或上面的 PID 对应的窗口。之前就开着的旧窗口不在其中，不会被调出来。
+  两者都没有时（例如用的是默认浏览器）直接开新窗口。启动浏览器前先把前台权限交给它，否则新窗口可能出现在其他窗口后面。
+  后端换了端口后旧窗口已经失效，这时清空记下的 PID 和窗口句柄，直接开新窗口。Linux 上没有可靠的办法把别的程序的窗口调到前面，每次都开新窗口。
 
 **单实例与控制通道**（`instance.py`）
 
@@ -386,6 +389,9 @@ Windows 和 Linux 应用是 `scpanel/desktop/` 下的 Python 外壳（`python3 -
 - `app --autostart refresh`（`autostart.refresh`）给 `install.sh` 更新时调用，结果是 `missing`、`disabled`、`current` 或 `updated`。
   没有启动项、启动项已被用户关掉、或者它运行的程序仍然存在时什么都不改；只有程序已经不存在时（例如预编译包换成了源码安装），
   才用 `set_enabled(True, data_dir=原来的 --data-dir)` 按本次安装重写，原来没有 `--data-dir` 就不加。
+  从源码仓库运行时写下的启动项（Linux 是 `-m scpanel` 加 `Path=`，Windows 是 `pythonw -c` 那种写法）运行的是解释器，解释器总在，
+  所以另外判断：已安装的副本（打包版，或设了 `SCPANEL_LAUNCHER`）调用 `refresh` 时，或者它导入的仓库目录已经没有 `scpanel/__init__.py` 时，
+  也按本次安装重写。
   “关掉”在 Linux 上是 `Hidden=true` 或 `X-GNOME-Autostart-enabled=false`；在 Windows 上是任务管理器或“设置 → 应用 → 启动”里的开关，
   它记在 `HKCU\…\Explorer\StartupApproved\Run` 下的同名值里，第一个字节是奇数表示关闭。
   Linux 的 `Exec` 先撤销 Desktop Entry 的字符串转义，再按引号规则拆分、去掉 `%f` 之类的字段码（`parse_exec`），缺失或引号没闭合的也会重写；

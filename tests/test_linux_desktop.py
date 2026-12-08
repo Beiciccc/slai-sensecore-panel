@@ -997,8 +997,10 @@ class InstallScriptTests(unittest.TestCase):
         trap = os.path.join(self.tmp, "trap")
         os.makedirs(os.path.join(trap, "scpanel"))
         files = {"scpanel/__init__.py": '__version__ = "0.0.0-wrong-copy"\n',
-                 "scpanel/__main__.py": 'raise SystemExit("wrong copy of scpanel")\n',
-                 "json.py": 'raise SystemExit("json.py from the working directory")\n'}
+                 "scpanel/__main__.py": 'raise SystemExit("wrong copy of scpanel")\n'}
+        # Standard modules that runpy itself imports, plus json: none may come from here.
+        for mod in ("json", "runpy", "pkgutil", "re", "types", "typing", "enum", "functools"):
+            files[mod + ".py"] = 'raise SystemExit("%s.py from the working directory")\n' % mod
         for name, text in files.items():
             with open(os.path.join(trap, name), "w", encoding="utf-8") as f:
                 f.write(text)

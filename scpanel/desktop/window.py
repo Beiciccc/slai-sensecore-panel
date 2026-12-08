@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import webbrowser
 
 log = logging.getLogger("scpanel.desktop")
@@ -168,6 +169,7 @@ class BrowserProcesses:
     def __init__(self):
         self._lock = threading.Lock()
         self._pids = set()
+        self._windows = set()
 
     def add(self, pid):
         with self._lock:
@@ -180,6 +182,23 @@ class BrowserProcesses:
     def pids(self):
         with self._lock:
             return frozenset(self._pids)
+
+    # A browser that was already running with this profile (for example one left open when
+    # the app was quit and started again) takes over the window, and the process started here
+    # exits at once. Its PID then says nothing, so the windows themselves are remembered too.
+    def add_windows(self, hwnds):
+        with self._lock:
+            self._windows.update(hwnds)
+
+    def windows(self):
+        with self._lock:
+            return frozenset(self._windows)
+
+    def clear(self):
+        """Forget everything: the open windows point at a server that is gone."""
+        with self._lock:
+            self._pids.clear()
+            self._windows.clear()
 
 
 def _reap(proc, name, owned=None):
@@ -194,12 +213,40 @@ def _reap(proc, name, owned=None):
         log.warning("%s exited with status %s", name, code)
 
 
-def _focus_window(title, pids):
+def _focus_window(title, pids, hwnds=frozenset()):
     """Bring an open panel window to the front (Windows only; elsewhere nothing is found)."""
     if os.name != "nt":
         return False
     from . import win32
-    return win32.focus_window(title, pids)
+    return win32.focus_window(title, pids, hwnds=hwnds)
+
+
+def _panel_windows(title):
+    """The panel windows open now (Windows only; elsewhere none can be told apart)."""
+    if os.name != "nt":
+        return frozenset()
+    from . import win32
+    return win32.panel_windows(title)
+
+
+LEARN_SECONDS = 30
+LEARN_INTERVAL = 0.5
+
+
+def _learn_windows(owned, title, before, list_windows, seconds=LEARN_SECONDS,
+                   interval=LEARN_INTERVAL, sleep=time.sleep):
+    # The page sets its title once it has loaded, so the new window shows up a little after
+    # the browser starts. Anything titled like a panel that was not there before is ours.
+    for _ in range(max(1, int(seconds / interval))):
+        sleep(interval)
+        try:
+            new = list_windows(title) - before
+        except Exception:
+            log.debug("could not list the panel windows", exc_info=True)
+            return
+        if new:
+            owned.add_windows(new)
+            return
 
 
 def _allow_foreground():
@@ -215,24 +262,34 @@ def _allow_foreground():
 
 
 def open_app_window(url, profile_dir, focus_existing=True, find=None, popen=subprocess.Popen,
-                    fallback=webbrowser.open, focus=_focus_window, title=None, owned=None):
+                    fallback=webbrowser.open, focus=_focus_window, title=None, owned=None,
+                    list_windows=_panel_windows, learn=True):
     """Show the panel. Returns how: "focused", the browser name, or "default-browser".
 
     ``focus_existing`` is false when an open window would be stale (the backend moved to
-    another port), so a new window is opened instead of raising the old one. Only windows
-    of the browser processes in ``owned`` (a BrowserProcesses, which records the browser
-    started here) whose title is exactly ``title`` are raised; without any, a new window
+    another port), so a new window is opened instead of raising the old one, and ``owned``
+    forgets the old windows. Only windows this copy opened (recorded in ``owned``, a
+    BrowserProcesses) whose title is exactly ``title`` are raised; without any, a new window
     is opened."""
+    if title is None:
+        from .core import APP_NAME
+        title = APP_NAME
+    if owned is not None and not focus_existing:
+        owned.clear()
     pids = owned.pids() if owned is not None else frozenset()
-    if focus_existing and pids:
-        if title is None:
-            from .core import APP_NAME
-            title = APP_NAME
+    hwnds = owned.windows() if owned is not None else frozenset()
+    if focus_existing and (pids or hwnds):
         try:
-            if focus(title, pids):
+            if focus(title, pids, hwnds):
                 return "focused"
         except Exception:
             log.exception("could not look for an open panel window")
+    before = frozenset()
+    if owned is not None and learn:
+        try:
+            before = list_windows(title)
+        except Exception:
+            log.debug("could not list the panel windows", exc_info=True)
     browser = (find or find_browser)()
     if browser is not None:
         if profile_dir and not browser.confined:
@@ -248,6 +305,10 @@ def open_app_window(url, profile_dir, focus_existing=True, find=None, popen=subp
         else:
             if owned is not None:
                 owned.add(proc.pid)
+                if learn and os.name == "nt":
+                    threading.Thread(target=_learn_windows,
+                                     args=(owned, title, before, list_windows),
+                                     name="window-learn", daemon=True).start()
             threading.Thread(target=_reap, args=(proc, browser.name, owned), name="browser-wait",
                              daemon=True).start()
             log.info("panel window opened with %s", browser.name)

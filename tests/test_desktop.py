@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import signal
+import shutil
 import socket
 import stat
 import subprocess
@@ -796,7 +797,7 @@ class OpenWindowTests(unittest.TestCase):
 
     def open(self, **kw):
         kw.setdefault("fallback", self.fallback.append)
-        kw.setdefault("focus", lambda title, pids: False)
+        kw.setdefault("focus", lambda title, pids, hwnds=frozenset(): False)
         return window.open_app_window("http://127.0.0.1:9/?c=x", self.profile, **kw)
 
     def test_focus_existing_window(self):
@@ -804,18 +805,49 @@ class OpenWindowTests(unittest.TestCase):
         popen = mock.Mock()
         owned = window.BrowserProcesses()
         owned.add(4242)
-        how = self.open(focus=lambda t, pids: seen.append((t, pids)) or True, popen=popen,
+        how = self.open(focus=lambda t, pids, hwnds=frozenset(): seen.append((t, pids)) or True, popen=popen,
                         owned=owned)
         self.assertEqual(how, "focused")
         self.assertEqual(seen, [(APP_NAME, frozenset({4242}))])
         popen.assert_not_called()
-        how = self.open(focus=lambda t, pids: seen.append((t, pids)) or True, popen=popen,
+        how = self.open(focus=lambda t, pids, hwnds=frozenset(): seen.append((t, pids)) or True, popen=popen,
                         owned=owned, title=APP_NAME + "（演示数据）")
         self.assertEqual(how, "focused")
         self.assertEqual(seen[-1], (APP_NAME + "（演示数据）", frozenset({4242})))
         how = self.open(focus_existing=False, focus=mock.Mock(side_effect=AssertionError),
                         find=lambda: None, owned=owned)
         self.assertEqual(how, "default-browser")
+
+    def test_window_handed_to_a_running_browser_is_remembered(self):
+        # The browser from an earlier run still holds the profile: the process started now
+        # hands the URL over and exits, so its PID says nothing. The new window is learned by
+        # comparing the panel windows before and after, and raised by its handle next time.
+        owned = window.BrowserProcesses()
+        stale, new = 0x111, 0x222
+        listings = [frozenset({stale}), frozenset({stale}), frozenset({stale, new})]
+        window._learn_windows(owned, APP_NAME, frozenset({stale}), lambda title: listings.pop(0),
+                              seconds=5, interval=1, sleep=lambda _s: None)
+        self.assertEqual(owned.windows(), frozenset({new}))
+        self.assertEqual(owned.pids(), frozenset())
+        seen = []
+        how = self.open(focus=lambda t, pids, hwnds=frozenset(): seen.append((pids, hwnds)) or True,
+                        owned=owned, popen=mock.Mock(side_effect=AssertionError))
+        self.assertEqual(how, "focused")
+        self.assertEqual(seen, [(frozenset(), frozenset({new}))])
+        # Nothing new within the time limit: nothing is learned (no stale window either).
+        other = window.BrowserProcesses()
+        window._learn_windows(other, APP_NAME, frozenset({stale}), lambda title: frozenset({stale}),
+                              seconds=2, interval=1, sleep=lambda _s: None)
+        self.assertEqual(other.windows(), frozenset())
+
+    def test_new_port_forgets_the_old_windows(self):
+        owned = window.BrowserProcesses()
+        owned.add(4242)
+        owned.add_windows({0x10})
+        how = self.open(focus_existing=False, focus=mock.Mock(side_effect=AssertionError),
+                        find=lambda: None, owned=owned)
+        self.assertEqual(how, "default-browser")
+        self.assertEqual((owned.pids(), owned.windows()), (frozenset(), frozenset()))
 
     def test_no_focus_without_a_browser_of_this_copy(self):
         # No browser started by this copy is running: whatever windows exist belong to
@@ -837,7 +869,7 @@ class OpenWindowTests(unittest.TestCase):
                                    owned=owned), "edge")
         self.assertEqual(owned.pids(), frozenset({777}))
         seen = []
-        self.assertEqual(self.open(focus=lambda t, pids: seen.append(pids) or True, owned=owned),
+        self.assertEqual(self.open(focus=lambda t, pids, hwnds=frozenset(): seen.append(pids) or True, owned=owned),
                          "focused")
         self.assertEqual(seen, [frozenset({777})])
         exit_now.set()  # the browser quits: its PID no longer counts as ours
@@ -1183,6 +1215,63 @@ class AutostartTests(unittest.TestCase):
                 self.assertEqual(autostart.refresh("linux", env, frozen=False), "updated")
                 self.assertIn("Exec=%s\n" % autostart.exec_line([launcher, "app", "--background"]),
                               self.read(path))
+
+    def test_linux_refresh_moves_a_checkout_entry_to_the_install(self):
+        # An item written while running from a clone starts the interpreter, which always
+        # exists. Once an installed copy runs refresh (install.sh does), the item must name the
+        # installed launcher: the clone may be deleted next.
+        with tempfile.TemporaryDirectory() as d:
+            launcher = os.path.join(d, "bin", "slai-panel")
+            os.makedirs(os.path.dirname(launcher))
+            with open(launcher, "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\n")
+            os.chmod(launcher, 0o755)
+            clone = os.path.join(d, "clone")
+            os.makedirs(os.path.join(clone, "scpanel"))
+            with open(os.path.join(clone, "scpanel", "__init__.py"), "w", encoding="utf-8") as f:
+                f.write("")
+            checkout_env = {"XDG_CONFIG_HOME": os.path.join(d, "config")}
+            installed_env = dict(checkout_env, SCPANEL_LAUNCHER=launcher)
+            path = autostart.autostart_path(checkout_env)
+            source_cmd = [sys.executable, "-m", "scpanel", "app", "--background", "--data-dir", "/x"]
+
+            def write_source_entry(extra=""):
+                text = autostart.desktop_entry(source_cmd).replace(
+                    "[Desktop Entry]\n", "[Desktop Entry]\nPath=%s\n" % clone) + extra
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(text)
+                return text
+
+            os.makedirs(os.path.dirname(path))
+            # Refreshed from the checkout itself while it exists: left alone.
+            before = write_source_entry()
+            self.assertEqual(autostart.refresh("linux", checkout_env, frozen=False), "current")
+            self.assertEqual(self.read(path), before)
+            # Refreshed from an installed copy: moved to the launcher, keeping --data-dir.
+            self.assertEqual(autostart.refresh("linux", installed_env, frozen=False), "updated")
+            text = self.read(path)
+            self.assertIn("Exec=" + autostart.exec_line(
+                [launcher, "app", "--background", "--data-dir", "/x"]) + "\n", text)
+            self.assertNotIn("Path=", text)
+            self.assertEqual(autostart.refresh("linux", installed_env, frozen=False), "current")
+            # Switched off by the user: still left alone, even from an installed copy.
+            before = write_source_entry("Hidden=true\n")
+            self.assertEqual(autostart.refresh("linux", installed_env, frozen=False), "disabled")
+            self.assertEqual(self.read(path), before)
+            # The checkout was deleted: stale even when refreshed from another checkout.
+            write_source_entry()
+            shutil.rmtree(clone)
+            self.assertEqual(autostart.refresh("linux", checkout_env, frozen=False), "updated")
+            self.assertNotIn("Path=" + clone, self.read(path))
+
+    def test_windows_source_entry_counts_as_stale_for_the_bundle(self):
+        script = ("import sys;sys.path.insert(0,%r);from scpanel.__main__ import main;"
+                  "sys.exit(main(%r))" % ("C:\\src\\slai", ["app", "--background"]))
+        argv = [r"C:\Py\pythonw.exe", "-c", script]
+        self.assertTrue(autostart._runs_from_source(argv, None))
+        self.assertEqual(autostart._source_tree(argv, None), "C:\\src\\slai")
+        self.assertTrue(autostart._stale_source_entry(argv, None, {}, True))
+        self.assertFalse(autostart._runs_from_source([r"C:\A\SLAI Panel.exe", "--background"], None))
 
     def test_windows_refresh(self):
         reg = FakeWinreg()

@@ -971,13 +971,10 @@ def is_app_window_title(text, title):
     return text == title or text.endswith(" · " + title)
 
 
-def find_window(api, title, pids, class_prefixes=BROWSER_WINDOW_CLASSES):
-    """The first visible top-level window owned by one of ``pids`` (and not by this process)
-    whose title is a panel title for ``title`` and whose window class starts with one of
-    ``class_prefixes`` (any class when empty). None when ``pids`` is empty."""
-    pids = frozenset(pids or ())
-    if not pids:
-        return None
+def _panel_windows(api, title, class_prefixes=BROWSER_WINDOW_CLASSES):
+    """(hwnd, pid) of the visible top-level windows of other processes, in Z order, whose
+    title is a panel title for ``title`` and whose window class starts with one of
+    ``class_prefixes`` (any class when empty)."""
     own_pid = api.GetCurrentProcessId()
     prefixes = tuple(class_prefixes or ())
     found = []
@@ -997,29 +994,54 @@ def find_window(api, title, pids, class_prefixes=BROWSER_WINDOW_CLASSES):
                 return 1
             pid = DWORD(0)
             api.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-            if pid.value == own_pid or pid.value not in pids:
-                return 1
-            found.append(hwnd)
-            return 0  # stop
+            if pid.value != own_pid:
+                found.append((hwnd, pid.value))
+            return 1
         except Exception:
             log.debug("window enumeration step failed", exc_info=True)
             return 1
 
     callback = WNDENUMPROC(visit)
     api.EnumWindows(callback, 0)
-    return found[0] if found else None
+    return found
 
 
-def focus_window(title, pids, class_prefixes=BROWSER_WINDOW_CLASSES):
+def find_window(api, title, pids, class_prefixes=BROWSER_WINDOW_CLASSES, hwnds=()):
+    """The first panel window (see _panel_windows) that this copy opened: one whose handle
+    is in ``hwnds`` (windows seen appearing after this copy started the browser) or whose
+    owner is in ``pids`` (browser processes this copy started). None when both are empty."""
+    pids = frozenset(pids or ())
+    hwnds = frozenset(hwnds or ())
+    if not pids and not hwnds:
+        return None
+    for hwnd, pid in _panel_windows(api, title, class_prefixes):
+        if hwnd in hwnds or pid in pids:
+            return hwnd
+    return None
+
+
+def panel_windows(title, class_prefixes=BROWSER_WINDOW_CLASSES):
+    """Handles of the panel windows titled for ``title`` that are open now (empty elsewhere
+    than Windows, or on any error)."""
+    if os.name != "nt" or not title:
+        return frozenset()
+    try:
+        return frozenset(hwnd for hwnd, _pid in _panel_windows(_load_api(), title, class_prefixes))
+    except Exception:
+        log.debug("could not list the panel windows", exc_info=True)
+        return frozenset()
+
+
+def focus_window(title, pids, class_prefixes=BROWSER_WINDOW_CLASSES, hwnds=()):
     """Bring this copy's panel window (see find_window) to the front.
 
     Returns whether such a window exists; Windows may still refuse the foreground (it then
     flashes the taskbar button), which is not worth opening a second window for."""
-    if os.name != "nt" or not title or not pids:
+    if os.name != "nt" or not title or not (pids or hwnds):
         return False
     try:
         api = _load_api()
-        hwnd = find_window(api, title, pids, class_prefixes)
+        hwnd = find_window(api, title, pids, class_prefixes, hwnds=hwnds)
         if hwnd is None:
             return False
         if api.IsIconic(hwnd):

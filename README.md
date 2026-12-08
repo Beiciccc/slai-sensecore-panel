@@ -226,7 +226,7 @@ python3 -m scpanel            # 等同于 python3 -m scpanel serve
 （Windows 上端口落在系统保留的范围里时，提示是“已被占用或被系统保留”）。
 `--announce` 是给 macOS 外壳用的（就绪后在标准输出打印一行 JSON）。
 `app --autostart refresh` 是给安装脚本更新时用的：开机自动启动项不存在、已被关掉，或者它启动的程序还在时什么都不改；
-只有那个程序已经不存在时，才按当前的安装重写它，并保留原来的 `--data-dir`。命令行上给的 `--data-dir` 对它不起作用。
+只有那个程序已经不存在时，才按当前的安装重写它，并保留原来的 `--data-dir`。从仓库直接运行时开启的启动项（`python3 -m scpanel`）也会在安装后被改成指向安装好的程序，仓库删掉了也一样，所以装完以后仓库可以删。命令行上给的 `--data-dir` 对它不起作用。
 仓库里的 `Makefile` 提供了同样的快捷方式：`make run`、`make demo`、`make top`、`make doctor`、`make test`、`make app`、`make install`、`make clean`。
 
 ## 演示模式
