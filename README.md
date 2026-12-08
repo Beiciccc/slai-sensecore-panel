@@ -275,7 +275,9 @@ macOS 应用还认识以下变量（从终端直接运行 `SLAI Panel.app/Conten
 
 ## 许可证
 
-[MIT](LICENSE)
+代码采用 [MIT](LICENSE) 许可。
+
+应用图标、菜单栏图标和网页图标使用深圳河套学院的标识（`macos/assets/slai-emblem.png`，取自学院官网）。标识的权利归深圳河套学院所有，不在 MIT 许可范围内；本项目不是学院官方产品。如果要把代码用于与学院无关的项目，请换掉这个标识。
 
 ---
 
@@ -295,4 +297,5 @@ for the whole workspace and for you, split by cluster and by quota type (RESERVE
 
 Only an allowlist of read-only `sco` commands can run (`acp jobs list/describe/get-workers`, `cci apps list`, `afs dir-quota list`, `version`).
 Other users' startup scripts, environment variables and mounts are dropped when a job record is first parsed and are never stored or served.
-The server binds to 127.0.0.1, checks the Host header and requires a token that is new on every launch. Licensed under MIT.
+The server binds to 127.0.0.1, checks the Host header and requires a token that is new on every launch. The code is licensed under MIT.
+The icons use the emblem of the Shenzhen Loop Area Institute (`macos/assets/slai-emblem.png`, taken from the institute's website); the emblem belongs to the institute and is not covered by the MIT license. Replace it if you reuse the code elsewhere.

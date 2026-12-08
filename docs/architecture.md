@@ -43,8 +43,8 @@ macOS 应用是 `macos/main.swift` 编译出来的外壳，用系统里的 `pyth
 | `scpanel/notify.py` | 系统通知（macOS `osascript`，Linux `notify-send`） |
 | `scpanel/server.py` | HTTP 服务、访问控制、接口、导出 |
 | `scpanel/demo.py` | 演示模式：模拟工作空间，输出与真实 sco 同格式的文本 |
-| `scpanel/web/` | `index.html`、`app.js`（页面逻辑）、`charts.js`（手写 SVG 图表）、`style.css`、`favicon.svg` |
-| `macos/` | `main.swift`（外壳）、`make_icon.swift`（画图标）、`build.sh`、`install.sh` |
+| `scpanel/web/` | `index.html`、`app.js`（页面逻辑）、`charts.js`（手写 SVG 图表）、`style.css`、`favicon.svg`（内嵌 128 px 的学院标识） |
+| `macos/` | `main.swift`（外壳）、`make_icon.swift`（用学院标识画应用图标和菜单栏图标）、`assets/slai-emblem.png`（学院标识）、`build.sh`、`install.sh` |
 | `tests/` | `unittest` 测试和脱敏的真实输出样本 `tests/fixtures/` |
 
 ## 一轮采集
@@ -221,7 +221,7 @@ macOS 应用是 `macos/main.swift` 编译出来的外壳，用系统里的 `pyth
 - **通知**：启动时取最新事件 id 作基线，之后每 15 秒取新事件。级别为 warn/error、类型以 `job_` 开头或为 `source_recovered`
   的事件，在设置里的对应开关允许时转成 `UNUserNotification`；每批最多 4 条，多出的合并成一条“另有 N 条新事件”。
 
-`build.sh` 在临时目录里编译（默认 arm64 + x86_64 通用二进制）、用 `make_icon.swift` 画图标并生成 `.icns`、写 `Info.plist`、
+`build.sh` 在临时目录里编译（默认 arm64 + x86_64 通用二进制）、用 `make_icon.swift` 把 `assets/slai-emblem.png` 放到白色圆角底板上画成应用图标并生成 `.icns`，同时画出菜单栏用的黑色轮廓 `StatusIcon.png` 与 `@2x`（外壳按模板图像显示，缺失时退回系统符号）、写 `Info.plist`、
 复制 `scpanel/`（不含 `__pycache__`）、ad-hoc 签名并校验，最后复制到 `dist/`。在临时目录组装是因为 iCloud 同步的文件夹
 会给 `.app` 加上 codesign 不接受的扩展属性。`install.sh` 调用 `build.sh` 后只替换 `~/Applications/SLAI Panel.app`；
 当前用户有副本（包括演示副本）在运行时拒绝安装。`NSApp.activate()` 只在 macOS 14 SDK 里有，`main.swift` 用

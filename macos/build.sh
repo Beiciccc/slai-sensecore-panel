@@ -1,6 +1,6 @@
 #!/bin/bash
-# Build "dist/SLAI Panel.app": compile the shell, draw the icon, bundle the scpanel package
-# and sign the result ad hoc. Needs the Xcode command line tools (swiftc, iconutil, codesign).
+# Build "dist/SLAI Panel.app": compile the shell, draw the icons from the institute emblem,
+# bundle the scpanel package and sign the result ad hoc. Needs the Xcode command line tools (swiftc, iconutil, codesign).
 #
 #   macos/build.sh                 universal binary (arm64 + x86_64)
 #   ARCHS=arm64 macos/build.sh     only the given architectures
@@ -30,6 +30,9 @@ SDK="$(xcrun --sdk macosx --show-sdk-path 2>/dev/null)" || die "找不到 macOS 
 for tool in sips iconutil codesign plutil lipo rsync; do
     command -v "$tool" >/dev/null 2>&1 || die "缺少 $tool"
 done
+
+EMBLEM="$MACOS_DIR/assets/slai-emblem.png"
+[ -f "$EMBLEM" ] || die "缺少学院标识 $EMBLEM"
 
 VERSION="$(sed -n 's/^__version__[[:space:]]*=[[:space:]]*["'\'']\([^"'\'']*\)["'\''].*/\1/p' "$ROOT/scpanel/__init__.py" | head -n 1)"
 [ -n "$VERSION" ] || die "无法从 scpanel/__init__.py 读取版本号"
@@ -65,7 +68,8 @@ lipo -create -output "$BUILD_DIR/$EXEC_NAME" "${slices[@]}"
 
 echo "==> 生成图标"
 swift_compile -O -swift-version 5 -sdk "$SDK" -o "$BUILD_DIR/make_icon" "$MACOS_DIR/make_icon.swift"
-"$BUILD_DIR/make_icon" "$BUILD_DIR/icon_1024.png"
+mkdir -p "$BUILD_DIR/status"
+"$BUILD_DIR/make_icon" "$EMBLEM" "$BUILD_DIR/icon_1024.png" "$BUILD_DIR/status"
 ICONSET="$BUILD_DIR/AppIcon.iconset"
 mkdir -p "$ICONSET"
 for size in 16 32 128 256 512; do
@@ -82,6 +86,7 @@ mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources/backend" "$CONTENTS/Resources/zh
 cp "$BUILD_DIR/$EXEC_NAME" "$CONTENTS/MacOS/$EXEC_NAME"
 chmod 755 "$CONTENTS/MacOS/$EXEC_NAME"
 cp "$BUILD_DIR/AppIcon.icns" "$CONTENTS/Resources/AppIcon.icns"
+cp "$BUILD_DIR/status/StatusIcon.png" "$BUILD_DIR/status/StatusIcon@2x.png" "$CONTENTS/Resources/"
 rsync -a \
     --exclude '__pycache__' --exclude '*.pyc' --exclude '*.pyo' \
     --exclude '.DS_Store' --exclude '._*' \

@@ -789,9 +789,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func setupStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = item.button {
-            let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
-            if let image = NSImage(systemSymbolName: "chart.bar.fill", accessibilityDescription: kAppName)?
-                .withSymbolConfiguration(config) {
+            if let image = statusIcon() {
                 image.isTemplate = true
                 button.image = image
                 button.imagePosition = .imageLeading
@@ -804,6 +802,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         statusItem = item
         rebuildStatusMenu()
         updateStatusDisplay()
+    }
+
+    /// The institute emblem drawn by make_icon, or a system symbol when the bundle lacks it.
+    func statusIcon() -> NSImage? {
+        if let image = NSImage(named: "StatusIcon") {
+            image.accessibilityDescription = kAppName
+            return image
+        }
+        let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
+        return NSImage(systemSymbolName: "chart.bar.fill", accessibilityDescription: kAppName)?
+            .withSymbolConfiguration(config)
     }
 
     func statusTitle() -> String {
