@@ -140,7 +140,8 @@ EXPECTED = {
 class FakeWinDLL:
     """Hands out real ctypes function pointers, so bad argtypes/restype raise as on Windows."""
 
-    libc = ctypes.CDLL(None)
+    # Any C library with an "abs" export will do: msvcrt on Windows, the process itself elsewhere.
+    libc = ctypes.CDLL("msvcrt") if os.name == "nt" else ctypes.CDLL(None)
     bound = {}
 
     def __init__(self, name, use_last_error=False):

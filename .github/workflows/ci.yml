@@ -227,6 +227,8 @@ jobs:
           $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
           $shortcut = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\SLAI 算力面板.lnk'
           # The app can turn autostart on by itself; the uninstaller has to remove that value too.
+          # A fresh runner profile may not have the Run key yet.
+          if (-not (Test-Path -LiteralPath $run)) { New-Item -Path $run -Force | Out-Null }
           New-ItemProperty -Path $run -Name 'SLAI Panel' -PropertyType String -Force `
             -Value "`"$dir\SLAI Panel.exe`" --background" | Out-Null
           $p = Start-Process -FilePath (Join-Path $dir 'unins000.exe') -Wait -PassThru `

@@ -36,8 +36,9 @@ LAUNCH_CODE_TTL = 120
 MAX_LAUNCH_CODES = 32
 
 _WINDOWS = os.name == "nt"
-# Defined by the socket module only on Windows; the Windows headers define it as ~SO_REUSEADDR.
-SO_EXCLUSIVEADDRUSE = getattr(socket, "SO_EXCLUSIVEADDRUSE", ~socket.SO_REUSEADDR)
+# Defined by the socket module only on Windows. The Windows headers define it as ~SO_REUSEADDR
+# with the Windows value of SO_REUSEADDR (4), which differs from Linux (2) and macOS (4).
+SO_EXCLUSIVEADDRUSE = getattr(socket, "SO_EXCLUSIVEADDRUSE", ~0x0004)
 
 CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",

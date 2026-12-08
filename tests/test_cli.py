@@ -185,7 +185,7 @@ class StdioTests(unittest.TestCase):
 
     def test_windows_replaces_unencodable_characters(self):
         raw = io.BytesIO()
-        gbk = io.TextIOWrapper(raw, encoding="gbk")
+        gbk = io.TextIOWrapper(raw, encoding="gbk", newline="\n")  # no CRLF translation on Windows
         with mock.patch.object(cli, "_WINDOWS", True), mock.patch.object(sys, "stdout", gbk), \
                 mock.patch.object(sys, "stderr", io.StringIO()):
             cli.prepare_stdio()  # a StringIO has no reconfigure(); that is fine
