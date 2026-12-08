@@ -8,6 +8,7 @@ import io
 import json
 import logging
 import os
+import signal
 import socket
 import stat
 import subprocess
@@ -99,6 +100,12 @@ class FakeBackend:
 
     def fail(self, message):
         self.state, self.error, self.failed_with = "failed", message, message
+
+    def fail_if_dead(self, message):
+        if self.state != "ready" or self.is_alive:
+            return False
+        self.fail(message)
+        return True
 
     def panel_url(self):
         self.urls += 1
@@ -277,10 +284,15 @@ class ShellModelTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.opened = []
+        self.open_kw = []
+
+        def open_window(url, profile, focus_existing=True, **kw):
+            self.opened.append((url, profile, focus_existing))
+            self.open_kw.append(kw)
+            return "fake"
+
         sh = Shell(shell_args(data_dir=tmp.name, demo=demo, **kw), backend=backend or FakeBackend(),
-                   tray_factory=FakeTray,
-                   open_window=lambda url, profile, focus_existing=True: self.opened.append(
-                       (url, profile, focus_existing)) or "fake")
+                   tray_factory=FakeTray, open_window=open_window)
         sh.tray = FakeTray(sh)
         return sh
 
@@ -403,6 +415,9 @@ class ShellModelTests(unittest.TestCase):
         self.assertIn("?c=code1", url)
         self.assertEqual(profile, paths.webview_dir("/data"))
         self.assertFalse(focus)  # no window of this backend yet
+        # Only windows of the browser this copy started, with this copy's exact title.
+        self.assertEqual(self.open_kw[0]["title"], APP_NAME)
+        self.assertIs(self.open_kw[0]["owned"], sh._browsers)
         sh.notification_clicked()
         self.wait_for(lambda: len(self.opened) == 2)
         self.assertTrue(self.opened[1][2])  # same port: raise the open window
@@ -529,6 +544,39 @@ class ShellModelTests(unittest.TestCase):
             with mock.patch.object(core.sys, "platform", "win32"):
                 self.assertFalse(sh.deliver("t2", "b2"))
         self.assertEqual(sh.tray.notes, [("t", "b"), ("t2", "b2")])
+
+    def test_demo_copy_looks_for_its_own_window_title(self):
+        sh = self.make(FakeBackend("ready", summary()), demo=True)
+        self.assertEqual(sh.window_title(), APP_NAME + "（演示数据）")
+        self.assertEqual(self.make().window_title(), APP_NAME)
+        sh._open_panel()
+        self.assertEqual(self.open_kw[-1]["title"], APP_NAME + "（演示数据）")
+
+    @unittest.skipIf(os.name == "nt", "POSIX signals")
+    def test_signals_ignored_at_start_stay_ignored(self):
+        # nohup ignores SIGHUP so the app outlives its terminal; the shell must keep that.
+        sh = self.make()
+        saved = {sig: signal.getsignal(sig) for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)}
+        try:
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+            old = sh._install_signals()
+            self.assertIs(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+            self.assertIs(signal.getsignal(signal.SIGINT), signal.SIG_IGN)
+            self.assertEqual(set(old), {signal.SIGTERM})
+            self.assertTrue(callable(signal.getsignal(signal.SIGTERM)))
+            sh._restore_signals(old)
+            self.assertIs(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+            # Not ignored: taken over, so a hang-up quits the app cleanly.
+            signal.signal(signal.SIGHUP, signal.SIG_DFL)
+            old = sh._install_signals()
+            self.assertIn(signal.SIGHUP, old)
+            sh._restore_signals(old)
+            self.assertIs(signal.getsignal(signal.SIGHUP), signal.SIG_DFL)
+        finally:
+            for sig, handler in saved.items():
+                signal.signal(sig, handler)
 
     def test_quit_stops_the_tray(self):
         sh = self.make()
@@ -748,19 +796,55 @@ class OpenWindowTests(unittest.TestCase):
 
     def open(self, **kw):
         kw.setdefault("fallback", self.fallback.append)
-        kw.setdefault("focus", lambda title: False)
+        kw.setdefault("focus", lambda title, pids: False)
         return window.open_app_window("http://127.0.0.1:9/?c=x", self.profile, **kw)
 
     def test_focus_existing_window(self):
-        titles = []
+        seen = []
         popen = mock.Mock()
-        how = self.open(focus=lambda t: titles.append(t) or True, popen=popen)
+        owned = window.BrowserProcesses()
+        owned.add(4242)
+        how = self.open(focus=lambda t, pids: seen.append((t, pids)) or True, popen=popen,
+                        owned=owned)
         self.assertEqual(how, "focused")
-        self.assertEqual(titles, [APP_NAME])
+        self.assertEqual(seen, [(APP_NAME, frozenset({4242}))])
         popen.assert_not_called()
+        how = self.open(focus=lambda t, pids: seen.append((t, pids)) or True, popen=popen,
+                        owned=owned, title=APP_NAME + "（演示数据）")
+        self.assertEqual(how, "focused")
+        self.assertEqual(seen[-1], (APP_NAME + "（演示数据）", frozenset({4242})))
         how = self.open(focus_existing=False, focus=mock.Mock(side_effect=AssertionError),
-                        find=lambda: None)
+                        find=lambda: None, owned=owned)
         self.assertEqual(how, "default-browser")
+
+    def test_no_focus_without_a_browser_of_this_copy(self):
+        # No browser started by this copy is running: whatever windows exist belong to
+        # someone else (another copy, an ordinary browser window), so open a new one.
+        focus = mock.Mock(side_effect=AssertionError("must not look"))
+        self.assertEqual(self.open(focus=focus, find=lambda: None), "default-browser")
+        self.assertEqual(self.open(focus=focus, find=lambda: None,
+                                   owned=window.BrowserProcesses()), "default-browser")
+        focus.assert_not_called()
+
+    def test_browser_process_is_tracked_while_it_runs(self):
+        owned = window.BrowserProcesses()
+        exit_now = threading.Event()
+        proc = mock.Mock()
+        proc.pid = 777
+        proc.wait.side_effect = lambda: exit_now.wait(10) and 0
+        browser = window.Browser("edge", "/x/msedge", False)
+        self.assertEqual(self.open(find=lambda: browser, popen=mock.Mock(return_value=proc),
+                                   owned=owned), "edge")
+        self.assertEqual(owned.pids(), frozenset({777}))
+        seen = []
+        self.assertEqual(self.open(focus=lambda t, pids: seen.append(pids) or True, owned=owned),
+                         "focused")
+        self.assertEqual(seen, [frozenset({777})])
+        exit_now.set()  # the browser quits: its PID no longer counts as ours
+        deadline = time.time() + 5
+        while owned.pids() and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(owned.pids(), frozenset())
 
     def test_starts_the_browser_detached(self):
         proc = mock.Mock()
@@ -796,7 +880,7 @@ class OpenWindowTests(unittest.TestCase):
 
     def test_no_focus_lookup_off_windows(self):
         if os.name != "nt":
-            self.assertFalse(window._focus_window(APP_NAME))
+            self.assertFalse(window._focus_window(APP_NAME, frozenset({1})))
 
 
 # ------------------------------------------------------------------ autostart
@@ -809,13 +893,21 @@ class FakeWinreg:
 
     def __init__(self):
         self.values = {}
+        self.approved = None  # StartupApproved\Run values, when that key exists
         self.open_keys = 0
 
+    def _values(self, key):
+        return self.values if key == "run" else self.approved
+
     def OpenKey(self, root, sub, reserved=0, access=0):
-        if (root, sub) != (self.HKEY_CURRENT_USER, autostart.RUN_KEY):
-            raise FileNotFoundError(sub)
-        self.open_keys += 1
-        return "key"
+        if root == self.HKEY_CURRENT_USER and sub == autostart.RUN_KEY:
+            self.open_keys += 1
+            return "run"
+        if root == self.HKEY_CURRENT_USER and sub == autostart.STARTUP_APPROVED_KEY \
+                and self.approved is not None:
+            self.open_keys += 1
+            return "approved"
+        raise FileNotFoundError(sub)
 
     def CreateKeyEx(self, root, sub, reserved=0, access=0):
         return self.OpenKey(root, sub)
@@ -824,17 +916,19 @@ class FakeWinreg:
         self.open_keys -= 1
 
     def QueryValueEx(self, key, name):
-        if name not in self.values:
+        values = self._values(key)
+        if name not in values:
             raise FileNotFoundError(name)
-        return self.values[name], self.REG_SZ
+        return values[name], self.REG_SZ
 
     def SetValueEx(self, key, name, reserved, kind, value):
-        self.values[name] = value
+        self._values(key)[name] = value
 
     def DeleteValue(self, key, name):
-        if name not in self.values:
+        values = self._values(key)
+        if name not in values:
             raise FileNotFoundError(name)
-        del self.values[name]
+        del values[name]
 
 
 class AutostartTests(unittest.TestCase):
@@ -865,6 +959,36 @@ class AutostartTests(unittest.TestCase):
                                        isfile=lambda p: False)
         self.assertEqual(cmd[0], r"C:\Py\python.exe")
         self.assertTrue(os.path.isdir(os.path.join(autostart.package_parent(), "scpanel")))
+
+    def test_frozen_windows_command_uses_the_windowed_program(self):
+        from scpanel.__main__ import COMMANDS, parse_args
+        entry_app = EntryPointTests().load("entry_app")
+        app_exe = r"C:\A\SLAI Panel.exe"
+        cli_exe = r"C:\A\scpanel.exe"
+        here = lambda p: p == app_exe  # noqa: E731
+        # Started from the console program, the entry still names the windowed one, in the
+        # same form as the installer's Run value.
+        cmd = autostart.launch_command("win32", {}, frozen=True, executable=cli_exe, isfile=here)
+        self.assertEqual(cmd, [app_exe, "--background"])
+        self.assertEqual(subprocess.list2cmdline(cmd), '"C:\\A\\SLAI Panel.exe" --background')
+        cmd = autostart.launch_command("win32", {}, frozen=True, executable=cli_exe, isfile=here,
+                                       data_dir=r"D:\panel data")
+        self.assertEqual(cmd, [app_exe, "--background", "--data-dir", r"D:\panel data"])
+        # The windowed program itself (any letter case), with or without the file check.
+        for exe in (app_exe, r"C:\A\slai panel.EXE"):
+            self.assertEqual(autostart.launch_command("win32", {}, frozen=True, executable=exe,
+                                                      isfile=lambda p: False), [exe, "--background"])
+        # A console program with no windowed one beside it names the command explicitly.
+        cmd = autostart.launch_command("win32", {}, frozen=True, executable=cli_exe,
+                                       isfile=lambda p: False)
+        self.assertEqual(cmd, [cli_exe, "app", "--background"])
+        a = parse_args(cmd[1:])  # what entry_cli does with it at sign-in
+        self.assertEqual((a.cmd, a.background), ("app", True))
+        a = parse_args(entry_app.app_argv([app_exe, "--background"][1:], COMMANDS))
+        self.assertEqual((a.cmd, a.background), ("app", True))
+        # Linux has only one frozen program, which adds "app" by itself.
+        self.assertEqual(autostart.launch_command("linux", {}, frozen=True, executable="/b/slai-panel"),
+                         ["/b/slai-panel", "--background"])
 
     def test_windows_script_runs(self):
         # The -c script really starts the app (here: its argument parsing via --help).
@@ -976,6 +1100,120 @@ class AutostartTests(unittest.TestCase):
         with self.assertRaises(autostart.AutostartError):
             autostart.set_enabled(True, "darwin", {})
         self.assertFalse(autostart.is_enabled("darwin"))
+        with self.assertRaises(autostart.AutostartError):
+            autostart.refresh("darwin", {})
+
+    def test_exec_parses_back(self):
+        for cmd in (["/opt/My Panel/slai-panel", "--background", "--data-dir",
+                     "/x/a\\b c$d`e\"f'g%h\tz"],
+                    ["/usr/bin/python3", "-m", "scpanel", "app", "--background"],
+                    ["/a", "", "100%"]):
+            self.assertEqual(autostart.parse_exec(autostart.exec_line(cmd)), cmd)
+        self.assertEqual(autostart.parse_exec("/usr/bin/x %U --y 100%%"), ["/usr/bin/x", "--y", "100%"])
+        with self.assertRaises(ValueError):
+            autostart.parse_exec('"/no/end')
+
+    def test_windows_command_parses_back(self):
+        script = autostart.launch_command("win32", {}, frozen=False, executable=r"C:\Py\python.exe",
+                                          isfile=lambda p: True, data_dir="C:\\x y\\'q\\")
+        for cmd in ([r"C:\Program Files\SLAI Panel\SLAI Panel.exe", "--background", "--data-dir",
+                     r"D:\my data"], script, ["C:\\a.exe", "", 'a"b', "tr\\", 'x\\"y', " "]):
+            self.assertEqual(autostart.split_windows_command(subprocess.list2cmdline(cmd)), cmd)
+        self.assertEqual(autostart.data_dir_argument(script), "C:\\x y\\'q\\")
+        self.assertEqual(autostart.data_dir_argument(["x", "--data-dir=/d"]), "/d")
+        self.assertIsNone(autostart.data_dir_argument(["x", "--background"]))
+        self.assertIsNone(autostart.data_dir_argument(["x", "-c", "not python ("]))
+
+    def write_entry(self, env, cmd, extra=""):
+        path = autostart.autostart_path(env)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(autostart.desktop_entry(cmd) + extra)
+        return path
+
+    def read(self, path):
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read()
+
+    def test_linux_refresh(self):
+        with tempfile.TemporaryDirectory() as d:
+            launcher = os.path.join(d, "bin", "slai-panel")
+            os.makedirs(os.path.dirname(launcher))
+            with open(launcher, "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\n")
+            os.chmod(launcher, 0o755)
+            env = {"XDG_CONFIG_HOME": os.path.join(d, "config"), "SCPANEL_LAUNCHER": launcher}
+            path = autostart.autostart_path(env)
+            # No login item: nothing is created.
+            self.assertEqual(autostart.refresh("linux", env, frozen=False), "missing")
+            self.assertFalse(os.path.exists(path))
+            # The program still exists (a normal update): the entry is left as it is.
+            self.write_entry(env, [launcher, "app", "--background", "--data-dir", "/custom"])
+            before = self.read(path)
+            self.assertEqual(autostart.refresh("linux", env, frozen=False), "current")
+            self.assertEqual(self.read(path), before)
+            # A binary install was replaced by a source install: the bundle is gone. The entry
+            # is rewritten for this installation and keeps its data directory.
+            gone = os.path.join(d, "bundle", "slai panel")
+            self.write_entry(env, [gone, "--background", "--data-dir", "/srv/my panel"])
+            self.assertEqual(autostart.refresh("linux", env, frozen=False), "updated")
+            text = self.read(path)
+            self.assertIn("Exec=" + autostart.exec_line(
+                [launcher, "app", "--background", "--data-dir", "/srv/my panel"]) + "\n", text)
+            self.assertTrue(autostart.is_enabled("linux", env))
+            # Without a data directory none is added, whatever this process uses.
+            self.write_entry(env, [gone, "--background"])
+            self.assertEqual(autostart.refresh("linux", env, frozen=False), "updated")
+            self.assertIn("Exec=%s\n" % autostart.exec_line([launcher, "app", "--background"]),
+                          self.read(path))
+            # Switched off by the user, in either way desktops do it: left alone, still off.
+            for off in ("Hidden=true\n", "X-GNOME-Autostart-enabled = false\n"):
+                text = autostart.desktop_entry([gone, "--background"]).replace(
+                    "X-GNOME-Autostart-enabled=true\n", "") + off
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(text)
+                self.assertEqual(autostart.refresh("linux", env, frozen=False), "disabled")
+                self.assertEqual(self.read(path), text)
+                self.assertFalse(autostart.is_enabled("linux", env))
+            # An entry nobody can start (no Exec, broken quoting) is repaired.
+            for broken in ("[Desktop Entry]\nType=Application\n",
+                           '[Desktop Entry]\nExec="/x/unterminated\n'):
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(broken)
+                self.assertEqual(autostart.refresh("linux", env, frozen=False), "updated")
+                self.assertIn("Exec=%s\n" % autostart.exec_line([launcher, "app", "--background"]),
+                              self.read(path))
+
+    def test_windows_refresh(self):
+        reg = FakeWinreg()
+        self.assertEqual(autostart.refresh("win32", {}, reg=reg, frozen=True), "missing")
+        self.assertEqual(reg.values, {})
+        with tempfile.TemporaryDirectory() as d:
+            exe = os.path.join(d, "SLAI Panel.exe")
+            with open(exe, "w", encoding="utf-8") as f:
+                f.write("")
+            os.chmod(exe, 0o755)
+            value = subprocess.list2cmdline([exe, "--background", "--data-dir", r"D:\x y"])
+            reg.values[autostart.RUN_VALUE] = value
+            self.assertEqual(autostart.refresh("win32", {}, reg=reg, frozen=True), "current")
+            self.assertEqual(reg.values[autostart.RUN_VALUE], value)
+        # The program is gone: rewritten for the running copy, keeping --data-dir.
+        with mock.patch.object(autostart, "launch_command",
+                               side_effect=lambda *a, **kw: [r"C:\New\SLAI Panel.exe", "--background"]
+                               + (["--data-dir", kw["data_dir"]] if kw.get("data_dir") else [])):
+            self.assertEqual(autostart.refresh("win32", {}, reg=reg, frozen=True), "updated")
+            self.assertEqual(reg.values[autostart.RUN_VALUE],
+                             '"C:\\New\\SLAI Panel.exe" --background --data-dir "D:\\x y"')
+            # Switched off in Task Manager (StartupApproved): left alone.
+            stale = '"C:\\Old\\SLAI Panel.exe" --background'
+            reg.values[autostart.RUN_VALUE] = stale
+            reg.approved = {autostart.RUN_VALUE: b"\x03\x00\x00\x00" + b"\x00" * 8}
+            self.assertEqual(autostart.refresh("win32", {}, reg=reg, frozen=True), "disabled")
+            self.assertEqual(reg.values[autostart.RUN_VALUE], stale)
+            reg.approved = {autostart.RUN_VALUE: b"\x02\x00\x00\x00" + b"\x00" * 8}
+            self.assertEqual(autostart.refresh("win32", {}, reg=reg, frozen=True), "updated")
+            self.assertEqual(reg.values[autostart.RUN_VALUE], '"C:\\New\\SLAI Panel.exe" --background')
+        self.assertEqual(reg.open_keys, 0)
 
     def test_cli_command(self):
         out, err = io.StringIO(), io.StringIO()
@@ -991,6 +1229,23 @@ class AutostartTests(unittest.TestCase):
                 self.assertEqual(core.main(shell_args(autostart="on")), 1)
         self.assertIn("已关闭开机自动启动", out.getvalue())
         self.assertIn("坏了", err.getvalue())
+
+    def test_cli_refresh(self):
+        for result, text in core.REFRESH_MESSAGES.items():
+            out = io.StringIO()
+            with redirect_stdout(out), mock.patch.object(autostart, "supported", return_value=True), \
+                    mock.patch.object(autostart, "refresh", return_value=result) as refresh, \
+                    mock.patch.object(autostart, "set_enabled") as set_enabled:
+                # Exit status 0 whether or not anything had to change (install.sh relies on it).
+                self.assertEqual(core.main(shell_args(autostart="refresh", data_dir="/ignored")), 0)
+            refresh.assert_called_once_with()
+            set_enabled.assert_not_called()
+            self.assertIn(text, out.getvalue())
+        err = io.StringIO()
+        with redirect_stderr(err), mock.patch.object(autostart, "supported", return_value=True), \
+                mock.patch.object(autostart, "refresh", side_effect=autostart.AutostartError("写不了")):
+            self.assertEqual(core.main(shell_args(autostart="refresh")), 1)
+        self.assertIn("写不了", err.getvalue())
 
     def test_data_dir_for_the_login_item(self):
         with mock.patch.dict(os.environ, {}, clear=False):
@@ -1179,8 +1434,13 @@ class BackendTests(unittest.TestCase):
         self.assertTrue(b.restart())
         self.assertEqual(b.generation, gen + 1)
         self.assertEqual(b.state, "ready")
-        self.assertEqual(b.app.token, token)
-        self.assertEqual(b.app.cookie_secret, secret)
+        if b.port == port:
+            self.assertEqual(b.app.token, token)
+            self.assertEqual(b.app.cookie_secret, secret)
+        else:
+            # Only Windows, where the old port can be refused (see below): both renewed.
+            self.assertNotEqual(b.app.token, token)
+            self.assertNotEqual(b.app.cookie_secret, secret)
         if os.name != "nt":
             # Windows may refuse the old port while its connections linger in TIME_WAIT;
             # the backend then takes another one.
@@ -1207,7 +1467,7 @@ class BackendTests(unittest.TestCase):
     def test_restart_moves_when_the_port_is_taken(self):
         b = self.backend
         b.start()
-        port = b.port
+        port, token, secret = b.port, b.app.token, b.app.cookie_secret
         b.stop()
         squatter = socket.socket()
         try:
@@ -1217,6 +1477,72 @@ class BackendTests(unittest.TestCase):
             self.assertNotEqual(b.port, port)
         finally:
             squatter.close()
+        # The old window keeps sending the old token to the old port, where someone else may
+        # now listen: neither it nor the old cookie secret opens the backend on its new port.
+        self.assertNotEqual(b.app.token, token)
+        self.assertNotEqual(b.app.cookie_secret, secret)
+        self.assertEqual(b.token, b.app.token)
+        root = "http://127.0.0.1:%d" % b.port
+        self.assertEqual(get(root + "/api/summary", token)[0], 401)
+        self.assertEqual(get(root + "/api/summary", b.app.token)[0], 200)
+        conn = http.client.HTTPConnection("127.0.0.1", b.port, timeout=30)
+        conn.request("GET", "/api/summary", headers={"Cookie": "scpanel_t_%d=%s" % (b.port, secret)})
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        self.assertEqual(resp.status, 401)
+        # Restarting again on the new port keeps the new secrets.
+        port, token, secret = b.port, b.app.token, b.app.cookie_secret
+        self.assertTrue(b.restart())
+        if b.port == port:
+            self.assertEqual((b.app.token, b.app.cookie_secret), (token, secret))
+
+    def test_fail_if_dead(self):
+        b = self.backend
+        self.assertFalse(b.fail_if_dead("x"))  # stopped
+        b.start()
+        self.assertFalse(b.fail_if_dead("x"))  # running
+        self.assertEqual(b.state, "ready")
+        b.httpd.shutdown()  # the server loop ends on its own
+        deadline = time.time() + 10
+        while b.alive() and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(b.fail_if_dead("本地网页服务意外停止"))
+        self.assertEqual((b.state, b.error), ("failed", "本地网页服务意外停止"))
+        self.assertFalse(b.fail_if_dead("again"))
+        self.assertEqual(b.error, "本地网页服务意外停止")
+
+    def test_restart_is_not_mistaken_for_a_dead_server(self):
+        # While "restart backend" stops the old backend, its server thread is gone but the
+        # state still reads "ready". A status poll in that gap must neither report the
+        # backend as dead nor tear down the one that start() brings up next.
+        sh = Shell(shell_args(data_dir=self.tmp.name, demo=True), tray_factory=FakeTray,
+                   open_window=lambda *a, **kw: "fake")
+        sh.tray = FakeTray(sh)
+        b = sh.backend
+        self.addCleanup(b.stop)
+        self.assertTrue(b.start())
+        polls = []
+        release = b._release
+
+        def slow_release():
+            release()
+            if not polls:
+                t = threading.Thread(target=sh.poll, name="poll-during-stop")
+                t.start()
+                polls.append(t)
+                time.sleep(0.5)  # the poll runs while the state still reads "ready"
+
+        b._release = slow_release
+        with mock.patch.object(b, "fail_if_dead", wraps=b.fail_if_dead) as checked:
+            sh._restart_backend()
+            polls[0].join(20)
+        self.assertFalse(polls[0].is_alive())
+        checked.assert_called_once()  # the poll did see a "ready" backend without a thread
+        self.assertEqual(b.state, "ready")
+        self.assertTrue(b.alive())
+        self.assertEqual(sh.notifier.pending(), 0)
+        self.assertEqual(sh.title(), "…")  # not "后端出错"
 
     def test_fail(self):
         b = self.backend
@@ -1272,7 +1598,7 @@ class ShellRunTests(unittest.TestCase):
         kw.setdefault("data_dir", self.tmp.name)
         kw.setdefault("demo", True)
         return Shell(shell_args(**kw), tray_factory=self.tray, find_browser=lambda: None,
-                     open_window=lambda url, profile, focus_existing=True: self.opened.append(url) or "fake")
+                     open_window=lambda url, profile, focus_existing=True, **kw: self.opened.append(url) or "fake")
 
     def test_self_test(self):
         out_path = os.path.join(self.tmp.name, "out", "selftest.json")

@@ -412,7 +412,19 @@
 
   var INITIAL_UI = uiFromPrefs();
 
+  // A demo copy marks its title, as the macOS app marks its window. The Windows tray also
+  // relies on it: it only raises a window whose title is exactly its own (scpanel/desktop/
+  // win32.py), so a real copy never brings a demo copy's window to the front, or the reverse.
+  // The backend fills the meta tag, so the mark is there before the first snapshot arrives.
+  var DEMO_MARK = '（演示数据）';
+
+  function pageIsDemo() {
+    var meta = document.querySelector('meta[name="scpanel-demo"]');
+    return !!meta && meta.getAttribute('content') === '1';
+  }
+
   var S = {
+    demo: pageIsDemo(),
     snap: null,
     renderedAt: null,
     connErr: null,
@@ -503,10 +515,15 @@
       if (a.getAttribute('data-tab') === name) a.setAttribute('aria-current', 'page');
       else a.removeAttribute('aria-current');
     });
-    document.title = TAB_TITLES[name] + ' · SLAI 算力面板';
+    updateTitle();
     Charts.hideTip();
     renderTab();
     loadForTab(false);
+  }
+
+  function updateTitle() {
+    var tab = TAB_TITLES[S.tab] || TAB_TITLES.overview;
+    document.title = tab + ' · SLAI 算力面板' + (S.demo ? DEMO_MARK : '');
   }
 
   function goTab(name) {
@@ -604,6 +621,10 @@
     $('ctx-ws').textContent = cfg ? (cfg.workspace || '未设置') : '—';
     $('ctx-user').textContent = cfg ? (cfg.user_name || '未设置') : '—';
     $('demo-badge').hidden = !(snap && snap.demo);
+    if (snap && !!snap.demo !== S.demo) {
+      S.demo = !!snap.demo;
+      updateTitle();
+    }
 
     var st = computeStatus();
     var btn = $('status');
@@ -647,7 +668,7 @@
     if (isNum(t)) u.title = '活跃任务最近一次成功获取：' + fmtTimeFull(t);
   }
 
-  var EXPIRED = '会话已过期，请从菜单栏或终端给出的链接重新打开。';
+  var EXPIRED = '会话已过期，请从应用菜单（菜单栏或托盘）或终端给出的链接重新打开。';
 
   function renderBanner() {
     var b = $('banner');

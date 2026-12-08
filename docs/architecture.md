@@ -51,10 +51,10 @@ Windows 和 Linux 应用是 `scpanel/desktop/` 下的 Python 外壳（`python3 -
 | `scpanel/desktop/__init__.py`、`core.py` | `app` 子命令入口；`Shell` 控制器：状态文案、菜单模型、无托盘模式、启动与退出、单实例交接、自检 |
 | `scpanel/desktop/backend.py` | 进程内后端：在线程里运行 HTTP 服务和采集器，可以停止和重启 |
 | `scpanel/desktop/notifier.py` | `ShellNotifier`：交给采集器的通知器，排队后每 2 秒成批交给托盘 |
-| `scpanel/desktop/window.py` | 找 Edge、Chrome、Chromium、Brave，以应用模式打开面板窗口；找不到时用默认浏览器 |
-| `scpanel/desktop/autostart.py` | 开机自启：Windows 注册表 Run 键，Linux XDG autostart |
+| `scpanel/desktop/window.py` | 找 Edge、Chrome、Chromium、Brave，以应用模式打开面板窗口，记下本副本启动的浏览器进程；找不到时用默认浏览器 |
+| `scpanel/desktop/autostart.py` | 开机自启：Windows 注册表 Run 键，Linux XDG autostart；更新后修复指向旧程序的启动项（`refresh`） |
 | `scpanel/desktop/instance.py` | 单实例锁和本机控制通道（show / quit） |
-| `scpanel/desktop/win32.py` | Windows：用 ctypes 实现的通知区域图标、菜单和气泡通知，安装程序检测用的互斥体，把已打开的面板窗口调到前台 |
+| `scpanel/desktop/win32.py` | Windows：用 ctypes 实现的通知区域图标、菜单和气泡通知，安装程序检测用的互斥体，把本副本已打开的面板窗口调到前台 |
 | `scpanel/desktop/linux.py` | Linux：AppIndicator 托盘（PyGObject 可选）和 `notify-send` 通知 |
 | `scpanel/desktop/icons/` | 托盘图标和应用图标（`.ico`、`.png`），由 `packaging/icons/make_icons.sh` 生成后提交 |
 | `macos/` | `main.swift`（外壳）、`make_icon.swift`（用学院标识画应用图标和菜单栏图标）、`assets/slai-emblem.png`（学院标识）、`build.sh`、`install.sh` |
@@ -205,18 +205,32 @@ Windows 和 Linux 应用是 `scpanel/desktop/` 下的 Python 外壳（`python3 -
   HttpOnly、SameSite=Strict cookie，值是 cookie 密钥而不是令牌，所以 cookie 泄露也不能拿来发 POST。名字带端口号是因为浏览器不按端口区分 cookie；
   `Cookie` 头手工逐项解析，别的本地网页应用留下的格式不规范的 cookie 不会让它失效。
 - 只有带有效 `?t=`、有效的一次性启动码 `?c=` 或请求头的页面请求，返回的页面里才填入令牌。前端把令牌存进 `localStorage`（按来源隔离，含端口），
-  并从地址栏去掉 `?t=`；后端重启后旧令牌失效，页面提示“会话已过期”。
+  并从地址栏去掉 `?t=`；后端换了令牌后，同一端口上的旧页面提示“会话已过期”。
 - **一次性启动码**：程序自己启动浏览器时（`serve` 打开默认浏览器、桌面外壳打开应用窗口），链接放在浏览器的命令行上，
   而命令行在浏览器运行期间一直可见，在 Linux 上任何用户都能从 `/proc/<pid>/cmdline` 读到。所以这类链接不带令牌，
   而是带 `PanelApp.issue_launch_code()` 生成的启动码：`secrets.token_urlsafe(18)`，按单调时钟 120 秒过期，只能用一次（第一次匹配就作废，
   过期的也一样），同时最多保留 32 个，比较用 `hmac.compare_digest`，加锁保证并发下只有一个请求成功。有效的启动码等同于 `?t=`：
   页面里填入令牌并设置 cookie。用过、过期或不认识的启动码当作没带令牌。启动码只对页面入口有效，不能用来访问 `/api/*` 和 `/static/*`。
   终端里打印的链接和 `--announce` 输出的仍是令牌，因为它们只给启动它的人或程序看。
+- **启动码只给本用户兑换（Linux）**：只能用一次挡住的是浏览器用过之后的复用。挡不住的是抢先：命令行在 `exec` 之后就能读到，
+  浏览器却通常要过零点几秒到两秒（冷启动，或者把链接转交给已在运行的同一配置）才请求页面，其他用户可以赶在前面拿码换令牌。
+  所以 Linux 上 `Handler._index` 在兑换 `?c=` 之前调用 `server.peer_uid`：在 `/proc/net/tcp` 里找本地端是客户端地址和端口、
+  远端是服务器地址和端口的那一行，读出它的 uid。服务器自己接受的那个 socket 两端正好相反，不会被匹配；地址按 `/proc` 的主机字节序比较，
+  不只比端口。`/proc/net/tcp6` 里的 `::ffff:127.0.0.1` 映射地址也要查，否则从 IPv6 socket 连过来就能绕过。
+  uid 不是 `os.getuid()` 时把启动码当作没带，并且不作废它，浏览器随后照样能用，同时记一条警告日志。
+  读不到某个表时跳过它。找不到对应的行、查询出错或者系统没有 `os.getuid` 时放行，只记调试日志，
+  因为这个检查只用来缩小多用户机器上的竞争，不能因此把浏览器挡在外面。Snap、Flatpak 版浏览器和用户是同一个 uid，不受影响。
+  经由以其他用户身份运行的本地代理访问 `127.0.0.1` 的浏览器会被拒绝。检查只针对启动码，`?t=`、cookie 和请求头不看连接属于谁。
+  是否检查由 `PanelHTTPServer.check_peer_uid` 决定（只在 Linux 上为真），测试替换它和 `read_proc_net`，在任何系统上跑这段逻辑。
 - GET（页面、静态文件、读取接口）接受 cookie 或 `X-SCPanel-Token` 请求头；POST 必须带请求头，并检查 `Origin`。比较用 `hmac.compare_digest`。
 - 通过接口修改 `sco_path` 时，新路径必须是绝对路径、文件名为 `sco`、属于当前用户或 root、同组和其他用户不可写，所在目录也不能所有人可写；
   否则只能手动编辑 `config.json`。这样即使令牌泄露，也不能让面板以用户身份运行任意程序。
-  Windows 上文件名不区分大小写（也接受 `sco.exe`），不检查 ACL，但拒绝 `%TEMP%`、`%TMP%` 下的路径（按字面路径和解析后的真实路径各查一次），
-  因为以当前用户身份运行的任何程序都能往那里放文件。
+  Windows 上文件名不区分大小写（也接受 `sco.exe`），不读 ACL，改为按位置判断：字面路径（不跟随链接）和解析后的真实路径
+  都必须落在 `%USERPROFILE%`、`%LOCALAPPDATA%`、`%ProgramFiles%`、`%ProgramFiles(x86)%` 或 `%ProgramW6432%` 下。
+  前两个默认只有用户本人、SYSTEM 和管理员能写，Program Files 普通用户不能写；`C:\Users\Public`、`C:\ProgramData`、
+  盘符下新建的文件夹则是所有本地账户都能放文件的地方。两种路径都要检查，是因为放在共用目录里的链接可以被其他账户改指向。
+  指向盘符根目录的变量会被忽略，否则所有路径都能通过。`%TEMP%`、`%TMP%` 虽然在用户目录里，也照样拒绝（同样两种路径各查一次），
+  因为以当前用户身份运行的任何程序都能往那里放文件。所以 Windows 上“令牌泄露也不能运行任意程序”以这些目录的默认权限为前提。
 - 响应带 CSP（不允许内联脚本，只允许同源连接）、`nosniff`、`X-Frame-Options: DENY`、`no-referrer`、`no-store`。
 - 前端所有来自数据的文字都用 `textContent` 写入，不拼 HTML；页面不加载外部资源。CSV 导出防公式注入。
 - 数据目录每次启动都设为 0700（已有的目录也会收紧，演示模式的 `demo/` 子目录同样），配置、数据库、日志文件 0600，
@@ -276,7 +290,10 @@ Windows 和 Linux 应用是 `scpanel/desktop/` 下的 Python 外壳（`python3 -
   在守护线程里运行 `serve_forever(poll_interval=0.5)`，最后启动采集器。状态是 `stopped`、`starting`、`ready` 或 `failed`，
   失败时 `error` 是给托盘菜单看的中文说明。
 - 外壳在工作线程里启动后端，所以托盘图标马上出现；后端启动失败时托盘照常运行并显示原因，可以“重启后端”。
-- “重启后端”沿用原来的令牌和 cookie 密钥，并优先绑定原来的端口，已经打开的面板窗口（包括刷新页面）继续可用。
+- “重启后端”优先绑定原来的端口。端口没变时沿用原来的令牌和 cookie 密钥，已经打开的面板窗口（包括刷新页面）继续可用。
+  绑不回原来的端口、换到别的端口时，两者都换新：旧窗口的来源、cookie 和存下的令牌都属于旧端口，本来就用不了了，
+  但它还会一直把令牌发往旧端口，之后占用那个端口的程序就能拿到。cookie 密钥也要换：浏览器对 `127.0.0.1` 的所有端口都发 cookie，
+  占用旧端口的程序同样收得到它，换成新端口的 cookie 名就能用。
 - `stop()` 可以重复调用：只在服务线程还在运行时调用 `shutdown()`，最多等 5 秒；然后停采集器、关闭服务和数据库。
 
 **状态与菜单**（`core.py`）
@@ -289,7 +306,8 @@ Windows 和 Linux 应用是 `scpanel/desktop/` 下的 Python 外壳（`python3 -
 - 菜单模型是 `MenuItem(kind, label, action, enabled, checked, default)` 的列表：状态信息行、打开面板（默认项）、立即刷新、
   在浏览器中打开、开机自动启动（演示模式或系统不支持时灰显）、重启后端、退出。托盘只负责把它画出来，点击时调用 `Shell.invoke(action)`；
   每个动作都在自己的线程里执行，不会卡住托盘的消息循环。
-- 服务线程意外退出时，后端记为失败，并发一条通知“SLAI 算力面板：后端已退出”。
+- 服务线程意外退出时，后端记为失败，并发一条通知“SLAI 算力面板：后端已退出”。判断和标记都在后端的锁里做（`Backend.fail_if_dead`）：
+  “重启后端”时服务线程已经停了、状态却还是 `ready` 的那一小段时间，`stop()` 和 `start()` 都持有这把锁，所以不会被误判成意外退出。
 
 **托盘**
 
@@ -329,9 +347,15 @@ Windows 和 Linux 应用是 `scpanel/desktop/` 下的 Python 外壳（`python3 -
 - 浏览器作为独立进程启动（Windows 用 `DETACHED_PROCESS`，POSIX 用新会话），标准输入输出都接空设备。
   没找到浏览器或启动失败时改用 `webbrowser.open`。
 - 链接里是一次性启动码（见“安全模型”），每次打开都换一个新的。
-- Windows 上先找已经打开的面板窗口，找到就调到前台。只看 Chromium 的窗口类，并跳过自己进程的窗口，
-  以免把标题里同样带“SLAI 算力面板”的安装向导当成面板。启动浏览器前先把前台权限交给它，否则新窗口可能出现在其他窗口后面。
-  后端换了端口后旧窗口已经失效，这时直接开新窗口。Linux 上没有可靠的办法把别的程序的窗口调到前面，每次都开新窗口。
+- 演示副本的页面标题带“（演示数据）”：后端在返回页面时改 `<title>` 并把 `scpanel-demo` meta 填成 `1`，`app.js` 切页时保留这个标记，
+  和 macOS 版的窗口标题一致。`Shell.window_title()` 给出本副本要找的标题。
+- Windows 上先找本副本已经打开的面板窗口，找到就调到前台。`window.BrowserProcesses` 记下外壳为自己的配置目录启动、仍在运行的浏览器进程 PID：
+  Chromium 的顶层窗口属于浏览器主进程，用单独的配置启动时 `Popen` 得到的就是主进程，同一配置再次启动的进程只把链接转交给它就退出，
+  子进程结束时由等待它的线程从集合里删掉。`win32.find_window` 只接受这些进程（并且不是自己进程）的窗口，窗口类以 `Chrome_WidgetWin_` 开头，
+  标题正好是面板标题或以“ · 面板标题”结尾（`is_app_window_title`）。普通浏览器窗口的标题以“ - Microsoft Edge”之类结尾，
+  所以提到面板名的网页（例如 GitHub 的 Releases 页）、安装向导和另一份副本（例如演示副本）的窗口都不会被调出来。
+  集合为空时（外壳重启过，或者用的是默认浏览器）直接开新窗口。启动浏览器前先把前台权限交给它，否则新窗口可能出现在其他窗口后面。
+  后端换了端口后旧窗口已经失效，这时也直接开新窗口。Linux 上没有可靠的办法把别的程序的窗口调到前面，每次都开新窗口。
 
 **单实例与控制通道**（`instance.py`）
 
@@ -342,17 +366,32 @@ Windows 和 Linux 应用是 `scpanel/desktop/` 下的 Python 外壳（`python3 -
   每个连接 5 秒超时，命令在单独的线程里执行。
 - 第二次启动拿不到锁时，读 `desktop.json` 发 `show`（最多试 3 次），让正在运行的那份打开面板，然后自己退出。
   `--quit` 发 `quit`，再等最多 20 秒直到锁被释放。Windows 上发 `show` 之前先把前台权限交给那个进程，它打开的窗口才能到最前面。
-- 退出时停后端、关控制通道、删 `desktop.json`、释放锁。POSIX 上 SIGINT、SIGTERM、SIGHUP 都会让应用正常退出。
+- 退出时停后端、关控制通道、删 `desktop.json`、释放锁。POSIX 上 SIGINT、SIGTERM、SIGHUP 会让应用正常退出；
+  启动时已被忽略的信号保持忽略，例如 `nohup` 下的 SIGHUP、非交互 shell 用 `&` 启动时的 SIGINT，所以用 `nohup` 启动的应用
+  （包括 `install.sh` 拉起的那份）在终端关闭后继续运行。
 
 **开机自启**（`autostart.py`）
 
-- 启动命令：PyInstaller 打包的程序是 `<程序> --background`；有 `SCPANEL_LAUNCHER`（Linux 启动脚本设置）时是 `<启动脚本> app --background`；
-  源码运行时 Windows 用同目录的 `pythonw.exe` 加一行 `-c` 脚本（不依赖工作目录，也不弹控制台），Linux 用 `python3 -m scpanel app --background`。
-  用了非默认的数据目录（`--data-dir` 或 `SCPANEL_HOME`）时会加上 `--data-dir`。演示模式不能开启。
+- 启动命令如下。用了非默认的数据目录（`--data-dir` 或 `SCPANEL_HOME`）时都会带上 `--data-dir`；演示模式不能开启。
+  - Windows 打包版写 `"<程序目录>\SLAI Panel.exe" --background`，和安装程序写的值完全相同。从命令行程序 `scpanel.exe` 开启时也指向同目录的
+    `SLAI Panel.exe`：`scpanel.exe` 是控制台程序，不会自己补上 `app`，登录时会以参数错误退出，带上 `app` 又会在整个登录期间开着一个控制台窗口。
+    同目录没有 `SLAI Panel.exe` 时才写 `<程序> app --background`。
+  - Linux 打包版写 `<程序> --background`，也就是 `~/.local/share/slai-panel/bundle/slai-panel`；打包版不看 `SCPANEL_LAUNCHER`。
+  - 源码运行时，有 `SCPANEL_LAUNCHER`（Linux 启动脚本设置）就写 `<启动脚本> app --background`；
+    否则 Windows 用同目录的 `pythonw.exe` 加一行 `-c` 脚本（不依赖工作目录，也不弹控制台），Linux 用 `python3 -m scpanel app --background`。
 - Windows 写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `SLAI Panel` 值（用 `subprocess.list2cmdline` 拼命令行），
   与安装程序的“开机自动启动”选项是同一个值。
 - Linux 写 `$XDG_CONFIG_HOME/autostart/slai-panel.desktop`。`Exec` 按 Desktop Entry 规范转义：先按参数加引号，再做文件格式本身的转义，
   所以字面的反斜杠最后是四个，`%` 写成 `%%`。源码运行时还写 `Path=`，指向包的上级目录。
+- `app --autostart refresh`（`autostart.refresh`）给 `install.sh` 更新时调用，结果是 `missing`、`disabled`、`current` 或 `updated`。
+  没有启动项、启动项已被用户关掉、或者它运行的程序仍然存在时什么都不改；只有程序已经不存在时（例如预编译包换成了源码安装），
+  才用 `set_enabled(True, data_dir=原来的 --data-dir)` 按本次安装重写，原来没有 `--data-dir` 就不加。
+  “关掉”在 Linux 上是 `Hidden=true` 或 `X-GNOME-Autostart-enabled=false`；在 Windows 上是任务管理器或“设置 → 应用 → 启动”里的开关，
+  它记在 `HKCU\…\Explorer\StartupApproved\Run` 下的同名值里，第一个字节是奇数表示关闭。
+  Linux 的 `Exec` 先撤销 Desktop Entry 的字符串转义，再按引号规则拆分、去掉 `%f` 之类的字段码（`parse_exec`），缺失或引号没闭合的也会重写；
+  Windows 的 Run 值按 `CommandLineToArgvW` 的规则拆分（`split_windows_command`），源码运行写的 `pythonw -c` 脚本里的 `--data-dir`
+  也能取出来（`data_dir_argument`）。命令行上的 `--data-dir` 对它不起作用。四种结果都打印一句中文说明并返回 0，读写失败返回 1，
+  演示模式和不支持的系统同样返回 1。
 
 **打包**
 
@@ -360,16 +399,33 @@ Windows 和 Linux 应用是 `scpanel/desktop/` 下的 Python 外壳（`python3 -
   `entry_cli.py` 与 `python -m scpanel` 相同；两者都在没有控制台时把标准输出接到空设备。
   `scpanel/web/` 和 `scpanel/desktop/icons/` 按原来的相对路径放进包里；所有子模块都显式收入，因为平台模块和演示模块是运行时才导入的。
 - Windows（`packaging/windows/`）：一个目录 `SLAI Panel\`，里面的 `SLAI Panel.exe`（没有控制台）和 `scpanel.exe`（有控制台）
-  共用 `_internal\`，带版本信息资源。`build.ps1` 再打便携 zip，装有 Inno Setup 6.3 或更新版本时编译安装包。
+  共用 `_internal\`，带版本信息资源。资源里的四段数字版本只取版本号开头的发行段：`0.3.0rc1`、`0.3.0.dev2`、`0.3.0+local`
+  都是 0.3.0.0，所以预发布版和正式版相同，不会排在它后面。`slai-panel.spec` 的 `version_tuple` 和 `build.ps1` 的 `Get-NumericVersion`
+  必须算出同样的结果，由测试比对。`build.ps1` 再打便携 zip，装有 Inno Setup 6.3 或更新版本时编译安装包。
   安装包按用户安装，不需要管理员权限，装到 `%LOCALAPPDATA%\Programs\SLAI Panel`，用 `AppMutex` 检测正在运行的应用。
+  “桌面快捷方式”和“开机自动启动”两个任务每次都默认不勾（`UsePreviousTasks=no`），升级和静默安装也不套用上次安装时的选择：
+  装好以后这些设置归应用管（托盘菜单开关开机自启），不勾的任务不会动已有的 Run 值和快捷方式。
   卸载时删除指向本安装目录（或指向已不存在的程序）的 Run 值，保留数据目录。简体中文界面文件在构建时从 Inno Setup
   源码仓库的固定提交下载并校验，不提交进本仓库。
 - Linux（`packaging/linux/`）：`build.sh` 在 `python:3.11-slim-bullseye` 容器（glibc 2.31）里用临时虚拟环境装 PyInstaller，
   构建目录形式的程序，再由 `pack.py` 打成 `slai-panel-<版本>-linux-<架构>.tar.gz`。打包的程序带不了发行版的 PyGObject，所以没有托盘。
+  构建不往仓库里写字节码（读版本号时加 `-B`，运行 PyInstaller 前设 `PYTHONDONTWRITEBYTECODE=1`）；在容器里以 root 运行时，
+  脚本退出时（构建失败也一样）把 `dist/` 交还给仓库的属主，挂载进容器的仓库里不会留下属于 root 的文件。
   PyInstaller 的启动器会把 `LD_LIBRARY_PATH` 指向包里的库，入口脚本一开始就把它还原，免得浏览器、`notify-send` 和 `sco` 加载包里的库。
-  `install.sh` 根据旁边有没有 `slai-panel/slai-panel` 判断装预编译包还是源码；源码模式优先用 `/usr/bin/python3`，因为发行版的
-  `python3-gi` 是给它装的。启动脚本 `~/.local/bin/slai-panel` 把 `SCPANEL_LAUNCHER` 设为自己的路径，开机自启动项写的就是这个固定路径，
-  更新后不用改。更新前先让正在运行的那份退出，装完再在后台启动它。
+- `install.sh` 根据旁边有没有 `slai-panel/slai-panel` 判断装预编译包还是源码；源码模式优先用 `/usr/bin/python3`，因为发行版的
+  `python3-gi` 是给它装的。源码安装的启动脚本 `~/.local/bin/slai-panel` 先 `unset PYTHONPATH PYTHONHOME`，再用 `python -c` 运行一小段代码：
+  把 `lib/` 放到 `sys.path` 最前面、去掉代表当前目录的空项，然后像 `-m scpanel` 那样运行包。直接用 `-m` 会把当前目录排在最前，
+  在仓库里或者放着 `json.py` 之类文件的目录里启动时会加载到别的代码。启动脚本把 `SCPANEL_LAUNCHER` 设为自己的路径；
+  源码安装的开机自启项写的就是这个路径，预编译包写的是 `bundle/slai-panel`，两者都是固定路径，更新后不用改。
+- 安装和更新的顺序：先把新程序复制到暂存目录 `~/.local/share/slai-panel/.install.<进程号>`，试运行它的 `version`
+  （源码版用 `-B` 并去掉 `PYTHONPATH`、`PYTHONHOME`）。试运行失败就退出，提示“已有的安装没有改动”：旧安装和正在运行的那份都不动，
+  首次安装也不留下空目录。试运行通过后，才让正在运行的那份退出，替换 `lib/` 或 `bundle/`，写启动脚本、菜单项和图标，
+  再通过启动脚本试运行一次，检查启动脚本本身。已有的开机自启项交给 `app --autostart refresh`，不重新写。
+  最后在后台重新启动原来在运行的那份。这些程序都从家目录运行，运行中的应用不会把仓库当作当前目录。
+- 图标：`install.sh` 只 touch `~/.local/share/icons/hicolor`，让正在运行的程序重新扫描；只有 `icon-theme.cache` 本来就存在时
+  才用 `gtk-update-icon-cache -q -f -t` 刷新它，安装和卸载都不新建缓存。用户的 hicolor 目录里没有 `index.theme`，
+  而 GTK 遇到当前有效的缓存就不再扫描各个尺寸目录，新建的缓存会让别的程序之后放进去的图标显示不出来。
+- `install.sh` 和 `build.sh` 开头都 `unset CDPATH`：导出的 `CDPATH` 会让 `cd` 打印目录，脚本目录就被算成两行。
 
 **自检**（`app --self-test PATH`）
 
@@ -390,10 +446,13 @@ Windows 和 Linux 应用是 `scpanel/desktop/` 下的 Python 外壳（`python3 -
 ## 测试
 
 `python3 -m unittest discover -s tests` 覆盖：白名单与 `--debug` 拒绝、错误分类、分页减半、各种表格解析（用脱敏的真实输出样本）、
-任务规范化与阶段判定、统计函数、配置校验、数据库、采集与事件（用假时钟和假 sco）、演示模式、HTTP 访问控制与各接口（包括一次性启动码）、
-通知命令、命令行。桌面外壳部分覆盖：状态文案与 macOS 的各个分支一致、悬停提示长度、菜单模型、通知合并、找浏览器和开窗命令（打桩）、
-开机自启的命令和 `.desktop` 转义（临时目录和假注册表）、单实例锁和控制通道（真实的 socket）、用演示数据真实启动和停止后端、
-用假托盘跑完整的自检流程；Linux 托盘用假的 `gi` 模块测试，`install.sh` 在假的家目录里真实安装和卸载。
+任务规范化与阶段判定、统计函数、配置校验、数据库、采集与事件（用假时钟和假 sco）、演示模式、HTTP 访问控制与各接口
+（包括一次性启动码，以及用假的 `/proc/net` 内容测试的 uid 检查）、通知命令、命令行。桌面外壳部分覆盖：状态文案与 macOS 的各个分支一致、
+悬停提示长度、菜单模型、通知合并、找浏览器和开窗命令、只调起本副本的窗口（打桩）、
+开机自启的命令、`.desktop` 转义和 `refresh`（临时目录和假注册表）、单实例锁和控制通道（真实的 socket）、用演示数据真实启动和停止后端、
+重启后端时不误报后端退出、用假托盘跑完整的自检流程；Linux 托盘用假的 `gi` 模块测试，`install.sh` 在假的家目录里真实安装、更新和卸载
+（包括新版本无法运行时旧安装不动、不新建图标缓存、保留已有的开机自启项）。Windows 数字版本号的两份实现由测试比对，
+`build.ps1` 那份需要 PowerShell，没有时跳过。
 Windows 专属的行为（数据目录、sco 的查找顺序和结束方式、PowerShell 通知、独占端口、控制台编码等）用打桩的方式在所有系统上测试。
 
 CI（`.github/workflows/ci.yml`）：
@@ -403,11 +462,14 @@ CI（`.github/workflows/ci.yml`）：
 - `macos-app`：先用系统自带的 `/usr/bin/python3` 跑一遍测试，再构建应用、检查包结构和签名。
 - `windows-app`：运行 `build.ps1`（需要时先装 Inno Setup），检查产物和版本信息；用打包好的 `SLAI Panel.exe --demo --self-test`
   自检（要求 `tray` 是 `win32`）；用 `scpanel.exe` 跑 `version` 和 `snapshot --demo`；静默安装后检查安装目录、开始菜单快捷方式，
-  以及没有勾选时不会写 Run 值；从安装目录再自检一次；静默卸载，检查安装目录、快捷方式和事先写好的 Run 值都已删除。
+  以及没有勾选时不会写 Run 值；带开机自启任务安装后删掉 Run 值（就像在托盘菜单里关掉），再不带任务静默升级，检查自启没有被重新打开；
+  从安装目录再自检一次；静默卸载，检查安装目录、快捷方式和事先写好的 Run 值都已删除。
 - `linux-app`：装好 Xvfb、PyGObject、AyatanaAppIndicator 等，用 `/usr/bin/python3` 在 Xvfb 里自检（要求 `tray` 是 `appindicator`），
-  再在没有显示的情况下自检（要求 `headless`）；用 `install.sh` 在假的家目录里安装，用 `desktop-file-validate` 检查菜单项，
-  通过启动脚本自检、开启开机自启并检查，最后卸载；在 `python:3.11-slim-bullseye` 容器里构建预编译包，解压后用里面的 `install.sh`
-  安装到另一个假的家目录并自检（预编译包没有托盘，要求 `headless`）。
+  再在没有显示的情况下自检（要求 `headless`）；在仓库外的目录里用 `install.sh` 安装到假的家目录（这样测的是装好的副本），
+  用 `desktop-file-validate` 检查菜单项，通过启动脚本自检、开启开机自启并检查，重装后检查启动项逐字节不变，最后卸载；
+  安装和卸载后都不能有 `icon-theme.cache`。在 `python:3.11-slim-bullseye` 容器里构建预编译包，检查仓库里没有属于 root 的文件；
+  解压后用里面的 `install.sh` 安装到另一个假的家目录并自检（预编译包没有托盘，要求 `headless`），
+  检查开机自启项指向 `bundle/slai-panel`、重装后不变，卸载后启动项和图标缓存都不存在。
 - `release`：只在推送 `v` 开头的标签时运行，等上面所有任务通过；标签必须与 `scpanel/__init__.py` 的版本号一致。
   它下载 Windows 和 Linux 的产物，生成 SHA-256 校验文件，用 `gh release create` 发布。只有这个任务有 `contents: write` 权限，
   其余任务只读。

@@ -57,6 +57,7 @@ class ArgTests(unittest.TestCase):
         self.assertTrue(cli.parse_args(["app", "--quit"]).quit)
         self.assertEqual(cli.parse_args(["app", "--autostart", "on"]).autostart, "on")
         self.assertEqual(cli.parse_args(["app", "--autostart", "off"]).autostart, "off")
+        self.assertEqual(cli.parse_args(["app", "--autostart", "refresh"]).autostart, "refresh")
         self.assertEqual(cli.parse_args(["app", "--demo", "--self-test", "st.json"]).self_test, "st.json")
         self.assertIn("app", cli.COMMANDS)
         with redirect_stderr(io.StringIO()):

@@ -55,12 +55,17 @@ Linux 有预编译包和源码安装脚本；装了 Python 3.9 的任何系统�
 2. **官方命令行 `sco`，并用你自己的 AccessKey 完成初始化。**
    - 安装方式以大装置官方文档为准。官方安装脚本是 <https://sco.sensecore.cn/registry/install.sh>（macOS、Linux）
      和 <https://sco.sensecore.cn/registry/install.ps1>（Windows），建议下载后先查看内容再运行。
+     Windows 默认不允许直接运行下载来的 PowerShell 脚本，看过以后在它所在的文件夹里运行
+     `powershell -ExecutionPolicy Bypass -File .\install.ps1`（PowerShell 和命令提示符里都能用）。
      安装后可执行文件默认在 `~/.sco/bin/sco`，Windows 上是 `%USERPROFILE%\.sco\bin\sco.exe`
      （设置了 `SCO_HOME` 时在 `%SCO_HOME%\bin`，设置了 `HOME` 时在 `%HOME%\.sco\bin`）。
-     Windows 的安装脚本不会把它加进 `PATH`，在终端里请用完整路径运行；面板会自己找到它。
-   - 请**自己**在终端运行 `sco init`（或 `~/.sco/bin/sco init`，Windows 上是 `%USERPROFILE%\.sco\bin\sco.exe init`），
-     按提示填入你在大装置控制台创建的 AccessKey。本工具不会替你初始化，也不会读取或保存任何凭据。
+     Windows 的安装脚本不会改 `PATH`，结束时只提示“Next: Run sco init”，并在 `PATH` 里没有这个 `bin` 文件夹时提示你自己加上。
+     没加之前，在终端里请用完整路径运行 sco。面板不依赖 `PATH`，会自己找到它。
+   - 请**自己**在终端运行 `sco init`（或 `~/.sco/bin/sco init`），按提示填入你在大装置控制台创建的 AccessKey。
+     Windows 上用完整路径：PowerShell 里是 `& "$env:USERPROFILE\.sco\bin\sco.exe" init`，
+     命令提示符（cmd）里是 `"%USERPROFILE%\.sco\bin\sco.exe" init`。本工具不会替你初始化，也不会读取或保存任何凭据。
    - 用 `sco version` 和 `sco acp jobs list --workspace-name=<你的工作空间> --page-size=1` 确认能用。
+     Windows 上同样把 `sco` 换成上面的完整路径。
 3. 知道你的**工作空间名称**（控制台里的 workspace name）和**账号名**（子账号用户名，用来区分“我的”任务）。
 4. 构建 macOS 应用还需要 macOS 13 或更新版本，以及 Xcode 命令行工具（提供 `swiftc`、`iconutil`、`codesign`）。
    建议使用 Xcode 15 或更新版本的命令行工具（需要 macOS 13.5 或更新版本），更早的版本没有经过测试。
@@ -104,9 +109,13 @@ cd slai-sensecore-panel
 
 第一次打开时，任务栏右侧的通知区域会出现托盘图标，同时打开面板窗口进入设置向导，步骤和 macOS 应用相同。
 
+下文的路径按 Windows 的习惯写成 `%LOCALAPPDATA%\…`，这是命令提示符（cmd）的写法；在 PowerShell 里要写成 `$env:LOCALAPPDATA\…`。
+
 - **面板窗口**：借用 Edge 的应用模式打开（没有 Edge 时依次找 Chrome、Brave，都没有就在默认浏览器里开一个标签页）。
   窗口用数据目录里单独的浏览器配置（`webview` 文件夹），不会碰你自己浏览器的登录、历史和扩展。
-  关掉窗口不会退出，应用留在托盘里；点托盘图标或再从开始菜单打开，会把窗口调回来。
+  关掉窗口不会退出，应用留在托盘里。点托盘图标或再从开始菜单打开时，应用这次运行中打开、现在还开着的面板窗口会被调到前面；
+  没有这样的窗口（例如应用退出后又重新打开过，或者后端换了端口）就开一个新窗口。
+  标题里带“SLAI 算力面板”的普通浏览器窗口（例如 Releases 页面）和另一份副本（例如演示副本）的窗口都不会被调出来。
 - **托盘图标**：鼠标停在图标上可以看到我的和全空间的运行/排队数；有告警或出错时图标会变。
   左键单击打开面板；右键单击弹出菜单：状态信息、打开面板、立即刷新、在浏览器中打开、开机自动启动、重启后端、退出 SLAI 算力面板。
   Windows 11 默认把新图标收在任务栏的“^”里，可以把它拖到任务栏上常驻。
@@ -114,11 +123,16 @@ cd slai-sensecore-panel
   只显示前 3 条，其余合并成一条“另有 N 条新事件”。没有弹出时，检查系统设置里的通知开关和“请勿打扰”是否打开。
 - **开机自动启动**：在托盘菜单里勾选，或者安装时勾选。它写在当前用户的启动项
   `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 里，值名是 `SLAI Panel`，登录后在后台启动、不开窗口。
+  值是 `"<程序目录>\SLAI Panel.exe" --background`（用了非默认的数据目录时后面再加 `--data-dir`），
+  托盘菜单和安装程序写的完全相同；用命令行程序 `scpanel.exe app --autostart on` 开启时，写的也是同目录的 `SLAI Panel.exe`。
 - **数据目录**：`%LOCALAPPDATA%\SCPanel`，里面是设置、数据库和日志。0.1.0 版在 Windows 上用 `%APPDATA%\SCPanel`，
   新版本不会自动搬过来；要沿用原来的设置，先退出面板，再把旧目录里的 `config.json` 复制过来。
-- **命令行**：程序目录里的 `scpanel.exe` 与 `python -m scpanel` 用法相同，例如
-  `"%LOCALAPPDATA%\Programs\SLAI Panel\scpanel.exe" doctor`；`scpanel.exe app --quit` 让正在运行的应用退出。
+- **命令行**：程序目录里的 `scpanel.exe` 与 `python -m scpanel` 用法相同。它不在 `PATH` 里，要用完整路径运行，
+  例如在 PowerShell 里运行 `& "$env:LOCALAPPDATA\Programs\SLAI Panel\scpanel.exe" doctor`
+  （命令提示符里是 `"%LOCALAPPDATA%\Programs\SLAI Panel\scpanel.exe" doctor`）。同样的路径加上 `app --quit` 让正在运行的应用退出。
 - **更新**：直接运行新版本的安装包，设置和数据都保留。应用还在运行时，安装程序会提示先退出。
+  安装程序里的“桌面快捷方式”和“开机自动启动”每次都默认不勾，升级和静默安装也一样。
+  不勾时保留你现在的设置（包括在托盘菜单里关掉的开机自启），勾上“开机自动启动”就会把它打开。
   便携版先在托盘菜单里退出，再用新的文件夹替换旧的。
 - **卸载**：在系统设置的“应用”里卸载“SLAI 算力面板”。卸载会删除程序、快捷方式和指向这个安装目录的开机启动项，
   数据目录 `%LOCALAPPDATA%\SCPanel` 保留，不需要了可以手动删除。便携版先在托盘菜单里关掉“开机自动启动”并退出，再删除文件夹。
@@ -148,8 +162,9 @@ cd slai-sensecore-panel
   sh packaging/linux/install.sh --open
   ```
 
-  脚本优先用 `/usr/bin/python3`（发行版的 `python3-gi` 是给它装的），把 `scpanel/` 复制到 `~/.local/share/slai-panel/lib/`，
-  装完以后仓库可以删掉。
+  脚本优先用 `/usr/bin/python3`（发行版的 `python3-gi` 是给它装的），把 `scpanel/` 复制到 `~/.local/share/slai-panel/lib/`。
+  启动命令只从这个目录加载程序，不受当前目录和 `PYTHONPATH` 影响；`--open` 和更新后的重新启动也都从家目录启动应用。
+  所以装完以后仓库可以删掉，正在运行的那份也不受影响。
 
 两种装法都会写入启动命令 `~/.local/bin/slai-panel`、程序文件 `~/.local/share/slai-panel/`、
 应用菜单项 `~/.local/share/applications/slai-panel.desktop` 和图标（设置了 `XDG_DATA_HOME` 时用它代替 `~/.local/share`）。
@@ -174,10 +189,15 @@ cd slai-sensecore-panel
   再次从应用菜单打开或运行 `slai-panel` 会打开面板；退出用应用菜单项右键菜单里的“退出”，或运行 `slai-panel app --quit`；
   开机自动启动用 `slai-panel app --autostart on` 打开，`off` 关闭。
 - **开机自动启动**：写在 `~/.config/autostart/slai-panel.desktop`（设置了 `XDG_CONFIG_HOME` 时在它下面），登录后在后台启动、不开窗口。
+  源码安装的启动项运行启动命令 `~/.local/bin/slai-panel app --background`，预编译包运行 `~/.local/share/slai-panel/bundle/slai-panel --background`。
+  这两个路径更新后都不变。
 - **命令行**：`slai-panel doctor`、`slai-panel top`、`slai-panel snapshot` 等与 `python3 -m scpanel` 的同名命令相同。
 - **数据目录**：`~/.local/share/scpanel`（设置了 `XDG_DATA_HOME` 时是 `$XDG_DATA_HOME/scpanel`）。
 - **更新**：用新版本再运行一次 `install.sh`（源码安装先 `git pull`，预编译包解压新版本）。
-  正在运行的应用会先退出，装完在后台重新启动。
+  脚本先在暂存目录里试运行新版本。试运行失败（例如预编译包遇到太旧的 glibc）就直接退出，原来的安装和正在运行的应用都不动。
+  试运行通过后，正在运行的应用先退出，装完在后台重新启动。
+  已有的开机自动启动项保持原样，包括你在桌面环境的设置里关掉的状态和其中的 `--data-dir`；
+  只有它启动的程序已经不存在时（例如从预编译包换成了源码安装），才按新的安装重写。
 - **卸载**：`sh ~/.local/share/slai-panel/install.sh --uninstall`。会删除程序、启动命令、菜单项、图标和开机启动项，数据目录保留。
 
 ## 在任意系统上运行（浏览器）
@@ -196,7 +216,7 @@ python3 -m scpanel            # 等同于 python3 -m scpanel serve
 | 命令 | 作用 |
 |---|---|
 | `python3 -m scpanel serve [--port N] [--no-browser] [--demo] [--data-dir DIR]` | 启动本地面板（默认命令） |
-| `python3 -m scpanel app [--background] [--quit] [--autostart on\|off] [--demo]` | Windows、Linux 桌面应用：托盘图标和面板窗口（见上文） |
+| `python3 -m scpanel app [--background] [--quit] [--autostart on\|off\|refresh] [--demo]` | Windows、Linux 桌面应用：托盘图标和面板窗口（见上文） |
 | `python3 -m scpanel doctor` | 环境自检，打印中文结果；有必需项未通过时退出码为 1（新账号还没有任务之类的提示项不算） |
 | `python3 -m scpanel top [--demo]` | 终端实时摘要（画面每 2 秒重绘，数据按轮询间隔更新，Ctrl-C 退出） |
 | `python3 -m scpanel snapshot [--json] [--demo]` | 采集一轮并打印（文字摘要或完整 JSON 快照） |
@@ -205,6 +225,8 @@ python3 -m scpanel            # 等同于 python3 -m scpanel serve
 `--port 0` 表示随机端口。用 `--port N` 指定的端口被占用时不会换端口，面板会提示“端口 N 已被占用”并以退出码 1 结束
 （Windows 上端口落在系统保留的范围里时，提示是“已被占用或被系统保留”）。
 `--announce` 是给 macOS 外壳用的（就绪后在标准输出打印一行 JSON）。
+`app --autostart refresh` 是给安装脚本更新时用的：开机自动启动项不存在、已被关掉，或者它启动的程序还在时什么都不改；
+只有那个程序已经不存在时，才按当前的安装重写它，并保留原来的 `--data-dir`。命令行上给的 `--data-dir` 对它不起作用。
 仓库里的 `Makefile` 提供了同样的快捷方式：`make run`、`make demo`、`make top`、`make doctor`、`make test`、`make app`、`make install`、`make clean`。
 
 ## 演示模式
@@ -216,7 +238,7 @@ python3 -m scpanel top --demo
 
 演示模式不调用真实的 `sco`，而是模拟一个工作空间（6 个成员、4 个集群、任务按随机到达、排队、开跑、结束或被回收，
 十几个 CCI 应用，AFS 用量缓慢增长），并输出与真实 `sco` 完全同格式的文本，所以所有解析和统计代码都会真实运行。
-演示数据存放在数据目录下的 `demo/` 子目录，与真实数据互不影响。
+演示数据存放在数据目录下的 `demo/` 子目录，与真实数据互不影响。页面顶栏有“演示数据”标记，页面标题末尾也带“（演示数据）”。
 
 macOS 应用也可以用演示数据启动（从终端直接运行应用里的可执行文件，环境变量才会生效）：
 
@@ -229,10 +251,12 @@ SCPANEL_DEMO=1 "$HOME/Applications/SLAI Panel.app/Contents/MacOS/SLAIPanel"
 注意：只有演示副本在运行时，从访达或用 `open` 打开应用，系统会把这个演示副本调到前台，而不是启动正式副本，
 所以要先退出演示副本，再正常打开应用。
 
-Windows 和 Linux 应用加 `--demo` 启动演示副本，例如 `"%LOCALAPPDATA%\Programs\SLAI Panel\SLAI Panel.exe" --demo`、
-`slai-panel app --demo` 或 `python3 -m scpanel app --demo`。它同样用自己的数据目录和随机端口，可以和正式副本同时运行；
-托盘提示和菜单第一行标有“演示数据”，通知标题前加“（演示）”，也不能设置开机自动启动。
-用完在它自己的托盘菜单里选“退出 SLAI 算力面板”，或者运行 `scpanel.exe app --demo --quit`（Linux 上是 `slai-panel app --demo --quit`）。
+Windows 和 Linux 应用加 `--demo` 启动演示副本。Windows 上在 PowerShell 里运行
+`& "$env:LOCALAPPDATA\Programs\SLAI Panel\SLAI Panel.exe" --demo`，Linux 上运行 `slai-panel app --demo`，
+从源码运行时是 `python3 -m scpanel app --demo`。它同样用自己的数据目录和随机端口，可以和正式副本同时运行；
+窗口标题、托盘提示和菜单第一行标有“演示数据”，通知标题前加“（演示）”，也不能设置开机自动启动。
+用完在它自己的托盘菜单里选“退出 SLAI 算力面板”，或者运行 `& "$env:LOCALAPPDATA\Programs\SLAI Panel\scpanel.exe" app --demo --quit`
+（Linux 上是 `slai-panel app --demo --quit`）。
 
 ## 终端模式
 
@@ -256,7 +280,7 @@ Windows 和 Linux 应用加 `--demo` 启动演示副本，例如 `"%LOCALAPPDATA
 |---|---|---|---|
 | `workspace` | `""` | 字母、数字和 `. _ / -` | 工作空间名称（必填）。未设置时不采集，页面进入设置向导。更换后本地缓存的任务和历史会自动清空 |
 | `user_name` | `""` | 同上 | 你的账号名。用来区分“我的”任务、计算标准卡占用和发提醒；留空时只显示全空间数据 |
-| `sco_path` | `""` | 见说明 | sco 可执行文件。留空时依次查找：环境变量 `SCO_PATH`、`$SCO_HOME/bin/sco`、`~/.sco/bin/sco`（Windows 上是 `sco.exe`，设置了 `HOME` 时还查 `%HOME%\.sco\bin\sco.exe`）、`PATH` 里的 `sco`。设置页只接受空值，或通过安全检查的绝对路径（文件名是 `sco`、属于你自己或 root、其他用户不能修改；Windows 上不检查文件权限，改为不接受 `%TEMP%`、`%TMP%` 里的文件）；其他路径请先退出面板，再直接编辑 `config.json` |
+| `sco_path` | `""` | 见说明 | sco 可执行文件。留空时依次查找：环境变量 `SCO_PATH`、`$SCO_HOME/bin/sco`、`~/.sco/bin/sco`（Windows 上是 `sco.exe`，设置了 `HOME` 时还查 `%HOME%\.sco\bin\sco.exe`）、`PATH` 里的 `sco`。设置页只接受空值，或通过安全检查的绝对路径（文件名是 `sco`、属于你自己或 root、其他用户不能修改；Windows 上不检查文件权限，改为要求文件在你的用户目录或 Program Files 里，并且不在 `%TEMP%`、`%TMP%` 里）；其他路径请先退出面板，再直接编辑 `config.json` |
 | `profile` | `""` | 字母、数字和 `. _ -` | sco 的 profile 名。填写后每次调用都会加 `--profile=<名>`；一般留空 |
 | `afs_volume_id` | `""` | UUID 字符 | AFS 卷 ID。留空时从你自己任务的挂载信息里自动识别，识别到后写回配置 |
 | `afs_dir` | `""` | 字母、数字和 `. _ / -` | 要看配额的 AFS 目录，留空时用 `/<user_name>` |
@@ -301,7 +325,7 @@ Windows 和 Linux 桌面应用还会用到 `desktop.lock`（只允许运行一�
 | `SCO_HOME` | sco 的安装目录，面板会查找其中的 `bin/sco`（与官方安装脚本一致） |
 | `SCPANEL_NATIVE_NOTIFY=1` | 后端不自己发通知，由 macOS 外壳发（应用会自动设置） |
 | `SCPANEL_NO_NOTIFICATIONS=1` | Windows、Linux 桌面应用不发系统通知，事件页照常记录（macOS 应用见下文） |
-| `SCPANEL_LAUNCHER` | Linux 启动脚本自动设置为它自己的路径，开机自动启动项会写这个路径；一般不用手动设置 |
+| `SCPANEL_LAUNCHER` | Linux 启动脚本自动设置为它自己的路径，源码安装的开机自动启动项写这个路径（预编译包写的是 `bundle/slai-panel` 自己的路径）；一般不用手动设置 |
 
 macOS 应用还认识以下变量（从终端直接运行 `SLAI Panel.app/Contents/MacOS/SLAIPanel` 时才生效）：
 `SCPANEL_PYTHON`（指定 python3）、`SCPANEL_DEMO=1`（演示数据，与正式副本分开运行）、`SCPANEL_START_HIDDEN=1`（启动时不开窗口）、
@@ -335,20 +359,25 @@ Windows 上调用 `sco` 时不弹出命令行窗口，结束调用时连同 `sco
   不会写进数据库、快照、日志或导出文件。日志里也不记录 `sco` 的原始输出。
 - **只在本机**：服务只绑定 `127.0.0.1`，并且只接受 Host 头为 `127.0.0.1:<端口>` 或 `localhost:<端口>` 的请求。
   页面不加载任何外部资源，程序除了调用你本机的 `sco` 外不发任何网络请求，没有统计或上报。
-- **本地令牌**：每次启动生成一个随机令牌，在这次运行结束（退出或重启后端）之前一直有效。
+- **本地令牌**：每次启动生成一个随机令牌，在这次运行结束之前一直有效。macOS 应用的“重启后端”会换新令牌；
+  Windows、Linux 桌面应用的“重启后端”在端口不变时沿用原来的令牌，换了端口时令牌和下面说的 cookie 都换新。
   打开带 `?t=<令牌>` 的链接后，页面把令牌存进浏览器的本地存储（只对这个地址和端口可见），并把它从地址栏去掉。
   浏览器同时得到一个 HttpOnly、SameSite=Strict 的 cookie，名字里带端口号，值是另一个随机数而不是令牌，只能用来打开页面和读取数据。
   所有 API 都要令牌或这个 cookie（`/api/health` 除外），所有 POST 请求（保存设置、立即刷新等）必须带 `X-SCPanel-Token` 请求头。
   响应带严格的内容安全策略（CSP）。
 - **一次性启动码**：程序自己打开浏览器时（`serve` 自动打开的页面，以及 Windows、Linux 应用的面板窗口），链接里放的不是令牌，
   而是一个一次性启动码 `?c=<码>`：120 秒内有效，只能用一次，用掉后页面照样拿到令牌和 cookie。
-  原因是浏览器的命令行会一直带着这个链接，而在 Linux 上任何用户都能从 `/proc` 读到别人进程的命令行；
-  被读到的启动码已经用过，没有用处。终端里打印的链接和 `--announce` 的输出仍然带令牌。
+  原因是浏览器的命令行会一直带着这个链接，而在 Linux 上任何用户都能从 `/proc` 读到别人进程的命令行。
+  浏览器用掉启动码以后，被读到的码就没有用处了。在浏览器用掉它之前的短短一段时间里，别的用户可能抢先拿去用，
+  所以 Linux 上服务会先从 `/proc/net/tcp` 查这个连接属于哪个用户：不是你自己时当作没带启动码，码也不会被用掉。
+  查不到时（例如没有 `/proc`）照常放行；其他系统不做这项检查。终端里打印的链接和 `--announce` 的输出仍然带令牌。
 - **桌面应用的控制通道**：Windows 和 Linux 应用在 `127.0.0.1` 的随机端口上开一个控制通道，再次启动时用它让正在运行的那份
   打开窗口或退出。它只接受带随机密钥的请求，密钥写在数据目录的 `desktop.json` 里（0600），应用退出时删除。
 - **sco 路径**：在设置页只能把 sco 路径改成空值（自动查找），或者改成文件名是 `sco`、属于你自己或 root、其他用户不能修改的可执行文件。
-  Windows 上不检查文件权限，但不接受放在临时目录（`%TEMP%`、`%TMP%`）里的文件。
-  这样即使令牌泄露，别人也不能借面板运行任意程序。确实要用别的路径时，请退出面板后直接编辑 `config.json`。
+  Windows 上不检查文件权限，改为只接受你的用户目录（`%USERPROFILE%`、`%LOCALAPPDATA%`）和 Program Files 里的文件，
+  临时目录（`%TEMP%`、`%TMP%`）除外；`C:\Users\Public`、`C:\ProgramData` 这类本机其他账户也能放文件的位置一律不接受。
+  这样即使令牌泄露，别人也不能借面板运行任意程序；在 Windows 上，这一点靠的是系统给这些目录的默认权限。
+  确实要用别的路径时，请退出面板后直接编辑 `config.json`。
 - **其他成员的信息**：成员页、任务列表、CCI 页，以及活跃任务、近期任务和成员的导出里，会出现同一工作空间其他成员的账号名、任务名、显示名和镜像，
   这些信息本来就能通过 `sco` 看到。关掉 `show_other_users` 只会让“成员”页和成员导出只显示你自己，
   活跃任务和近期任务的导出总会包含所有人。分享导出文件或截图前请自行检查。
@@ -396,7 +425,7 @@ Windows 上调用 `sco` 时不弹出命令行窗口，结束调用时连同 `sco
 - 后端只用 Python 3.9 标准库，前端是不需要构建的原生 HTML/CSS/JS，不引入第三方库或 CDN。
 - 提交前运行 `make test`（即 `python3 -m unittest discover -s tests`）。CI 会在 Ubuntu 和 Windows 上用 Python 3.9 和 3.12 跑测试，
   在 macOS 上用系统自带的 `/usr/bin/python3` 再跑一遍并构建应用；另外构建 Windows 安装包和 Linux 预编译包，
-  跑桌面应用的自检，并测试静默安装、`install.sh` 安装和卸载。
+  跑桌面应用的自检，并测试静默安装、升级、`install.sh` 安装、重装和卸载。
 - Windows 专属代码（例如 `scpanel/desktop/win32.py`）在其他系统上也要能 import，测试用打桩的方式在所有系统上跑。
   文本文件的读写都要写明 `encoding="utf-8"`，因为 Windows 的默认编码不是 UTF-8。
 - 页面的最小宽度（`style.css` 里 `body` 的 `min-width: 880px`）要和 macOS 窗口的最小宽度（`main.swift` 里的 `kMinContentSize`）一致，改一处时另一处也要改。
@@ -425,12 +454,25 @@ Windows 上调用 `sco` 时不弹出命令行窗口，结束调用时连同 `sco
   docker run --rm -v "$PWD":/src -w /src python:3.11-slim-bullseye sh packaging/linux/build.sh
   ```
 
+  容器以 root 运行，`build.sh` 结束时（构建失败也一样）会把 `dist/` 交还给仓库的属主，也不往仓库里写 `__pycache__`，
+  所以之后不用 sudo 就能清理或重新构建。
   也可以直接在装有 Python 3.9 或更新版本（带 `venv` 模块）和 binutils 的 Linux 上运行 `sh packaging/linux/build.sh`。
   产物是 `dist/slai-panel/` 和 `dist/slai-panel-<版本>-linux-<架构>.tar.gz`，后者里有程序、`install.sh` 和说明。
 - **自检**：`python3 -m scpanel app --demo --self-test result.json` 用演示数据启动桌面应用，检查后端、接口、第一轮采集、
   托盘刷新、通知和一次性启动码，然后退出；不开窗口，也不改开机自动启动。结果写进 JSON（`ok`、`tray`、`browser`、`checks`），
   有必需项没通过时退出码为 1。同一数据目录里已经有一份在运行时自检会直接失败，这时请用单独的 `--data-dir` 或 `SCPANEL_HOME`。
-  打包好的程序同样可以用：`"SLAI Panel.exe" --demo --self-test result.json`、`slai-panel app --demo --self-test result.json`。
+  打包好的程序同样可以用。Linux 上运行 `slai-panel app --demo --self-test result.json`。
+  Windows 上建议用命令行程序 `scpanel.exe`：它会等自检结束，打印“自检通过。”或没通过的项目，退出码在 `$LASTEXITCODE`
+  （命令提示符里是 `%ERRORLEVEL%`）。`SLAI Panel.exe` 是窗口程序，终端不会等它结束，也拿不到它的退出码，
+  要检查它本身时用 `Start-Process -Wait -PassThru`。在仓库根目录的 PowerShell 里：
+
+  ```powershell
+  & "dist\SLAI Panel\scpanel.exe" app --demo --self-test result.json; $LASTEXITCODE
+  $p = Start-Process -FilePath "dist\SLAI Panel\SLAI Panel.exe" -Wait -PassThru `
+    -ArgumentList '--demo', '--self-test', "`"$PWD\result-app.json`""
+  $p.ExitCode
+  ```
+
 - **图标**：`scpanel/desktop/icons/` 里的托盘图标和应用图标由 `packaging/icons/make_icons.sh` 从学院标识生成（需要 macOS），
   生成结果直接提交在仓库里。
 - **发布**：推送 `v<版本号>` 标签（必须与 `scpanel/__init__.py` 里的 `__version__` 一致）后，CI 全部通过时会自动创建 GitHub Release，

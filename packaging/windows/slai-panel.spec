@@ -29,8 +29,13 @@ VERSION = read_version()
 
 
 def version_tuple(version):
-    # Windows wants four 16-bit numbers; "0.2.0rc1" becomes (0, 2, 0, 0).
-    nums = [int(n) for n in re.findall(r"\d+", version.split("+")[0])[:4]]
+    # Windows wants four 16-bit numbers. Only the leading release segment counts, so a
+    # pre-release never gets a higher file version than its final release: "0.3.0rc1",
+    # "0.3.0.dev2" and "0.3.0+local" all give (0, 3, 0, 0), and "1.2" gives (1, 2, 0, 0).
+    # Get-NumericVersion in build.ps1 must give the same numbers (tests/test_linux_desktop.py
+    # compares the two).
+    m = re.match(r"\d+(?:\.\d+)*", version)
+    nums = [int(n) for n in (m.group(0).split(".") if m else [])][:4]
     return tuple((nums + [0, 0, 0, 0])[:4])
 
 

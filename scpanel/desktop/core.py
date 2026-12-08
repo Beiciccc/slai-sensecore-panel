@@ -24,6 +24,9 @@ from .notifier import ShellNotifier
 log = logging.getLogger("scpanel.desktop")
 
 APP_NAME = "SLAI 算力面板"
+# Marks a demo copy in its tooltip and window title, as in the macOS app (the web page adds
+# the same mark to its title, see scpanel/web/app.js).
+DEMO_MARK = "（演示数据）"
 MenuItem = collections.namedtuple("MenuItem", "kind label action enabled checked default")
 SEPARATOR = MenuItem("separator", "", None, False, False, False)
 
@@ -171,7 +174,7 @@ def status_lines(state, summary, failures, error, demo):
 def tooltip_text(state, summary, failures, error, demo):
     """Hover text of the tray icon. Windows shows no label next to its tray icons, so the
     counts go here; the whole text stays within the Windows limit."""
-    lines = [APP_NAME + ("（演示数据）" if demo else "")]
+    lines = [APP_NAME + (DEMO_MARK if demo else "")]
     s = summary
     if state == "failed":
         lines.append("后端出错：" + clip(error or "原因未知", 80))
@@ -356,6 +359,9 @@ class Shell:
         self.tray = None
         self._tray_factory = tray_factory or create_tray
         self._open_window = open_window or window.open_app_window
+        # Browser processes started for this copy's window profile: only their windows are
+        # raised by "open panel" (see window.BrowserProcesses).
+        self._browsers = window.BrowserProcesses()
         self._find_browser = find_browser or window.find_browser
         self._lock = threading.RLock()
         self._backend_ops = threading.Lock()
@@ -396,6 +402,10 @@ class Shell:
 
     def autostart_supported(self):
         return autostart.supported(self.demo)
+
+    def window_title(self):
+        """Title of this copy's panel window (the page adds its tab in front)."""
+        return APP_NAME + (DEMO_MARK if self.demo else "")
 
     def menu(self):
         state, summary, failures, error = self._view()
@@ -459,7 +469,8 @@ class Shell:
             return
         port = b.port
         how = self._open_window(url, paths.webview_dir(b.base or self.base),
-                                focus_existing=port == self._window_port)
+                                focus_existing=port == self._window_port,
+                                title=self.window_title(), owned=self._browsers)
         self._window_port = port
         log.info("panel shown (%s)", how)
 
@@ -558,11 +569,14 @@ class Shell:
     def poll(self):
         """Read the summary once and update the tray."""
         b = self.backend
+        # The check outside the lock is only a cheap filter: during "restart backend" the
+        # server thread is already gone while the state still reads "ready". fail_if_dead
+        # decides under the backend's lock, where stop() and start() cannot be half done.
         if b.state == "ready" and not b.alive() and not self._quitting.is_set():
-            log.error("the panel server thread has exited")
-            b.fail("本地网页服务意外停止")
-            self.notifier.send(APP_NAME + "：后端已退出",
-                               "托盘里的数据已停止更新。可在托盘图标的菜单里点“重启后端”。")
+            if b.fail_if_dead("本地网页服务意外停止"):
+                log.error("the panel server thread has exited")
+                self.notifier.send(APP_NAME + "：后端已退出",
+                                   "托盘里的数据已停止更新。可在托盘图标的菜单里点“重启后端”。")
         summary, ok = None, False
         if b.state == "ready":
             try:
@@ -641,8 +655,13 @@ class Shell:
         old = {}
         for name in ("SIGINT", "SIGTERM", "SIGHUP"):
             sig = getattr(signal, name, None)
-            if sig is not None:
-                old[sig] = signal.signal(sig, lambda *_: self.quit())
+            if sig is None:
+                continue
+            # A signal ignored when the app started stays ignored: nohup ignores SIGHUP so
+            # the app outlives its terminal, and a shell starting it with & ignores SIGINT.
+            if signal.getsignal(sig) is signal.SIG_IGN:
+                continue
+            old[sig] = signal.signal(sig, lambda *_: self.quit())
         return old
 
     @staticmethod
@@ -924,13 +943,33 @@ def autostart_data_dir(args):
     return None
 
 
+REFRESH_MESSAGES = {
+    "missing": "没有开机自动启动项，无需更新。",
+    "disabled": "开机自动启动项已被关闭，保持不变。",
+    "current": "开机自动启动项仍然有效，无需更新。",
+    "updated": "已更新开机自动启动项。",
+}
+
+
 def autostart_command(args):
-    on = args.autostart == "on"
+    mode = args.autostart
     demo = bool(getattr(args, "demo", False))
     if not autostart.supported(demo):
         _say("演示模式不设置开机自动启动。" if demo else "开机自动启动只支持 Windows 和 Linux。",
              err=True)
         return 1
+    if mode == "refresh":
+        # Run by the installers after an update: only an entry whose program is gone is
+        # rewritten, keeping its own --data-dir, so the user's choices survive (see
+        # autostart.refresh). --data-dir given here is not used for that reason.
+        try:
+            result = autostart.refresh()
+        except autostart.AutostartError as e:
+            _say(str(e), err=True)
+            return 1
+        _say(REFRESH_MESSAGES[result])
+        return 0
+    on = mode == "on"
     try:
         autostart.set_enabled(on, data_dir=autostart_data_dir(args))
     except autostart.AutostartError as e:

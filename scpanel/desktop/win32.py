@@ -156,7 +156,7 @@ MUTEX_NAME = "SCPanelDesktop"  # the installer's AppMutex
 MUTEX_NAME_DEMO = "SCPanelDesktopDemo"
 
 CLASS_NAME = "SCPanelTrayWindow"
-WINDOW_TITLE = "SCPanel tray"  # never shown; must not contain the panel title (focus_window)
+WINDOW_TITLE = "SCPanel tray"  # never shown; must not look like a panel title (focus_window)
 ICON_ID = 1
 FIRST_MENU_ID = 100
 TIMER_ADD_ICON = 1
@@ -169,7 +169,8 @@ CLOSE_GRACE = 4.0  # Windows ends the process about five seconds after a console
 STATE_ICONS = {"normal": "tray.ico", "alert": "tray-alert.ico", "error": "tray-error.ico"}
 # Top-level window classes of Chromium-based browsers (Edge, Chrome, Brave) whose app windows
 # show the panel. Matching the class too keeps focus_window from raising some other window
-# that happens to carry the panel's name, such as the installer's wizard.
+# that happens to carry the panel's name, such as the installer's wizard; the process and
+# exact-title checks in find_window keep it to this copy's own panel windows.
 BROWSER_WINDOW_CLASSES = ("Chrome_WidgetWin_",)
 
 _keepalive = []  # callbacks and handles that must live as long as the process
@@ -961,9 +962,22 @@ def _window_class(api, hwnd):
     return buf.value if n > 0 else ""
 
 
-def find_window(api, title_substring, class_prefixes=BROWSER_WINDOW_CLASSES):
-    """The first visible top-level window of another process whose title contains the text
-    and whose window class starts with one of ``class_prefixes`` (any class when empty)."""
+def is_app_window_title(text, title):
+    """True for the title of a panel app window: ``title`` alone, or "<page> · <title>".
+
+    An ordinary browser window ends in " - Microsoft Edge" and the like, so a tab whose page
+    merely mentions the panel (a release page, a search) never matches; neither does a demo
+    copy's window for a real copy, because the demo title ends in its own mark."""
+    return text == title or text.endswith(" · " + title)
+
+
+def find_window(api, title, pids, class_prefixes=BROWSER_WINDOW_CLASSES):
+    """The first visible top-level window owned by one of ``pids`` (and not by this process)
+    whose title is a panel title for ``title`` and whose window class starts with one of
+    ``class_prefixes`` (any class when empty). None when ``pids`` is empty."""
+    pids = frozenset(pids or ())
+    if not pids:
+        return None
     own_pid = api.GetCurrentProcessId()
     prefixes = tuple(class_prefixes or ())
     found = []
@@ -977,13 +991,13 @@ def find_window(api, title_substring, class_prefixes=BROWSER_WINDOW_CLASSES):
                 return 1
             buf = ctypes.create_unicode_buffer(length + 1)
             api.GetWindowTextW(hwnd, buf, length + 1)
-            if title_substring not in buf.value:
+            if not is_app_window_title(buf.value, title):
                 return 1
             if prefixes and not _window_class(api, hwnd).startswith(prefixes):
                 return 1
             pid = DWORD(0)
             api.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-            if pid.value == own_pid:
+            if pid.value == own_pid or pid.value not in pids:
                 return 1
             found.append(hwnd)
             return 0  # stop
@@ -996,16 +1010,16 @@ def find_window(api, title_substring, class_prefixes=BROWSER_WINDOW_CLASSES):
     return found[0] if found else None
 
 
-def focus_window(title_substring, class_prefixes=BROWSER_WINDOW_CLASSES):
-    """Bring an open browser window whose title contains ``title_substring`` to the front.
+def focus_window(title, pids, class_prefixes=BROWSER_WINDOW_CLASSES):
+    """Bring this copy's panel window (see find_window) to the front.
 
     Returns whether such a window exists; Windows may still refuse the foreground (it then
     flashes the taskbar button), which is not worth opening a second window for."""
-    if os.name != "nt" or not title_substring:
+    if os.name != "nt" or not title or not pids:
         return False
     try:
         api = _load_api()
-        hwnd = find_window(api, title_substring, class_prefixes)
+        hwnd = find_window(api, title, pids, class_prefixes)
         if hwnd is None:
             return False
         if api.IsIconic(hwnd):

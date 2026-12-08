@@ -719,17 +719,51 @@ class FakeEnumApi:
 
 class ModuleTest(unittest.TestCase):
     def test_find_window(self):
+        title = "SLAI 算力面板"
+        demo = title + "（演示数据）"
         wins = {
-            0x10: ("安装 - SLAI 算力面板", "TWizardForm", 5, True),
-            0x20: ("概览 · SLAI 算力面板", "Chrome_WidgetWin_1", 1, True),  # our own process
-            0x30: ("概览 · SLAI 算力面板", "Chrome_WidgetWin_1", 9, False),  # hidden
-            0x40: ("概览 · SLAI 算力面板", "Chrome_WidgetWin_1", 9, True),
+            0x10: ("SLAI 算力面板", "TWizardForm", 9, True),  # not a browser window
+            0x11: ("Release SLAI 算力面板 v0.2.0 · example/slai-sensecore-panel · GitHub "
+                   "和另外 2 个页面 - 个人 - Microsoft Edge", "Chrome_WidgetWin_1", 9, True),
+            0x12: ("总览 · SLAI 算力面板 - Google Chrome", "Chrome_WidgetWin_1", 9, True),
+            0x20: ("总览 · SLAI 算力面板", "Chrome_WidgetWin_1", 1, True),  # our own process
+            0x30: ("总览 · SLAI 算力面板", "Chrome_WidgetWin_1", 9, False),  # hidden
+            0x31: ("总览 · SLAI 算力面板", "Chrome_WidgetWin_1", 8, True),  # another copy's browser
+            0x32: ("总览 · " + demo, "Chrome_WidgetWin_1", 9, True),  # a demo window
+            0x40: ("总览 · SLAI 算力面板", "Chrome_WidgetWin_1", 9, True),
             0x50: ("SLAI 算力面板", "Chrome_WidgetWin_1", 9, True),
         }
         api = FakeEnumApi(wins)
-        self.assertEqual(w.find_window(api, "SLAI 算力面板"), 0x40)
-        self.assertEqual(w.find_window(api, "SLAI 算力面板", class_prefixes=()), 0x10)
-        self.assertIsNone(w.find_window(api, "不存在"))
+        self.assertEqual(w.find_window(api, title, {9}), 0x40)
+        self.assertEqual(w.find_window(api, title, {9}, class_prefixes=()), 0x10)
+        self.assertEqual(w.find_window(api, demo, {9}), 0x32)
+        self.assertEqual(w.find_window(api, title, {8}), 0x31)
+        # Without a browser of this copy nothing is ever found, whatever is on screen.
+        self.assertIsNone(w.find_window(api, title, set()))
+        self.assertIsNone(w.find_window(api, title, None))
+        self.assertIsNone(w.find_window(api, title, {5}))
+        self.assertIsNone(w.find_window(api, "不存在", {9}))
+
+    def test_find_window_skips_foreign_windows(self):
+        # The windows the review found raised by mistake: a GitHub release page in Edge
+        # (title contains the app name), and a demo copy's panel in another browser process.
+        wins = {
+            0x11: ("Release SLAI 算力面板 v0.2.0 · GitHub - Microsoft Edge", "Chrome_WidgetWin_1", 9, True),
+            0x12: ("总览 · SLAI 算力面板（演示数据）", "Chrome_WidgetWin_1", 9, True),
+            0x13: ("总览 · SLAI 算力面板", "Chrome_WidgetWin_1", 12, True),
+        }
+        api = FakeEnumApi(wins)
+        self.assertIsNone(w.find_window(api, "SLAI 算力面板", {9}))
+        self.assertIsNone(w.find_window(api, "SLAI 算力面板（演示数据）", {12}))
+
+    def test_app_window_title(self):
+        t = "SLAI 算力面板"
+        self.assertTrue(w.is_app_window_title(t, t))
+        self.assertTrue(w.is_app_window_title("成员 · " + t, t))
+        for other in ("安装 - " + t, t + " - Microsoft Edge", "成员 · " + t + " - Google Chrome",
+                      "成员 · " + t + "（演示数据）", "x" + t, ""):
+            self.assertFalse(w.is_app_window_title(other, t), other)
+        self.assertFalse(w.is_app_window_title("成员 · " + t, t + "（演示数据）"))
 
     def test_dpi_awareness_order(self):
         class A:
@@ -754,7 +788,7 @@ class ModuleTest(unittest.TestCase):
         self.assertIsNone(w.create_tray(FakeShell()))
         self.assertIsNone(w.acquire_app_mutex(False))
         self.assertIsNone(w.acquire_app_mutex(True))
-        self.assertFalse(w.focus_window("SLAI 算力面板"))
+        self.assertFalse(w.focus_window("SLAI 算力面板", {9}))
         self.assertFalse(w.allow_set_foreground(123))
         self.assertIsNone(w._api)  # nothing touched a DLL
 

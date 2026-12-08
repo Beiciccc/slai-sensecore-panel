@@ -301,7 +301,9 @@ def cmd_serve(args):
         sys.stdout.flush()
     if not args.no_browser:
         # The browser gets the link on its command line, which other users may be able to
-        # read; a one-time launch code is useless to them, the token is not.
+        # read. A one-time launch code is useless to them once the browser has used it, and
+        # on Linux the server refuses it from another user's connection before that
+        # (server.peer_uid); the token would stay valid for the whole run.
         webbrowser.open(app.launch_url())
     logging.getLogger("scpanel").info("serving on 127.0.0.1:%d (demo=%s)", port, args.demo)
     try:
@@ -417,7 +419,9 @@ def parse_args(argv):
     p = sub.add_parser("app", parents=[common], help="桌面应用：托盘图标和面板窗口（Windows、Linux）")
     p.add_argument("--background", action="store_true", help="启动时不打开面板窗口")
     p.add_argument("--quit", action="store_true", help="让正在运行的桌面应用退出")
-    p.add_argument("--autostart", choices=("on", "off"), help="打开或关闭开机自动启动，然后退出")
+    p.add_argument("--autostart", choices=("on", "off", "refresh"),
+                   help="打开（on）或关闭（off）开机自动启动，然后退出；refresh 只在自启项指向的"
+                        "程序已不存在时按本次安装重写它（保留原来的 --data-dir）")
     p.add_argument("--self-test", metavar="PATH", help="启动、自检、退出，结果 JSON 写到 PATH")
     sub.add_parser("doctor", parents=[common], help="环境自检")
     sub.add_parser("top", parents=[common], help="终端实时摘要")

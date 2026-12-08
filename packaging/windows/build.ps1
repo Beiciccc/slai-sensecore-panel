@@ -67,10 +67,14 @@ function Get-AppVersion {
 }
 
 function Get-NumericVersion {
-    # Windows version resources take four numbers: "0.2.0rc1" becomes 0.2.0.0.
+    # Windows version resources take four numbers. Only the leading release segment counts, so
+    # a pre-release never gets a higher file version than its final release: "0.3.0rc1",
+    # "0.3.0.dev2" and "0.3.0+local" all give 0.3.0.0, and "1.2" gives 1.2.0.0. version_tuple
+    # in slai-panel.spec must give the same numbers (tests/test_linux_desktop.py compares them).
     param([string]$Version)
-    $nums = @([regex]::Matches(($Version -split '\+')[0], '\d+') |
-        Select-Object -First 4 | ForEach-Object { [int]$_.Value })
+    $release = [regex]::Match($Version, '^\d+(\.\d+)*').Value
+    $nums = @(($release -split '\.') | Where-Object { $_ -ne '' } |
+        Select-Object -First 4 | ForEach-Object { [int]$_ })
     while ($nums.Count -lt 4) { $nums += 0 }
     return ($nums -join '.')
 }

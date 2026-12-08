@@ -54,6 +54,11 @@ VersionInfoDescription={#AppName} 安装程序
 PrivilegesRequired=lowest
 DefaultDirName={localappdata}\Programs\SLAI Panel
 DisableProgramGroupPage=yes
+; Both task boxes start unticked on every run, upgrades and silent installs included. After
+; installing, the app owns these settings (the tray menu switches autostart on and off), so
+; the installer must not re-apply the choice remembered from an earlier install. An unticked
+; task leaves an existing Run value and desktop shortcut as they are.
+UsePreviousTasks=no
 SetupIconFile=..\..\scpanel\desktop\icons\app.ico
 UninstallDisplayIcon={app}\{#AppExeName}
 UninstallDisplayName={#AppName}

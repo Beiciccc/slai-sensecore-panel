@@ -1,8 +1,11 @@
 """Start the desktop app at login: the HKCU Run key on Windows, XDG autostart on Linux."""
 
+import ast
 import logging
 import ntpath
 import os
+import re
+import shutil
 import subprocess
 import sys
 
@@ -11,6 +14,12 @@ log = logging.getLogger("scpanel.desktop")
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 # The Windows installer writes and removes the same value, so both stay in step.
 RUN_VALUE = "SLAI Panel"
+# Task Manager and Settings > Apps > Startup switch a Run entry off here, under the same value
+# name, without touching the Run value itself.
+STARTUP_APPROVED_KEY = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
+# The windowed program of the Windows bundle (packaging/windows/slai-panel.spec). The bundle also
+# has the console program scpanel.exe, which must never be what Windows starts at sign-in.
+APP_EXE = "SLAI Panel.exe"
 DESKTOP_FILE = "slai-panel.desktop"
 LAUNCHER_ENV = "SCPANEL_LAUNCHER"
 
@@ -47,6 +56,8 @@ def launch_command(platform=None, env=None, frozen=None, executable=None, isfile
     executable = executable or sys.executable
     extra = ["--data-dir", data_dir] if data_dir else []
     if frozen:
+        if p == "win32":
+            return _frozen_windows_command(executable, isfile) + extra
         return [executable, "--background"] + extra
     launcher = env.get(LAUNCHER_ENV)
     if launcher:
@@ -62,6 +73,22 @@ def launch_command(platform=None, env=None, frozen=None, executable=None, isfile
                   "sys.exit(main(%r))" % (package_parent(), argv))
         return [exe, "-c", script]
     return [executable, "-m", "scpanel"] + argv
+
+
+def _frozen_windows_command(executable, isfile):
+    """The login command of the Windows bundle, whichever of its two programs is running.
+
+    It names the windowed program in the form the installer writes (slai-panel.iss), so the
+    app and the installer produce the same Run value. That program adds "app" by itself
+    (packaging/entry_app.py); the console program scpanel.exe does not, so pointing the entry
+    at it would end in an argument error, and its console window would stay open all session."""
+    if ntpath.normcase(ntpath.basename(executable)) == ntpath.normcase(APP_EXE):
+        return [executable, "--background"]
+    app_exe = ntpath.join(ntpath.dirname(executable), APP_EXE)
+    if isfile(app_exe):
+        return [app_exe, "--background"]
+    # A console program without the windowed one beside it: name the command explicitly.
+    return [executable, "app", "--background"]
 
 
 # --------------------------------------------------------------------- Windows
@@ -84,6 +111,80 @@ def _win_get(reg=None):
     finally:
         reg.CloseKey(key)
     return value if isinstance(value, str) and value.strip() else None
+
+
+def _win_disabled(reg=None):
+    """True when the Run entry was switched off in Task Manager or the Startup settings.
+
+    Windows stores 02 00 00 00 ... for on and 03 00 00 00 plus a time stamp for off; the
+    lowest bit of the first byte is what differs."""
+    reg = reg or _winreg()
+    try:
+        key = reg.OpenKey(reg.HKEY_CURRENT_USER, STARTUP_APPROVED_KEY, 0, reg.KEY_READ)
+    except OSError:
+        return False
+    try:
+        data = reg.QueryValueEx(key, RUN_VALUE)[0]
+    except OSError:
+        return False
+    finally:
+        reg.CloseKey(key)
+    return isinstance(data, (bytes, bytearray)) and len(data) > 0 and bool(data[0] & 1)
+
+
+def split_windows_command(text):
+    """Split a Run-key command line as Windows does (CommandLineToArgvW).
+
+    The program name ends at the closing quote or the first blank and has no escapes; the
+    arguments follow the C runtime rules that subprocess.list2cmdline writes for."""
+    s = text.lstrip(" \t")
+    n = len(s)
+    if s.startswith('"'):
+        end = s.find('"', 1)
+        prog, i = (s[1:], n) if end < 0 else (s[1:end], end + 1)
+    else:
+        i = 0
+        while i < n and s[i] not in " \t":
+            i += 1
+        prog = s[:i]
+    args = [prog]
+    while True:
+        while i < n and s[i] in " \t":
+            i += 1
+        if i >= n:
+            return args
+        cur, quoted = [], False
+        while i < n:
+            ch = s[i]
+            if ch == "\\":
+                j = i
+                while j < n and s[j] == "\\":
+                    j += 1
+                count = j - i
+                if j < n and s[j] == '"':
+                    # 2n backslashes and a quote: n backslashes, the quote delimits;
+                    # 2n+1 backslashes and a quote: n backslashes and a literal quote.
+                    cur.append("\\" * (count // 2))
+                    if count % 2:
+                        cur.append('"')
+                        j += 1
+                else:
+                    cur.append("\\" * count)
+                i = j
+                continue
+            if ch == '"':
+                if quoted and i + 1 < n and s[i + 1] == '"':
+                    cur.append('"')  # "" inside quotes is a literal quote
+                    i += 2
+                    continue
+                quoted = not quoted
+                i += 1
+                continue
+            if ch in " \t" and not quoted:
+                break
+            cur.append(ch)
+            i += 1
+        args.append("".join(cur))
 
 
 def _win_set(enabled, cmd, reg=None):
@@ -157,14 +258,88 @@ def _linux_icon(env):
     return png if os.path.isfile(png) else "slai-panel"
 
 
+def _entry_enabled(text):
+    # Desktop environments switch an autostart entry off with Hidden=true (XDG, XFCE, KDE)
+    # or X-GNOME-Autostart-enabled=false (gnome-session-properties).
+    flat = text.replace(" ", "")
+    return "Hidden=true" not in flat and "X-GNOME-Autostart-enabled=false" not in flat
+
+
 def _linux_enabled(path):
     try:
         with open(path, "r", encoding="utf-8") as f:
             text = f.read()
     except OSError:
         return False
-    flat = text.replace(" ", "")
-    return "Hidden=true" not in flat and "X-GNOME-Autostart-enabled=false" not in flat
+    return _entry_enabled(text)
+
+
+def _unescape_string(text):
+    """Undo the string escaping of the Desktop Entry file format (the reverse of _string_value)."""
+    out, i = [], 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\" and i + 1 < len(text):
+            nxt = text[i + 1]
+            out.append({"s": " ", "n": "\n", "t": "\t", "r": "\r", "\\": "\\"}.get(nxt, "\\" + nxt))
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def parse_exec(value):
+    """The argument list of an Exec value, as a desktop session would run it.
+
+    Raises ValueError on an unterminated quote. Field codes such as %f are dropped and %%
+    becomes %, so the result of exec_line(cmd) parses back to cmd."""
+    text = _unescape_string(value)
+    args, cur, in_arg, quoted, i = [], [], False, False, 0
+    while i < len(text):
+        ch = text[i]
+        if quoted:
+            if ch == "\\" and i + 1 < len(text) and text[i + 1] in '"`$\\':
+                cur.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                quoted = False
+            else:
+                cur.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            quoted = in_arg = True
+        elif ch in " \t\n":
+            if in_arg:
+                args.append("".join(cur))
+                cur, in_arg = [], False
+        else:
+            cur.append(ch)
+            in_arg = True
+        i += 1
+    if quoted:
+        raise ValueError("unterminated quote in Exec")
+    if in_arg:
+        args.append("".join(cur))
+    return [a.replace("%%", "%") for a in args if not re.fullmatch(r"%[a-zA-Z]", a)]
+
+
+def _desktop_value(text, key):
+    """Value of ``key`` in the [Desktop Entry] group, or None."""
+    group = None
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("[") and line.endswith("]"):
+            group = line[1:-1]
+            continue
+        if group != "Desktop Entry" or "=" not in line or line.startswith("#"):
+            continue
+        k, _, v = line.partition("=")
+        if k.strip() == key:
+            return v.strip()
+    return None
 
 
 def _linux_set(enabled, cmd, path, workdir, icon):
@@ -212,3 +387,91 @@ def set_enabled(enabled, platform=None, env=None, reg=None, data_dir=None, froze
     except OSError as e:
         raise AutostartError("无法%s开机自动启动：%s" % ("开启" if enabled else "关闭", e.strerror or e))
     log.info("autostart %s", "enabled" if enabled else "disabled")
+
+
+# --------------------------------------------------------------------- refresh
+
+def _program_exists(prog):
+    if not prog:
+        return False
+    if os.path.isabs(prog) or ntpath.isabs(prog):
+        return os.path.isfile(prog) and os.access(prog, os.X_OK)
+    return shutil.which(prog) is not None
+
+
+def _script_argv(script):
+    """The argument list a Windows source-run entry passes to main() inside its -c script."""
+    try:
+        tree = ast.parse(script)
+    except (SyntaxError, ValueError):
+        return []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or len(node.args) != 1:
+            continue
+        func = node.func
+        name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", None)
+        if name != "main":
+            continue
+        try:
+            value = ast.literal_eval(node.args[0])
+        except (ValueError, SyntaxError):
+            continue
+        if isinstance(value, (list, tuple)) and all(isinstance(a, str) for a in value):
+            return list(value)
+    return []
+
+
+def data_dir_argument(argv):
+    """The --data-dir value of an existing login command, or None."""
+    for i, a in enumerate(argv):
+        if a == "--data-dir" and i + 1 < len(argv):
+            return argv[i + 1]
+        if a.startswith("--data-dir="):
+            return a[len("--data-dir="):]
+    if "-c" in argv[:-1]:
+        inner = _script_argv(argv[argv.index("-c") + 1])
+        if inner:
+            return data_dir_argument(inner)
+    return None
+
+
+def refresh(platform=None, env=None, reg=None, frozen=None):
+    """Repair the login item after an install moved the program it starts.
+
+    Returns "missing" (no login item), "disabled" (switched off by the user, left alone),
+    "current" (the program it starts still exists, left alone) or "updated" (rewritten for
+    this installation, keeping its --data-dir). Raises AutostartError when it cannot read or
+    write the item."""
+    p = _platform(platform)
+    env = os.environ if env is None else env
+    try:
+        if p == "win32":
+            value = _win_get(reg)
+            if value is None:
+                return "missing"
+            if _win_disabled(reg):
+                return "disabled"
+            argv = split_windows_command(value)
+        elif p.startswith("linux"):
+            try:
+                # A hand-edited file need not be valid UTF-8; the keys read here are ASCII.
+                with open(autostart_path(env), "r", encoding="utf-8", errors="replace") as f:
+                    text = f.read()
+            except FileNotFoundError:
+                return "missing"
+            if not _entry_enabled(text):
+                return "disabled"
+            try:
+                argv = parse_exec(_desktop_value(text, "Exec") or "")
+            except ValueError:
+                argv = []  # an entry nobody can start; rewrite it
+        else:
+            raise AutostartError("这个系统上不支持开机自动启动")
+    except OSError as e:
+        raise AutostartError("无法读取开机自动启动项：%s" % (e.strerror or e))
+    if argv and _program_exists(argv[0]):
+        return "current"
+    data_dir = data_dir_argument(argv)
+    log.info("autostart entry starts a missing program (%r); rewriting it", argv[:1])
+    set_enabled(True, p, env, reg=reg, data_dir=data_dir, frozen=frozen)
+    return "updated"

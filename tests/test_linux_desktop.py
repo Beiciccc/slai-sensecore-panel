@@ -1,10 +1,15 @@
 """Linux desktop pieces: the AppIndicator tray (with a fake PyGObject), notifications and the
-packaging scripts (install.sh with a fake home directory, the release archive)."""
+packaging scripts (install.sh with a fake home directory, build.sh, the release archive), plus
+the Windows packaging details that can be checked anywhere (file version numbers, installer
+settings)."""
 
 import argparse
+import ast
 import importlib.util
 import json
 import os
+import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -28,6 +33,7 @@ LINUX_PACKAGING = os.path.join(_util.ROOT, "packaging", "linux")
 INSTALL_SH = os.path.join(LINUX_PACKAGING, "install.sh")
 BUILD_SH = os.path.join(LINUX_PACKAGING, "build.sh")
 PACK_PY = os.path.join(LINUX_PACKAGING, "pack.py")
+WINDOWS_PACKAGING = os.path.join(_util.ROOT, "packaging", "windows")
 
 
 def wait_for(predicate, timeout=3.0):
@@ -182,6 +188,7 @@ class FakeIndicator:
         self.menu_sets = 0
         self.status = None
         self.secondary = None
+        self.stale_target_menus = 0
         self.signals = {}
 
     def set_title(self, title):
@@ -196,6 +203,11 @@ class FakeIndicator:
         self.label_sets += 1
 
     def set_menu(self, menu):
+        # libayatana-appindicator walks up from the current middle-click target when the menu
+        # is replaced; a target from the old menu makes it log a Gtk-CRITICAL. So the target
+        # must be cleared (or already belong to the new menu) whenever set_menu is called.
+        if self.secondary is not None and self.secondary not in menu.children:
+            self.stale_target_menus += 1
         self.menu = menu
         self.menu_sets += 1
 
@@ -463,6 +475,7 @@ class IndicatorTrayTests(unittest.TestCase):
         self.assertFalse(autostart.active)
         self.assertNotIsInstance(widget(menu, "退出 " + APP_NAME), FakeCheckMenuItem)
         self.assertIs(ind.secondary, widget(menu, "打开面板"))
+        self.assertEqual(ind.stale_target_menus, 0)
         self.assertIn("connection-changed", ind.signals)
 
     def test_refresh_is_queued_and_coalesced(self):
@@ -518,6 +531,37 @@ class IndicatorTrayTests(unittest.TestCase):
         self.assertTrue(old.destroyed)
         self.assertEqual(labels(ind.menu)[:2], ["数据正常", "我的：运行 1 任务 / 8 卡"])
         self.assertIs(ind.secondary, widget(ind.menu, "打开面板"))
+        self.assertEqual(ind.stale_target_menus, 0,
+                         "the old middle-click target must be cleared before set_menu")
+
+    def test_repeated_rebuilds_never_pass_a_stale_target(self):
+        ind = self.indicator
+        for lines in (["a", "b"], ["a"], ["a", "b", "c"], ["x"]):
+            self.shell.info = lines
+            self.refresh()
+            self.assertIs(ind.secondary, widget(ind.menu, "打开面板"))
+        self.assertEqual(ind.menu_sets, 5)
+        self.assertEqual(ind.stale_target_menus, 0)
+
+    def test_indicator_without_middle_click_support(self):
+        # Older libappindicator builds have no set_secondary_activate_target; PyGObject then
+        # raises AttributeError, and the menu must still be built and replaced.
+        def missing(self):
+            raise AttributeError("set_secondary_activate_target")
+
+        fake = FakeGi().install(self)
+        fake.indicators["AyatanaAppIndicator3"].Indicator.set_secondary_activate_target = \
+            property(missing)
+        shell = FakeShell()
+        tray = linux.create_tray(shell, env={"DISPLAY": ":0"})
+        ind = fake.indicators["AyatanaAppIndicator3"].created[0]
+        first = ind.menu
+        self.assertIsNotNone(first)
+        shell.info = ["数据正常", "第二行"]
+        tray.refresh()
+        fake.glib.run_pending()
+        self.assertIsNot(ind.menu, first)
+        self.assertEqual(labels(ind.menu)[:2], ["数据正常", "第二行"])
 
     def test_check_state_from_code_does_not_run_the_action(self):
         self.shell.autostart = True
@@ -751,6 +795,8 @@ class InstallScriptTests(unittest.TestCase):
         self.fake_bin = os.path.join(self.tmp, "bin")
         os.makedirs(self.fake_bin)
         self.set_os("Linux")
+        # Every run of a stand-in program (make_release) is recorded here.
+        self.calls_log = os.path.join(self.tmp, "calls.log")
 
     def set_os(self, name):
         path = os.path.join(self.fake_bin, "uname")
@@ -767,11 +813,36 @@ class InstallScriptTests(unittest.TestCase):
         env.update(extra)
         return env
 
-    def run_sh(self, script, *args, env=None):
+    def run_sh(self, script, *args, env=None, cwd=None):
         return subprocess.run([_shell(), script] + list(args), env=env or self.env(),
-                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, timeout=120, universal_newlines=True,
                               encoding="utf-8")
+
+    def calls(self):
+        """Runs of the stand-in programs so far, oldest first."""
+        if not os.path.exists(self.calls_log):
+            return []
+        with open(self.calls_log, "r", encoding="utf-8") as f:
+            return [types.SimpleNamespace(version=v, cwd=c, args=a)
+                    for v, c, a in (line.split("|", 2) for line in f.read().splitlines())]
+
+    def forget_calls(self):
+        if os.path.exists(self.calls_log):
+            os.remove(self.calls_log)
+
+    def home_cwd(self):
+        # What pwd -P prints in the home directory (the temporary folder may be a symlink).
+        return os.path.realpath(self.home)
+
+    def fake_icon_cache_tool(self):
+        """A gtk-update-icon-cache that only records its arguments; returns the record file."""
+        log = os.path.join(self.tmp, "icon-cache.log")
+        path = os.path.join(self.fake_bin, "gtk-update-icon-cache")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %s\n" % shlex.quote(log))
+        os.chmod(path, 0o755)
+        return log
 
     def paths(self, data=None, config=None):
         data = data or os.path.join(self.home, ".local", "share")
@@ -825,14 +896,23 @@ class InstallScriptTests(unittest.TestCase):
             launcher = f.read()
         self.assertIn("SCPANEL_LAUNCHER=", launcher)
         self.assertIn("export SCPANEL_LAUNCHER", launcher)
+        # "python -m" would put the current directory ahead of the installed copy.
+        self.assertNotIn("-m scpanel", launcher)
+        self.assertIn("unset PYTHONPATH PYTHONHOME\n", launcher)
         # Run from elsewhere so only the installed copy can provide the package.
         out = subprocess.run([p.launcher, "version"], env=self.env(), cwd=self.tmp,
                              stdout=subprocess.PIPE, universal_newlines=True, timeout=60)
         self.assertEqual(out.stdout.strip(), "scpanel %s" % __version__)
         self.assertEqual(self.launcher_value(p.launcher, "SCPANEL_LAUNCHER"), p.launcher)
-        self.assertEqual(self.launcher_value(p.launcher, "PYTHONPATH"),
-                         os.path.join(p.app_dir, "lib"))
+        # exec <python> -c <code> <program folder> "$@": the program folder is passed in.
+        exec_line = launcher.rstrip("\n").splitlines()[-1]
+        argv = shlex.split(exec_line)
+        self.assertEqual(argv[0], "exec")
+        self.assertEqual(argv[2], "-c")
+        self.assertEqual(argv[4:], [os.path.join(p.app_dir, "lib"), "$@"])
         self.check_desktop_entry(p)
+        hicolor = os.path.join(self.home, ".local", "share", "icons", "hicolor")
+        self.assertFalse(os.path.exists(os.path.join(hicolor, "icon-theme.cache")))
         for icon in p.icons:
             self.assertTrue(os.path.isfile(icon), icon)
         copy = os.path.join(p.app_dir, "install.sh")
@@ -856,21 +936,34 @@ class InstallScriptTests(unittest.TestCase):
             self.assertFalse(os.path.exists(path), path)
         self.assertTrue(os.path.isfile(os.path.join(p.panel_data, "config.json")))
 
-    def make_release(self, version="9.9.9"):
-        """A release archive as build.sh makes it, with a stand-in for the PyInstaller build."""
-        dist = os.path.join(self.tmp, "dist")
+    def make_release(self, version="9.9.9", broken=False):
+        """A release archive as build.sh makes it, with a stand-in for the PyInstaller build.
+
+        The stand-in records "<version>|<working directory>|<arguments>" in self.calls_log on
+        every run. With broken=True its "version" fails the way a binary built against a newer
+        C library does."""
+        top = os.path.join(self.tmp, "release-" + version)
+        dist = os.path.join(top, "dist")
         build = os.path.join(dist, "slai-panel")
         icons = os.path.join(build, "_internal", "scpanel", "desktop", "icons")
         os.makedirs(icons)
         for name in os.listdir(ICONS):
             shutil.copy(os.path.join(ICONS, name), icons)
         exe = os.path.join(build, "slai-panel")
+        if broken:
+            version_cmd = ('echo "slai-panel: /lib/x86_64-linux-gnu/libc.so.6: '
+                           'version GLIBC_2.31 not found" >&2; exit 1')
+        else:
+            version_cmd = 'echo "scpanel %s"; exit 0' % version
         with open(exe, "w", encoding="utf-8") as f:
-            f.write('#!/bin/sh\nif [ "$1" = version ]; then echo "scpanel %s"; exit 0; fi\n'
-                    'echo "launcher=$SCPANEL_LAUNCHER"\necho "args=$*"\n' % version)
+            f.write('#!/bin/sh\n'
+                    'printf "%%s|%%s|%%s\\n" %s "$(pwd -P)" "$*" >> %s\n'
+                    'if [ "$1" = version ]; then %s; fi\n'
+                    'echo "launcher=$SCPANEL_LAUNCHER"\necho "args=$*"\n'
+                    % (version, shlex.quote(self.calls_log), version_cmd))
         os.chmod(exe, 0o755)
         archive = load_pack().pack(dist, version, "x86_64")
-        unpacked = os.path.join(self.tmp, "unpacked")
+        unpacked = os.path.join(top, "unpacked")
         os.makedirs(unpacked)
         subprocess.run(["tar", "-xzf", archive, "-C", unpacked], check=True)
         return os.path.join(unpacked, "slai-panel-%s" % version)
@@ -894,6 +987,187 @@ class InstallScriptTests(unittest.TestCase):
         out = subprocess.run([p.launcher, "app", "--quit"], env=self.env(), stdout=subprocess.PIPE,
                              universal_newlines=True, timeout=30).stdout.splitlines()
         self.assertEqual(out[1], "args=app --quit")
+
+    def test_source_launcher_ignores_the_working_directory(self):
+        r = self.run_sh(INSTALL_SH)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        p = self.paths()
+        # A folder with another scpanel package and a json.py that stops any program importing
+        # it, also named in PYTHONPATH: the installed launcher must use neither.
+        trap = os.path.join(self.tmp, "trap")
+        os.makedirs(os.path.join(trap, "scpanel"))
+        files = {"scpanel/__init__.py": '__version__ = "0.0.0-wrong-copy"\n',
+                 "scpanel/__main__.py": 'raise SystemExit("wrong copy of scpanel")\n',
+                 "json.py": 'raise SystemExit("json.py from the working directory")\n'}
+        for name, text in files.items():
+            with open(os.path.join(trap, name), "w", encoding="utf-8") as f:
+                f.write(text)
+        env = self.env(PYTHONPATH=trap, SCPANEL_HOME=os.path.join(self.tmp, "data"))
+        out = subprocess.run([p.launcher, "version"], env=env, cwd=trap, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+        self.assertEqual(out.stdout.strip(), "scpanel %s" % __version__, out.stderr)
+        # Arguments reach the program unchanged, and json is the standard library's.
+        out = subprocess.run([p.launcher, "snapshot", "--demo", "--json"], env=env, cwd=trap,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             universal_newlines=True, encoding="utf-8", timeout=120)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertTrue(json.loads(out.stdout)["demo"])
+
+    def test_programs_run_from_the_home_directory(self):
+        # The trial runs, and the copy started by --open, must not use (or hold on to) the
+        # folder install.sh was started from.
+        release = self.make_release()
+        r = self.run_sh(os.path.join(release, "install.sh"), "--open", cwd=release)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("已启动", r.stdout)
+        self.assertTrue(wait_for(lambda: "app" in [c.args for c in self.calls()], 10),
+                        self.calls())
+        self.assertEqual([c.args for c in self.calls()], ["version", "version", "app"])
+        for call in self.calls():
+            self.assertEqual(call.cwd, self.home_cwd(), call)
+
+    def test_existing_login_item_is_left_to_the_app(self):
+        release = self.make_release()
+        p = self.paths()
+        # Switched off in the desktop's settings and pointing at a custom data directory:
+        # install.sh must not write a fresh entry over it.
+        entry = ("[Desktop Entry]\nType=Application\nName=SLAI\n"
+                 "Exec=/elsewhere/slai-panel --background --data-dir /x\nHidden=true\n")
+        os.makedirs(os.path.dirname(p.autostart))
+        with open(p.autostart, "w", encoding="utf-8") as f:
+            f.write(entry)
+        r = self.run_sh(os.path.join(release, "install.sh"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with open(p.autostart, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), entry)
+        runs = [c.args for c in self.calls()]
+        self.assertIn("app --autostart refresh", runs)
+        self.assertNotIn("app --autostart on", runs)
+        # Without a login item the app is not asked about one.
+        os.remove(p.autostart)
+        self.forget_calls()
+        r = self.run_sh(os.path.join(release, "install.sh"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([c.args for c in self.calls()], ["version", "version"])
+        self.assertFalse(os.path.exists(p.autostart))
+
+    def test_update_that_cannot_run_leaves_the_old_install_alone(self):
+        old = self.make_release("1.0.0")
+        r = self.run_sh(os.path.join(old, "install.sh"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        p = self.paths()
+        with open(p.launcher, "r", encoding="utf-8") as f:
+            launcher = f.read()
+        with open(p.desktop, "r", encoding="utf-8") as f:
+            desktop = f.read()
+        # A copy is running on the default data directory (a live process id).
+        os.makedirs(p.panel_data)
+        with open(os.path.join(p.panel_data, "desktop.json"), "w", encoding="utf-8") as f:
+            json.dump({"pid": os.getpid(), "port": 1, "secret": "x"}, f)
+
+        self.forget_calls()
+        broken = self.make_release("2.0.0", broken=True)
+        r = self.run_sh(os.path.join(broken, "install.sh"))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("GLIBC_2.31", r.stderr)
+        self.assertIn("已有的安装没有改动", r.stderr)
+        # Only the new program was tried; the running copy was not asked to quit.
+        self.assertEqual([(c.version, c.args) for c in self.calls()], [("2.0.0", "version")])
+        with open(p.launcher, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), launcher)
+        with open(p.desktop, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), desktop)
+        self.assertEqual(sorted(os.listdir(p.app_dir)), ["bundle", "install.sh"],
+                         "no staging folder is left behind")
+        out = subprocess.run([p.launcher, "version"], env=self.env(), stdout=subprocess.PIPE,
+                             universal_newlines=True, timeout=30)
+        self.assertEqual(out.stdout.strip(), "scpanel 1.0.0")
+
+        # A working update tries the new program first, then stops the running copy, and
+        # starts the new one again afterwards; all from the home directory.
+        self.forget_calls()
+        new = self.make_release("3.0.0")
+        r = self.run_sh(os.path.join(new, "install.sh"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("重新启动", r.stdout)
+        self.assertTrue(wait_for(lambda: len(self.calls()) >= 4, 10), self.calls())
+        self.assertEqual([(c.version, c.args) for c in self.calls()],
+                         [("3.0.0", "version"), ("1.0.0", "app --quit"), ("3.0.0", "version"),
+                          ("3.0.0", "app --background")])
+        for call in self.calls():
+            self.assertEqual(call.cwd, self.home_cwd(), call)
+
+    def test_first_install_that_cannot_run_leaves_nothing(self):
+        broken = self.make_release("2.0.0", broken=True)
+        r = self.run_sh(os.path.join(broken, "install.sh"))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        p = self.paths()
+        for path in [p.launcher, p.desktop, p.app_dir] + p.icons:
+            self.assertFalse(os.path.exists(path), path)
+
+    def test_icon_cache_is_never_created(self):
+        log = self.fake_icon_cache_tool()
+        release = self.make_release()
+        hicolor = os.path.join(self.home, ".local", "share", "icons", "hicolor")
+        r = self.run_sh(os.path.join(release, "install.sh"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(hicolor, "icon-theme.cache")))
+        self.assertFalse(os.path.exists(log), "no cache is built where there was none")
+        # Removing the icons changes only the size folders; the theme folder itself is
+        # touched so that running programs rescan it.
+        os.utime(hicolor, (1000000000, 1000000000))
+        r = self.run_sh(os.path.join(self.paths().app_dir, "install.sh"), "--uninstall")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertGreater(os.stat(hicolor).st_mtime, 1000000000)
+        self.assertFalse(os.path.exists(os.path.join(hicolor, "icon-theme.cache")))
+        self.assertFalse(os.path.exists(log))
+
+    def test_existing_icon_cache_is_brought_up_to_date(self):
+        log = self.fake_icon_cache_tool()
+        hicolor = os.path.join(self.home, ".local", "share", "icons", "hicolor")
+        for size in (48, 128, 256, 512):
+            os.makedirs(os.path.join(hicolor, "%dx%d" % (size, size), "apps"))
+        with open(os.path.join(hicolor, "icon-theme.cache"), "wb") as f:
+            f.write(b"made by another program")
+        os.utime(hicolor, (1000000000, 1000000000))
+        r = self.run_sh(os.path.join(self.make_release(), "install.sh"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertGreater(os.stat(hicolor).st_mtime, 1000000000)
+        with open(log, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read().splitlines(), ["-q -f -t " + hicolor])
+
+    def test_exported_cdpath(self):
+        # With CDPATH exported, cd prints the folder; the script folder must still be found
+        # when install.sh is started by a relative path, as the README shows.
+        release = self.make_release()
+        env = self.env(CDPATH=".:" + os.path.join(self.tmp, "nowhere"))
+        r = self.run_sh(os.path.join(os.path.basename(release), "install.sh"), env=env,
+                        cwd=os.path.dirname(release))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(os.path.isfile(self.paths().desktop))
+
+    def test_build_reads_the_version_without_writing_bytecode(self):
+        # A stand-in Python that records how build.sh calls it and fails the version read, so
+        # the build stops before anything is installed or built.
+        log = os.path.join(self.tmp, "python.log")
+        fake = os.path.join(self.fake_bin, "fake-python")
+        with open(fake, "w", encoding="utf-8") as f:
+            f.write('#!/bin/sh\n'
+                    'eval "last=\\${$#}"\n'
+                    'printf "%%s %%s %%s|%%s\\n" "$1" "$2" "$3" "$last" >> %s\n'
+                    'case "$*" in *"import scpanel"*) exit 1 ;; esac\n'
+                    'exit 0\n' % shlex.quote(log))
+        os.chmod(fake, 0o755)
+        env = self.env(PYTHON=fake, CDPATH=".:" + os.path.join(self.tmp, "nowhere"))
+        r = self.run_sh(os.path.join("packaging", "linux", "build.sh"), env=env,
+                        cwd=_util.ROOT)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("版本号", r.stderr)
+        with open(log, "r", encoding="utf-8") as f:
+            lines = f.read().splitlines()
+        # -I ignores PYTHONDONTWRITEBYTECODE, so -B must be given; the checkout path arrives as
+        # one line even with CDPATH exported.
+        self.assertIn("-I -B -c|" + os.path.realpath(_util.ROOT), lines)
 
     def test_xdg_directories(self):
         data = os.path.join(self.home, "xdg data")
@@ -1000,6 +1274,89 @@ class PackTests(unittest.TestCase):
     def test_missing_build(self):
         with self.assertRaises(SystemExit):
             self.pack.pack(self.tmp, "1.2.3", "x86_64")
+
+
+# ------------------------------------------------------------------ Windows packaging
+
+# Version string -> Windows file version. Only the leading release segment counts, so a
+# pre-release ties with its final release instead of sorting above it.
+FILE_VERSIONS = {
+    "0.2.0": (0, 2, 0, 0),
+    "0.3.0rc1": (0, 3, 0, 0),
+    "0.3.0b2": (0, 3, 0, 0),
+    "0.3.0.dev2": (0, 3, 0, 0),
+    "0.3.0+local.7": (0, 3, 0, 0),
+    "1.2": (1, 2, 0, 0),
+    "1.2.3.4.5": (1, 2, 3, 4),
+    "10.20.30.40": (10, 20, 30, 40),
+    "nonsense": (0, 0, 0, 0),
+}
+
+
+def load_version_tuple():
+    """version_tuple from slai-panel.spec; the spec as a whole only runs inside PyInstaller."""
+    path = os.path.join(WINDOWS_PACKAGING, "slai-panel.spec")
+    with open(path, "r", encoding="utf-8") as f:
+        tree = ast.parse(f.read(), path)
+    func = next(node for node in tree.body
+                if isinstance(node, ast.FunctionDef) and node.name == "version_tuple")
+    namespace = {"re": re}
+    exec(compile(ast.Module(body=[func], type_ignores=[]), path, "exec"), namespace)
+    return namespace["version_tuple"]
+
+
+def _powershell():
+    return shutil.which("pwsh") or (shutil.which("powershell") if os.name == "nt" else None)
+
+
+class WindowsPackagingTests(unittest.TestCase):
+    def test_file_version_from_the_spec(self):
+        version_tuple = load_version_tuple()
+        for version, expected in FILE_VERSIONS.items():
+            self.assertEqual(version_tuple(version), expected, version)
+        self.assertLessEqual(version_tuple("0.3.0rc1"), version_tuple("0.3.0"))
+        self.assertEqual(len(version_tuple(__version__)), 4)
+
+    @unittest.skipUnless(_powershell(), "PowerShell is not installed")
+    def test_build_ps1_gives_the_same_file_version(self):
+        # The spec stamps the programs and build.ps1 stamps the installer; the two must agree.
+        with open(os.path.join(WINDOWS_PACKAGING, "build.ps1"), "r", encoding="utf-8-sig") as f:
+            text = f.read()
+        m = re.search(r"^function Get-NumericVersion \{.*?^\}", text, re.S | re.M)
+        self.assertIsNotNone(m, "Get-NumericVersion not found in build.ps1")
+        tmp = tempfile.mkdtemp(prefix="scpanel-ps-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        script = os.path.join(tmp, "numeric.ps1")
+        with open(script, "w", encoding="utf-8-sig") as f:
+            f.write(m.group(0) + "\nforeach ($v in $args) { Get-NumericVersion $v }\n")
+        cmd = [_powershell(), "-NoProfile", "-NonInteractive"]
+        if os.name == "nt":
+            cmd += ["-ExecutionPolicy", "Bypass"]
+        versions = list(FILE_VERSIONS)
+        r = subprocess.run(cmd + ["-File", script] + versions, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, universal_newlines=True, timeout=180)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        version_tuple = load_version_tuple()
+        self.assertEqual(r.stdout.split(),
+                         [".".join(map(str, version_tuple(v))) for v in versions])
+
+    def test_installer_does_not_reapply_earlier_tasks(self):
+        # The tray menu owns autostart after installing; an update must not tick the task again
+        # because an earlier install had it ticked.
+        with open(os.path.join(WINDOWS_PACKAGING, "slai-panel.iss"), "r",
+                  encoding="utf-8-sig") as f:
+            text = f.read()
+        setup = re.search(r"^\[Setup\]\n(.*?)^\[", text, re.S | re.M).group(1)
+        directives = {}
+        for line in setup.splitlines():
+            if "=" in line and not line.lstrip().startswith((";", "#")):
+                key, value = line.split("=", 1)
+                directives[key.strip().lower()] = value.strip()
+        self.assertEqual(directives.get("useprevioustasks"), "no")
+        tasks = re.search(r"^\[Tasks\]\n(.*?)^\[", text, re.S | re.M).group(1)
+        autostart = next(line for line in tasks.splitlines()
+                         if line.startswith('Name: "autostart"'))
+        self.assertIn("Flags: unchecked", autostart)
 
 
 if __name__ == "__main__":

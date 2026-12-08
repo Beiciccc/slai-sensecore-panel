@@ -333,6 +333,15 @@ class IndicatorTray:
         finally:
             self._building = False
         menu.show_all()
+        # Clear the middle-click target first. set_menu checks whether the current target
+        # belongs to the new menu by walking up from it; the old menu has no attach widget,
+        # so libayatana-appindicator ends up calling gtk_widget_get_parent(NULL) and logs a
+        # Gtk-CRITICAL on every rebuild (fatal under G_DEBUG=fatal-criticals). Setting the new
+        # target before set_menu fails the same way, so it is set afterwards.
+        try:
+            self._indicator.set_secondary_activate_target(None)
+        except AttributeError:
+            pass
         self._indicator.set_menu(menu)
         if default_widget is not None:
             try:

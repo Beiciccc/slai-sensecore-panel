@@ -16,6 +16,9 @@
 # shells read the bytes of a following Chinese character as part of the name.
 
 set -eu
+# With CDPATH exported, cd prints the folder it changed to, and SCRIPT_DIR="$(cd ...)" below
+# would capture that path twice.
+unset CDPATH
 
 APP_ID="slai-panel"
 APP_NAME="SLAI 算力面板"
@@ -96,6 +99,13 @@ exec_quote() {
     printf '"%s"' "$(printf '%s' "$1" | sed -e 's/[\\"`$]/\\&/g' -e 's/\\/\\\\/g' -e 's/%/%%/g')"
 }
 
+# Run a command from the home directory. Nothing is then picked up from the folder install.sh
+# was started in (such as the checkout), and a copy started here does not keep that folder as
+# its working directory, so the checkout can be deleted after installing.
+from_home() {
+    (cd "$HOME" 2>/dev/null || cd /; exec "$@")
+}
+
 # True if our launcher (not some other program of the same name) is installed.
 our_launcher() {
     [ -f "$LAUNCHER" ] && grep -q "SCPANEL_LAUNCHER=" "$LAUNCHER" 2>/dev/null
@@ -118,7 +128,7 @@ quit_running() {
     is_running "$state_dir" || return 1
     our_launcher || return 1
     say "正在让运行中的 ${APP_NAME} 退出…"
-    "$LAUNCHER" app "$@" --quit >/dev/null 2>&1 || true
+    from_home "$LAUNCHER" app "$@" --quit >/dev/null 2>&1 || true
     return 0
 }
 
@@ -126,8 +136,17 @@ refresh_caches() {
     if command -v update-desktop-database >/dev/null 2>&1; then
         update-desktop-database -q "$DESKTOP_DIR" >/dev/null 2>&1 || true
     fi
-    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
-        gtk-update-icon-cache -q -t "$ICON_ROOT" >/dev/null 2>&1 || true
+    if [ -d "$ICON_ROOT" ]; then
+        # A newer mtime on the theme folder makes running programs rescan it and marks any
+        # existing icon-theme.cache as out of date (this is what xdg-icon-resource does).
+        touch "$ICON_ROOT" 2>/dev/null || true
+        # Never create a cache: the user's hicolor folder has no index.theme, and GTK reads a
+        # current cache instead of the size folders, so icons other programs add later would
+        # not show up. A cache someone else made is brought up to date to include ours.
+        if [ -f "$ICON_ROOT/icon-theme.cache" ] \
+            && command -v gtk-update-icon-cache >/dev/null 2>&1; then
+            gtk-update-icon-cache -q -f -t "$ICON_ROOT" >/dev/null 2>&1 || true
+        fi
     fi
 }
 
@@ -181,18 +200,21 @@ if [ "$MODE" = "source" ]; then
 或从 Releases 下载预编译包，解压后运行里面的 install.sh"
 fi
 
-# An update must not replace files under a running copy: a PyInstaller build reads modules
-# from its own files on demand. The copy that was running is started again afterwards.
-WAS_RUNNING=0
-if quit_running "$PANEL_DATA"; then
-    WAS_RUNNING=1
-fi
-quit_running "$PANEL_DATA/demo" --demo || true
+# The source install runs as  python -c "$RUN_CODE" <program folder> <arguments>.  RUN_CODE
+# puts the program folder first on sys.path, drops '' (the current directory) and then runs
+# the package the way "python -m scpanel" does. Plain -m would put the current directory
+# first, so a checkout or a stray json.py in the folder the app is started from would be
+# imported instead of the installed copy. Filtering out '' (rather than replacing
+# sys.path[0]) is also right when PYTHONSAFEPATH has already left it out.
+RUN_CODE='import sys, runpy; sys.path[:] = [sys.argv.pop(1)] + [p for p in sys.path if p != ""]; runpy.run_module("scpanel", run_name="__main__", alter_sys=True)'
 
-mkdir -p "$APP_DIR" "$BIN_DIR" "$DESKTOP_DIR"
+mkdir -p "$APP_DIR"
 STAGE="$APP_DIR/.install.$$"
 cleanup() {
     rm -rf "$STAGE" "$LAUNCHER.tmp.$$" "$DESKTOP_FILE.tmp.$$"
+    # A first install that stopped early (say the trial run below failed) leaves no empty
+    # folder behind; rmdir leaves a folder that has files in it alone.
+    rmdir "$APP_DIR" 2>/dev/null || true
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -215,6 +237,34 @@ else
     ICON_SRC=""
 fi
 cp "$SCRIPT_PATH" "$STAGE/install.sh"
+
+# Try the new program while the installed one is still untouched and still running, so a
+# build that cannot run here (a C library that is too old for the binary, a missing
+# interpreter feature) ends the update before anything is stopped or replaced. The source
+# copy runs with -B so the trial leaves no __pycache__ behind in the files that get installed.
+if [ "$MODE" = "source" ]; then
+    if ! TRIAL="$( (unset PYTHONPATH PYTHONHOME
+            from_home "$PYTHON" -B -c "$RUN_CODE" "$STAGE/program" version) 2>&1)"; then
+        printf '%s\n' "$TRIAL" >&2
+        die "新版本用 ${PYTHON} 无法运行（见上面的输出），已有的安装没有改动"
+    fi
+else
+    if ! TRIAL="$(from_home "$STAGE/program/$APP_ID" version 2>&1)"; then
+        printf '%s\n' "$TRIAL" >&2
+        die "预编译版在这台机器上无法运行（见上面的输出；需要 x86_64 和 glibc 2.31 或更新），\
+已有的安装没有改动。可以改用源码安装：克隆仓库后运行 sh packaging/linux/install.sh"
+    fi
+fi
+
+# An update must not replace files under a running copy: a PyInstaller build reads modules
+# from its own files on demand. The copy that was running is started again afterwards.
+WAS_RUNNING=0
+if quit_running "$PANEL_DATA"; then
+    WAS_RUNNING=1
+fi
+quit_running "$PANEL_DATA/demo" --demo || true
+
+mkdir -p "$BIN_DIR" "$DESKTOP_DIR"
 rm -rf "$APP_DIR/lib" "$APP_DIR/bundle"
 mv "$STAGE/program" "$PROGRAM_DIR"
 mv -f "$STAGE/install.sh" "$APP_DIR/install.sh"
@@ -232,8 +282,9 @@ if [ "$MODE" = "binary" ]; then
     done
 fi
 
-# The launcher carries its own absolute path in SCPANEL_LAUNCHER, so the app can write it
-# into the login item (开机自动启动) instead of a path that changes between versions.
+# The launcher carries its own absolute path in SCPANEL_LAUNCHER. A source install writes
+# that path into the login item (开机自动启动); the prebuilt program writes its own path,
+# bundle/slai-panel, instead. Both paths stay the same across updates.
 {
     printf '#!/bin/sh\n'
     printf '# %s launcher, written by install.sh. Reinstalling replaces this file.\n' "$APP_ID"
@@ -241,12 +292,12 @@ fi
     printf 'export SCPANEL_LAUNCHER\n'
     printf '[ "$#" -gt 0 ] || set -- app\n'
     if [ "$MODE" = "source" ]; then
-        # Only our package on the path, and no PYTHONHOME from a conda or virtual environment
-        # that would break the system interpreter.
-        printf 'PYTHONPATH=%s\n' "$(sh_quote "$PROGRAM_DIR")"
-        printf 'export PYTHONPATH\n'
-        printf 'unset PYTHONHOME\n'
-        printf 'exec %s -m scpanel "$@"\n' "$(sh_quote "$PYTHON")"
+        # Only our package on the path: no PYTHONPATH or PYTHONHOME from a conda or virtual
+        # environment, which would break the system interpreter. RUN_CODE (above) takes the
+        # program folder as its first argument and ignores the current directory.
+        printf 'unset PYTHONPATH PYTHONHOME\n'
+        printf 'exec %s -c %s %s "$@"\n' "$(sh_quote "$PYTHON")" "$(sh_quote "$RUN_CODE")" \
+            "$(sh_quote "$PROGRAM_DIR")"
     else
         printf 'exec %s "$@"\n' "$(sh_quote "$PROGRAM_DIR/$APP_ID")"
     fi
@@ -293,17 +344,18 @@ else
 fi
 refresh_caches
 
-# A quick run catches a missing interpreter feature or, for the binary, a C library that is
-# too old for it, while the person installing is still looking.
-if ! VERSION_TEXT="$("$LAUNCHER" version 2>&1)"; then
+# The program itself was tried before anything was replaced; this run checks the launcher
+# written above. PYTHONDONTWRITEBYTECODE keeps the installed files exactly as copied.
+if ! VERSION_TEXT="$(from_home env PYTHONDONTWRITEBYTECODE=1 "$LAUNCHER" version 2>&1)"; then
     printf '%s\n' "$VERSION_TEXT" >&2
     die "文件已装好，但试运行 ${LAUNCHER} version 失败（见上面的输出）"
 fi
 
-# An existing login item may name the previous layout (say a binary install replaced by a
-# source one); writing it again through the new launcher keeps it pointing at this install.
+# An existing login item is left to the app: "refresh" keeps an item the user switched off,
+# keeps its --data-dir, and rewrites the item only if the program it names is gone (say a
+# binary install replaced by a source one). Writing it afresh here would undo both choices.
 if [ -f "$AUTOSTART_FILE" ]; then
-    "$LAUNCHER" app --autostart on >/dev/null 2>&1 || true
+    from_home "$LAUNCHER" app --autostart refresh >/dev/null 2>&1 || true
 fi
 
 if [ "$MODE" = "source" ]; then
@@ -356,9 +408,9 @@ esac
 
 if [ "$OPEN_AFTER" = 1 ] || [ "$WAS_RUNNING" = 1 ]; then
     if [ "$OPEN_AFTER" = 1 ]; then
-        nohup "$LAUNCHER" app </dev/null >/dev/null 2>&1 &
+        from_home nohup "$LAUNCHER" app </dev/null >/dev/null 2>&1 &
     else
-        nohup "$LAUNCHER" app --background </dev/null >/dev/null 2>&1 &
+        from_home nohup "$LAUNCHER" app --background </dev/null >/dev/null 2>&1 &
     fi
     say ""
     if [ "$OPEN_AFTER" = 1 ]; then

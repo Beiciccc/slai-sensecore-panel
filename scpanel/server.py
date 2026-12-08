@@ -11,6 +11,8 @@ import platform
 import secrets
 import socket
 import socketserver
+import struct
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -36,6 +38,8 @@ LAUNCH_CODE_TTL = 120
 MAX_LAUNCH_CODES = 32
 
 _WINDOWS = os.name == "nt"
+# Only Linux lists every socket with its owner in /proc/net/tcp (see peer_uid).
+_LINUX = sys.platform.startswith("linux")
 # Defined by the socket module only on Windows. The Windows headers define it as ~SO_REUSEADDR
 # with the Windows value of SO_REUSEADDR (4), which differs from Linux (2) and macOS (4).
 SO_EXCLUSIVEADDRUSE = getattr(socket, "SO_EXCLUSIVEADDRUSE", ~0x0004)
@@ -65,6 +69,11 @@ TIME_FIELDS = ("created", "started", "completed", "suspended", "updated")
 # separate secret that only allows GET requests.
 TOKEN_META = b'<meta name="scpanel-token" content="">'
 HTML_TAG = b'<html lang="zh-CN">'
+# Demo copies mark the page title (and tell the front end through the meta tag), so a demo
+# window can never be mistaken for the real one; the desktop app finds its window by title.
+DEMO_META = b'<meta name="scpanel-demo" content="">'
+DEMO_MARK = "（演示数据）"
+TITLE_TAG = "<title>SLAI 算力面板</title>".encode("utf-8")
 
 
 def _iso_utc(t):
@@ -178,7 +187,10 @@ class PanelApp:
     # One-time launch codes stand in for the token in links that other programs see. The
     # desktop app opens its window by starting a browser with the link on its command line,
     # and on Linux every user can read any process's command line in /proc. A code works
-    # once and only for a short while, so a copy read from there is worthless.
+    # once and only for a short while, so a copy read after the browser has used it is
+    # worthless. Before that, another user could race the browser to it; on Linux the
+    # handler therefore refuses a code from a connection that /proc/net/tcp shows belongs
+    # to another user (see peer_uid), and leaves the code for the browser.
 
     def issue_launch_code(self, ttl=LAUNCH_CODE_TTL):
         """Return a new code that opens the page like ``?t=<token>``: once, within ``ttl`` s."""
@@ -215,8 +227,55 @@ class PanelApp:
         return "http://127.0.0.1:%d/?c=%s" % (self.port, self.issue_launch_code())
 
 
+def _read_proc_net(name):
+    with open("/proc/net/" + name, "r", encoding="ascii", errors="replace") as f:
+        return f.read()
+
+
+def _proc_net_address(ip):
+    """An address the way /proc/net/tcp and tcp6 print it: each 32-bit word as hex, in host
+    byte order (so 127.0.0.1 is 0100007F on little-endian machines)."""
+    raw = socket.inet_pton(socket.AF_INET6 if ":" in ip else socket.AF_INET, ip)
+    return "".join("%08X" % struct.unpack("=I", raw[i:i + 4])[0] for i in range(0, len(raw), 4))
+
+
+def peer_uid(client_address, server_address, read=_read_proc_net):
+    """The uid that owns the client end of a connection to this server, or None if not found.
+
+    The client's socket is the row whose local end is the client's address and whose remote
+    end is the server's (the server's own accepted socket has the two the other way round).
+    A client may also connect from an IPv6 socket to the IPv4-mapped address, so tcp6 is
+    searched as well. ``read(name)`` returns the text of /proc/net/<name>."""
+    client_ip, client_port = client_address[:2]
+    server_ip, server_port = server_address[:2]
+    wanted = {
+        "tcp": ("%s:%04X" % (_proc_net_address(client_ip), client_port),
+                "%s:%04X" % (_proc_net_address(server_ip), server_port)),
+    }
+    if ":" not in client_ip and ":" not in server_ip:
+        wanted["tcp6"] = ("%s:%04X" % (_proc_net_address("::ffff:" + client_ip), client_port),
+                          "%s:%04X" % (_proc_net_address("::ffff:" + server_ip), server_port))
+    for name, (local, remote) in wanted.items():
+        try:
+            text = read(name)
+        except OSError:
+            continue  # for example no IPv6 support
+        for line in text.splitlines()[1:]:
+            f = line.split()
+            if len(f) > 7 and f[1].upper() == local and f[2].upper() == remote:
+                try:
+                    return int(f[7])
+                except ValueError:
+                    return None
+    return None
+
+
 class PanelHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
+    # Whether a launch code is only accepted from this user's own connections, and how
+    # /proc/net is read; tests replace both to run the check on any system.
+    check_peer_uid = _LINUX
+    read_proc_net = staticmethod(_read_proc_net)
     # On Windows SO_REUSEADDR lets a second socket bind a port that is already listening,
     # so a busy port would go unnoticed and another program could take ours over.
     # SO_EXCLUSIVEADDRUSE (set in server_bind) is the Windows way to own a port.
@@ -261,6 +320,25 @@ class Handler(BaseHTTPRequestHandler):
 
     def _header_ok(self):
         return self._match(self.headers.get(TOKEN_HEADER) or "")
+
+    def _from_other_user(self):
+        """True when the connection is known to come from another user's process (Linux).
+
+        A lookup that fails or finds nothing lets the request through: the check only
+        narrows a race on shared machines and must not lock out the browser."""
+        srv = self.server
+        getuid = getattr(os, "getuid", None)
+        if not getattr(srv, "check_peer_uid", False) or getuid is None:
+            return False
+        try:
+            uid = peer_uid(self.client_address, srv.server_address, srv.read_proc_net)
+        except (OSError, ValueError) as e:
+            log.debug("cannot look up the client's user: %s", e)
+            return False
+        if uid is None:
+            log.debug("no /proc/net entry for the client connection")
+            return False
+        return uid != getuid()
 
     def _cookie_name(self):
         return COOKIE_PREFIX + str(self.server.server_address[1])
@@ -371,6 +449,11 @@ class Handler(BaseHTTPRequestHandler):
         headers = {}
         t = (q.get("t") or [""])[0]
         c = (q.get("c") or [""])[0]
+        if c and self._from_other_user():
+            # Treated as no code at all, and not used up: the browser it was meant for can
+            # still open the page with it.
+            log.warning("launch code refused: the request comes from another user's process")
+            c = ""
         with_token = False
         # A used or expired launch code counts as no token at all.
         if (t and self._match(t)) or (c and self.app.redeem_launch_code(c)):
@@ -390,6 +473,10 @@ class Handler(BaseHTTPRequestHandler):
         if with_token:
             filled = '<meta name="scpanel-token" content="%s">' % html.escape(self.app.token, quote=True)
             body = body.replace(TOKEN_META, filled.encode("utf-8"), 1)
+        if self.app.demo:
+            body = body.replace(DEMO_META, b'<meta name="scpanel-demo" content="1">', 1)
+            body = body.replace(TITLE_TAG, TITLE_TAG.replace(b"</title>", DEMO_MARK.encode("utf-8")
+                                                             + b"</title>"), 1)
         # Paint the saved theme on the first frame instead of after /api/config returns.
         try:
             theme = (self.app.cfg_store.get().get("ui") or {}).get("theme")

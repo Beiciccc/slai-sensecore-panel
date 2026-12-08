@@ -29,9 +29,10 @@ class Backend:
         self.collector = None
         self.store = None
         self.generation = 0
-        # Kept across restarts together with the port and the cookie secret: an open panel
-        # window holds the token (and the cookie) and keeps working, reloads included, after
-        # "restart backend" when all of them stay the same.
+        # Kept across restarts together with the cookie secret while the port stays the same:
+        # an open panel window holds the token (and the cookie) and keeps working, reloads
+        # included, after "restart backend". When the restart lands on another port both are
+        # renewed (see start).
         self.token = secrets.token_urlsafe(24)
         self._cookie_secret = None
         self._last_port = 0
@@ -72,7 +73,16 @@ class Backend:
                 log.exception("cannot bind the local server")
                 self._release()
                 return self._failed("无法在本机启动网页服务：%s" % _reason(e))
-            app.port = httpd.server_address[1]
+            port = httpd.server_address[1]
+            if self._last_port and port != self._last_port:
+                # An open window can no longer reach the backend anyway: its origin, cookie
+                # and stored token belong to the old port. But it keeps sending the token
+                # there, so whoever binds that port next would receive it; the cookie secret
+                # works on any port of 127.0.0.1 under the new cookie name. Renew both.
+                log.info("backend moved from port %d to %d; renewing the token", self._last_port, port)
+                self.token = app.token = secrets.token_urlsafe(24)
+                self._cookie_secret = app.cookie_secret = secrets.token_urlsafe(24)
+            app.port = port
             self._last_port = app.port
             self.app, self.httpd = app, httpd
             self._thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.5},
@@ -131,10 +141,24 @@ class Backend:
             return self.start()
 
     def fail(self, message):
-        """Mark the backend failed (for example after its server thread died) and clean up."""
+        """Mark the backend failed and clean up."""
         with self._lock:
             self._release()
             self._failed(message)
+
+    def fail_if_dead(self, message):
+        """Mark the backend failed if its server thread has died; returns whether it did.
+
+        Decided under the lock, so it cannot mistake a backend that stop() or start() is
+        working on for a dead one: stop() sets the state to "stopped" before it lets go of
+        the lock, and start() starts the thread before it sets "ready". Seen under the lock,
+        "ready" without a live thread can only mean the thread really exited."""
+        with self._lock:
+            if self.state != "ready" or self.alive():
+                return False
+            self._release()
+            self._failed(message)
+            return True
 
     def alive(self):
         thread = self._thread

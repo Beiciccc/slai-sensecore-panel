@@ -6,6 +6,7 @@ import json
 import os
 import socket
 import stat
+import sys
 import tempfile
 import threading
 import unittest
@@ -278,6 +279,99 @@ class ServerTests(unittest.TestCase):
         resp, body = self.request("GET", "/?c=%s" % code)
         self.assert_page_with_token(resp, body)
 
+    def test_demo_page_is_marked(self):
+        # A demo copy marks its title (and tells the page so) from the first frame; the
+        # Windows tray tells a demo window from a real one by it.
+        resp, body = self.request("GET", "/", cookie=True)
+        text = body.decode()
+        self.assertIn('<meta name="scpanel-demo" content="1">', text)
+        self.assertIn("<title>SLAI 算力面板（演示数据）</title>", text)
+        real = PanelApp(self.cfg, self.store, self.collector, self.sco, None, data_dir=self.tmp.name)
+        httpd = make_server(real, 0)
+        real.port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", real.port, timeout=30)
+            conn.request("GET", "/?t=%s" % real.token)
+            resp = conn.getresponse()
+            text = resp.read().decode()
+            conn.close()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+        self.assertEqual(resp.status, 200)
+        self.assertIn('<meta name="scpanel-demo" content="">', text)
+        self.assertIn("<title>SLAI 算力面板</title>", text)
+        self.assertNotIn("（演示数据）", text)
+
+    # ---------------------------------------------- launch code and other users
+
+    def proc_table(self, uid, client_port, family="tcp"):
+        """A /proc/net/tcp (or tcp6) text with the client's socket owned by ``uid``, next to
+        the server's own accepted socket (ports the other way round, owned by us)."""
+        lo = server_mod._proc_net_address("127.0.0.1" if family == "tcp" else "::ffff:127.0.0.1")
+        head = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+        row = "%4d: %s:%04X %s:%04X 01 00000000:00000000 00:00000000 00000000 %5d        0 %d 1 0 20 4 30 10 -1\n"
+        return head + row % (0, lo, self.port, lo, client_port, os.getuid(), 111) + \
+            row % (1, lo, client_port, lo, self.port, uid, 222)
+
+    def get_index_from(self, path, table):
+        """GET ``path`` over a connection whose /proc entry ``table(client_port)`` describes."""
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        conn.connect()
+        tables = {}
+        client_port = conn.sock.getsockname()[1]
+        tables.update(table(client_port))
+
+        def read(name):
+            if name not in tables:
+                raise FileNotFoundError(name)
+            if isinstance(tables[name], Exception):
+                raise tables[name]
+            return tables[name]
+
+        self.httpd.check_peer_uid = True
+        self.httpd.read_proc_net = read
+        try:
+            conn.request("GET", path, headers={"Host": "127.0.0.1:%d" % self.port})
+            resp = conn.getresponse()
+            body = resp.read()
+        finally:
+            conn.close()
+            del self.httpd.check_peer_uid, self.httpd.read_proc_net
+        return resp, body
+
+    @unittest.skipUnless(hasattr(os, "getuid"), "user ids are a POSIX notion")
+    def test_launch_code_refused_from_another_user(self):
+        code = self.app.issue_launch_code()
+        other = os.getuid() + 1
+        for family in ("tcp", "tcp6"):
+            resp, body = self.get_index_from(
+                "/?c=%s" % code, lambda port: {family: self.proc_table(other, port, family)})
+            self.assert_page_without_token(resp, body, cookie=False)
+        # Not used up by those attempts: the user's own browser still gets in with it.
+        resp, body = self.get_index_from(
+            "/?c=%s" % code, lambda port: {"tcp": self.proc_table(os.getuid(), port)})
+        self.assert_page_with_token(resp, body)
+        resp, body = self.get_index_from(
+            "/?c=%s" % code, lambda port: {"tcp": self.proc_table(os.getuid(), port)})
+        self.assert_page_without_token(resp, body, cookie=False)  # and now it is used
+
+    @unittest.skipUnless(hasattr(os, "getuid"), "user ids are a POSIX notion")
+    def test_launch_code_when_the_owner_is_unknown(self):
+        # No /proc, an unreadable table or no matching row: the check steps aside.
+        for tables in (lambda port: {},
+                       lambda port: {"tcp": PermissionError(13, "denied")},
+                       lambda port: {"tcp": self.proc_table(os.getuid() + 1, port + 1)},
+                       lambda port: {"tcp": "garbage\n 0: x y\n"}):
+            code = self.app.issue_launch_code()
+            resp, body = self.get_index_from("/?c=%s" % code, tables)
+            self.assert_page_with_token(resp, body)
+
+    def test_peer_check_is_on_for_linux_only(self):
+        self.assertEqual(PanelHTTPServer.check_peer_uid, sys.platform.startswith("linux"))
+
     def test_index_carries_saved_theme(self):
         resp, body = self.request("GET", "/", cookie=True)
         self.assertIn('<html lang="zh-CN">', body.decode())
@@ -540,6 +634,39 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(resp.status, 404)
         resp, _ = self.request("GET", "/nope")
         self.assertEqual(resp.status, 404)
+
+
+class PeerUidTests(unittest.TestCase):
+    HEAD = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+
+    @unittest.skipUnless(sys.byteorder == "little", "/proc writes addresses in host byte order")
+    def test_address_format(self):
+        self.assertEqual(server_mod._proc_net_address("127.0.0.1"), "0100007F")
+        self.assertEqual(server_mod._proc_net_address("::ffff:127.0.0.1"),
+                         "0000000000000000FFFF00000100007F")
+
+    @unittest.skipUnless(sys.byteorder == "little", "/proc writes addresses in host byte order")
+    def test_finds_the_client_end(self):
+        tcp = self.HEAD + (
+            "   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 1 1\n"
+            "   1: 0100007F:1F90 0100007F:C350 01 00000000:00000000 00:00000000 00000000  1000        0 2 1\n"
+            "   2: 0100007F:C350 0100007F:1F90 01 00000000:00000000 00:00000000 00000000  1001        0 3 1\n"
+            "   3: 0200007F:C351 0100007F:1F90 01 00000000:00000000 00:00000000 00000000  1002        0 4 1\n")
+        tcp6 = self.HEAD + (
+            "   0: 0000000000000000FFFF00000100007F:C352 0000000000000000FFFF00000100007F:1F90 01 "
+            "00000000:00000000 00:00000000 00000000  1003        0 5 1\n")
+        read = {"tcp": tcp, "tcp6": tcp6}.__getitem__
+        server = ("127.0.0.1", 0x1F90)
+        self.assertEqual(server_mod.peer_uid(("127.0.0.1", 0xC350), server, read), 1001)
+        self.assertEqual(server_mod.peer_uid(("127.0.0.1", 0xC352), server, read), 1003)
+        # Same ports but another local address (127.0.0.2): not this connection.
+        self.assertIsNone(server_mod.peer_uid(("127.0.0.1", 0xC351), server, read))
+        self.assertIsNone(server_mod.peer_uid(("127.0.0.1", 0xC353), server, read))
+
+    def test_read_errors_mean_unknown(self):
+        def read(name):
+            raise FileNotFoundError(name)
+        self.assertIsNone(server_mod.peer_uid(("127.0.0.1", 50000), ("127.0.0.1", 8080), read))
 
 
 class LaunchCodeTests(unittest.TestCase):

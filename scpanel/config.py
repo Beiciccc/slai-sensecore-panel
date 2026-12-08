@@ -214,11 +214,41 @@ def _inside(path, root):
     return False
 
 
+# Folders an API-supplied sco_path may lie in on Windows. The profile folders can only be
+# written by the user, SYSTEM and administrators by default, and ordinary users cannot write
+# below Program Files; folders such as C:\Users\Public, C:\ProgramData or a new folder at a
+# drive root are open to every local account.
+_WINDOWS_SCO_ROOTS = ("USERPROFILE", "LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)",
+                      "ProgramW6432")
+
+
+def _under(path, root):
+    """True if ``path``, taken as it is (links not followed), is ``root`` or lies below it."""
+    p = os.path.normcase(path)
+    for r in {os.path.abspath(root), os.path.realpath(root)}:
+        r = os.path.normcase(r)
+        # A drive root (a broken variable) would let everything through.
+        if os.path.dirname(r) == r:
+            continue
+        try:
+            if os.path.commonpath([p, r]) == r:
+                return True
+        except ValueError:
+            pass  # different drives
+    return False
+
+
+def _windows_sco_roots():
+    return [os.environ[v] for v in _WINDOWS_SCO_ROOTS if os.environ.get(v)]
+
+
 def check_trusted_sco(path):
     """Raise ConfigError unless ``path`` looks like a sco binary only its owner can change.
 
     Applied when sco_path is changed through the HTTP API, so a leaked API token cannot
     point the panel at an arbitrary program. Editing config.json by hand is not limited.
+    On POSIX the owner and permissions of the file and its folder are checked; on Windows
+    the file must lie in the user's profile or in Program Files, outside the temp folders.
     """
     names = ("sco", "sco.exe") if _WINDOWS else ("sco",)
 
@@ -237,12 +267,20 @@ def check_trusted_sco(path):
     if not os.path.isfile(real) or not os.access(real, os.X_OK):
         fail("sco 路径不是可执行文件。")
     if _WINDOWS:
-        # File ACLs are not checked on Windows. The temporary folders are refused because
-        # any program running as the user drops files there.
+        # File ACLs are not read on Windows; the location stands in for them. The temporary
+        # folders lie inside the profile but are refused, because any program running as
+        # the user drops files there.
         for var in ("TEMP", "TMP"):
             root = os.environ.get(var)
             if root and (_inside(path, root) or _inside(real, root)):
                 fail("sco 路径在临时目录 %s 里，各种程序都会往那里放文件。" % root)
+        # Both the path as given and the file it leads to must lie in an allowed folder: a
+        # link in a shared folder could be repointed by another account.
+        roots = _windows_sco_roots()
+        given = os.path.abspath(path)
+        if not (any(_under(given, r) for r in roots) and any(_under(real, r) for r in roots)):
+            fail("sco 路径必须在你的用户目录（%USERPROFILE%、%LOCALAPPDATA%）或 "
+                 "Program Files 里，其他位置可能被本机其他账户放入文件。")
         return
     if os.name != "posix":
         return

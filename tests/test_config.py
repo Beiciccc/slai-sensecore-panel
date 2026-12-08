@@ -190,18 +190,29 @@ class TrustedScoTests(unittest.TestCase):
 
 
 class WindowsTrustedScoTests(unittest.TestCase):
-    """The Windows rules (run anywhere): sco.exe is accepted unless it is in a temp folder."""
+    """The Windows rules (run anywhere): sco.exe is accepted inside the user's profile or
+    Program Files, and refused in the temp folders and everywhere else."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         base = self.tmp.name
-        self.temp = os.path.join(base, "Temp")
-        self.tmp2 = os.path.join(base, "Tmp")
-        self.safe = os.path.join(base, "Programs", "sco", "bin")
-        for d in (self.temp, self.tmp2, self.safe):
+        self.profile = os.path.join(base, "Users", "me")
+        self.local = os.path.join(self.profile, "AppData", "Local")
+        self.temp = os.path.join(self.local, "Temp")
+        self.tmp2 = os.path.join(self.local, "Tmp")
+        self.safe = os.path.join(self.profile, ".sco", "bin")
+        self.program_files = os.path.join(base, "Program Files")
+        self.program_files_x86 = os.path.join(base, "Program Files (x86)")
+        self.public = os.path.join(base, "Users", "Public", "Documents")
+        self.program_data = os.path.join(base, "ProgramData", "x")
+        self.drive_dir = os.path.join(base, "tools")
+        for d in (self.temp, self.tmp2, self.safe, self.program_files, self.program_files_x86,
+                  self.public, self.program_data, self.drive_dir):
             os.makedirs(d)
-        patches = [mock.patch.object(config, "_WINDOWS", True),
-                   mock.patch.dict(os.environ, {"TEMP": self.temp, "TMP": self.tmp2})]
+        env = {"TEMP": self.temp, "TMP": self.tmp2, "USERPROFILE": self.profile,
+               "LOCALAPPDATA": self.local, "ProgramFiles": self.program_files,
+               "ProgramFiles(x86)": self.program_files_x86, "ProgramW6432": self.program_files}
+        patches = [mock.patch.object(config, "_WINDOWS", True), mock.patch.dict(os.environ, env)]
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
@@ -233,6 +244,43 @@ class WindowsTrustedScoTests(unittest.TestCase):
         check_trusted_sco(self.make(other, "SCO.EXE"))
         self.assertIn("文件名", self.rejected(self.make(self.safe, "sco.cmd")))
 
+    def test_accepts_profile_and_program_files(self):
+        downloads = os.path.join(self.profile, "Downloads")
+        programs = os.path.join(self.local, "Programs", "sco")
+        for d in (downloads, programs):
+            os.makedirs(d)
+        for where in (downloads, programs, self.program_files, self.program_files_x86):
+            check_trusted_sco(self.make(where))
+
+    def test_rejects_folders_other_accounts_can_write(self):
+        # Public, ProgramData, a new folder at a drive root: any local account can put a
+        # sco.exe there, so a leaked token must not be able to point the panel at it.
+        for where in (self.public, self.program_data, self.drive_dir):
+            msg = self.rejected(self.make(where))
+            self.assertIn("用户目录", msg)
+            self.assertIn("先退出面板", msg)
+
+    def test_rejects_links_out_of_or_into_allowed_folders(self):
+        outside = self.make(self.public)
+        inside = os.path.join(self.safe, "sco.exe")
+        try:
+            os.symlink(outside, inside)
+        except (OSError, NotImplementedError):
+            self.skipTest("cannot create symbolic links here")
+        self.assertIn("用户目录", self.rejected(inside))  # resolves into Public
+        real = self.make(self.program_files)
+        link = os.path.join(self.drive_dir, "sco.exe")
+        os.symlink(real, link)
+        self.assertIn("用户目录", self.rejected(link))  # the link itself can be repointed
+
+    def test_drive_root_variable_does_not_allow_everything(self):
+        root = os.path.abspath(os.sep)
+        with mock.patch.dict(os.environ, {"USERPROFILE": root, "LOCALAPPDATA": "",
+                                          "ProgramFiles": root}):
+            self.rejected(self.make(self.drive_dir))
+        with mock.patch.dict(os.environ, {v: "" for v in config._WINDOWS_SCO_ROOTS}):
+            self.rejected(self.make(self.safe))
+
     def test_rejects_temp_folders(self):
         for root in (self.temp, self.tmp2):
             nested = os.path.join(root, "x")
@@ -253,6 +301,7 @@ class WindowsTrustedScoTests(unittest.TestCase):
         self.assertIn("临时目录", self.rejected(link))
 
     def test_unset_temp_variables(self):
+        # Without the variables the temp folder is just a folder inside the profile.
         with mock.patch.dict(os.environ, {"TEMP": "", "TMP": ""}):
             check_trusted_sco(self.make(self.temp))
 

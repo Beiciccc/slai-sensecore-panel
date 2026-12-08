@@ -156,20 +156,50 @@ def _popen_options():
     return opts
 
 
-def _reap(proc, name):
+class BrowserProcesses:
+    """Browser processes this copy started for its own window profile, while they run.
+
+    Chromium's top-level windows belong to the browser's main process. Started with a
+    profile of its own, the process Popen returns is that main process; a later start with
+    the same profile hands its URL over to it and exits. So a window owned by one of these
+    PIDs is one of this copy's panel windows, and no other window (an ordinary browser
+    window, or another copy's panel such as a demo copy) is ever raised in its place."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._pids = set()
+
+    def add(self, pid):
+        with self._lock:
+            self._pids.add(pid)
+
+    def discard(self, pid):
+        with self._lock:
+            self._pids.discard(pid)
+
+    def pids(self):
+        with self._lock:
+            return frozenset(self._pids)
+
+
+def _reap(proc, name, owned=None):
     # Wait in the background so the child does not linger as a zombie; an early error
     # exit usually means the browser refused the profile directory.
-    code = proc.wait()
+    try:
+        code = proc.wait()
+    finally:
+        if owned is not None:
+            owned.discard(proc.pid)
     if code:
         log.warning("%s exited with status %s", name, code)
 
 
-def _focus_window(title):
+def _focus_window(title, pids):
     """Bring an open panel window to the front (Windows only; elsewhere nothing is found)."""
     if os.name != "nt":
         return False
     from . import win32
-    return win32.focus_window(title)
+    return win32.focus_window(title, pids)
 
 
 def _allow_foreground():
@@ -185,15 +215,21 @@ def _allow_foreground():
 
 
 def open_app_window(url, profile_dir, focus_existing=True, find=None, popen=subprocess.Popen,
-                    fallback=webbrowser.open, focus=_focus_window):
+                    fallback=webbrowser.open, focus=_focus_window, title=None, owned=None):
     """Show the panel. Returns how: "focused", the browser name, or "default-browser".
 
     ``focus_existing`` is false when an open window would be stale (the backend moved to
-    another port), so a new window is opened instead of raising the old one."""
-    if focus_existing:
-        from .core import APP_NAME
+    another port), so a new window is opened instead of raising the old one. Only windows
+    of the browser processes in ``owned`` (a BrowserProcesses, which records the browser
+    started here) whose title is exactly ``title`` are raised; without any, a new window
+    is opened."""
+    pids = owned.pids() if owned is not None else frozenset()
+    if focus_existing and pids:
+        if title is None:
+            from .core import APP_NAME
+            title = APP_NAME
         try:
-            if focus(APP_NAME):
+            if focus(title, pids):
                 return "focused"
         except Exception:
             log.exception("could not look for an open panel window")
@@ -210,7 +246,9 @@ def open_app_window(url, profile_dir, focus_existing=True, find=None, popen=subp
         except (OSError, ValueError) as e:
             log.warning("could not start %s (%s); using the default browser", browser.name, e)
         else:
-            threading.Thread(target=_reap, args=(proc, browser.name), name="browser-wait",
+            if owned is not None:
+                owned.add(proc.pid)
+            threading.Thread(target=_reap, args=(proc, browser.name, owned), name="browser-wait",
                              daemon=True).start()
             log.info("panel window opened with %s", browser.name)
             return browser.name
