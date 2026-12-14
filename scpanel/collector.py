@@ -7,8 +7,9 @@ import threading
 import time
 
 from . import config as config_mod
+from . import gpu as gpu_mod
 from . import metrics, model
-from .sco import ScoError
+from .sco import UNSUPPORTED_TTY, ScoError, tty_supported
 
 log = logging.getLogger("scpanel.collector")
 
@@ -80,6 +81,10 @@ class Collector:
         self._ctx = None
         self.stats = {"cycles": 0, "cycle_ms": None, "last_cycle_at": None, "described": 0,
                       "deleted": 0, "describe_failed": 0, "vanished_pending": 0}
+        # GPU figures of my running nodes, sampled in rounds on a thread of its own so a slow
+        # round never holds up the regular collection.
+        self.gpu = gpu_mod.GpuSampler(cfg_store, store, sco, clock=clock, emit=self._emit,
+                                      on_round=self.rebuild_snapshot)
         self._reset_state()
 
     def _reset_state(self):
@@ -113,16 +118,19 @@ class Collector:
         if self._thread is None:
             self._thread = threading.Thread(target=self._loop, name="collector", daemon=True)
             self._thread.start()
+            self.gpu.start()
 
     def stop(self):
         """Stop collecting: kill running sco calls, drop queued ones, return quickly."""
         self._stop.set()
         self._wake.set()
+        self.gpu.stop(join=False)
         kill_all = getattr(self.sco, "kill_all", None)
         if kill_all is not None:
             kill_all()
         if self._thread is not None:
             self._thread.join(timeout=2)
+        self.gpu.stop()
         self._pool.shutdown(wait=False, cancel_futures=True)
 
     def wake(self):
@@ -146,17 +154,43 @@ class Collector:
             snap = self._assemble(cfg, now, *self._gather(cfg, now))
         return snap
 
+    def rebuild_snapshot(self):
+        """Assemble the snapshot again without calling sco (after a GPU round finished).
+
+        Skipped while a collection round runs: that round ends with a fresh snapshot anyway."""
+        if self._snapshot is None or not self._cycle_lock.acquire(blocking=False):
+            return
+        try:
+            cfg = self.cfg_store.get()
+            now = self.clock()
+            snap = self._assemble(cfg, now, *self._gather(cfg, now))
+            with self._lock:
+                self._snapshot = snap
+        finally:
+            self._cycle_lock.release()
+
     # --------------------------------------------------------------- cycle
 
     def _check_context(self, cfg):
         ctx = (cfg["workspace"], cfg["user_name"])
         if self._ctx == ctx:
             return
+        if self._ctx is not None:
+            # First, so a GPU round of the old account that is still running drops its results
+            # instead of saving them after the tables below were cleared.
+            self.gpu.reset(forget_saved=True)
         stored_ws = self.store.kv_get("workspace")
+        stored_user = self.store.kv_get("user_name")
         if stored_ws is not None and stored_ws != cfg["workspace"]:
             log.info("workspace changed; clearing cached jobs")
             self.store.reset_workspace_data()
+        elif stored_user is not None and stored_user != cfg["user_name"]:
+            # The GPU figures are those of the previous account's nodes (also when the
+            # account was changed while the panel was not running).
+            log.info("account changed; clearing GPU samples")
+            self.store.reset_gpu_data()
         self.store.kv_set("workspace", cfg["workspace"])
+        self.store.kv_set("user_name", cfg["user_name"])
         if self._ctx is not None and self._ctx[0] != ctx[0]:
             with self._lock:
                 self._reset_state()
@@ -181,9 +215,11 @@ class Collector:
                     self.store.add_history(metrics.history_point(
                         jobs, cfg["user_name"], now, afs["used_bytes"] if afs else None))
                     self._detect_events(cfg, now, jobs, afs)
+                    self.gpu.update_jobs(cfg, active, now)
                 if now - self._last_prune >= PRUNE_EVERY:
                     self._last_prune = now
-                    self.store.prune(now - cfg["retention_days"] * DAY)
+                    self.store.prune(now - cfg["retention_days"] * DAY,
+                                     detail_cutoff=now - gpu_mod.DETAIL_RETENTION)
             self.stats["cycles"] += 1
             self.stats["cycle_ms"] = int((time.time() - t0) * 1000)
             self.stats["last_cycle_at"] = now
@@ -721,6 +757,7 @@ class Collector:
                 and now - self._idle_since >= n["reserved_idle_minutes"] * 60):
             out.append({"kind": "reserved_idle", "level": "warn", "title": "标准卡空着",
                         "body": "已 %d 分钟没有标准资源任务在跑" % int((now - self._idle_since) / 60)})
+        out.extend(self.gpu.idle_alerts(cfg))
         return out
 
     def _assemble(self, cfg, now, active, window, jobs, afs):
@@ -745,6 +782,8 @@ class Collector:
             "users": metrics.user_rows(jobs, me, now, cfg["show_other_users"]),
             "cci_apps": apps,
             "afs": afs,
+            "node_mix": metrics.node_composition(active, me, self.gpu.models_by_job()),
+            "gpu": self.gpu.status(cfg, now),
             "alerts": self._alerts(cfg, now, jobs, afs),
             "events": self.store.recent_events(SNAPSHOT_EVENTS),
             "collector": dict(self.stats),
@@ -763,6 +802,16 @@ def doctor_checks(cfg, sco, data_dir=None):
             item["warn"] = True
         checks.append(item)
 
+    def add_gpu():
+        g = cfg["gpu"]
+        if not tty_supported():
+            add("显卡采样", False, "%s；节点构成照常显示" % UNSUPPORTED_TTY, warn=True)
+        elif not g["enabled"]:
+            add("显卡采样", True, "已在设置里关闭；节点构成照常显示")
+        else:
+            add("显卡采样", True, "每 %d 秒对你自己的在跑节点执行一次只读 exec（nvidia-smi 查询），"
+                "每轮最多 %d 个节点、同时 %d 个" % (g["interval_seconds"], g["max_nodes"], g["concurrency"]))
+
     sco.configure(cfg["sco_path"], cfg["profile"])
     demo = getattr(sco, "is_demo", False)
     exe = None if demo else sco.executable()
@@ -772,6 +821,8 @@ def doctor_checks(cfg, sco, data_dir=None):
         add("找到 sco", True, exe)
     else:
         add("找到 sco", False, "没有找到 sco。请先安装并配置商汤大装置命令行工具，或在设置里填写 sco 路径。")
+        if not tty_supported():
+            add_gpu()  # installing sco would not make sampling work here
         return checks
 
     try:
@@ -827,6 +878,8 @@ def doctor_checks(cfg, sco, data_dir=None):
                 add("AFS 可读", False, "没有查到目录配额", warn=True)
         except ScoError as e:
             add("AFS 可读", False, "%s：%s" % (e.kind, e.message), warn=True)
+
+    add_gpu()
 
     if data_dir:
         ok = os.path.isdir(data_dir) and os.access(data_dir, os.W_OK)

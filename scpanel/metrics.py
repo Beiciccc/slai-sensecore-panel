@@ -5,7 +5,7 @@ Every function takes ``now`` explicitly and has no side effects.
 
 import math
 
-from .model import ACTIVE_PHASES, end_time
+from .model import ACTIVE_PHASES, end_time, job_key, node_gpu_pairs
 
 HIST_EDGES = (0, 5, 15, 30, 60, 120, 240, 480)
 QUOTAS = ("SPOT", "RESERVED")
@@ -282,6 +282,99 @@ def recent_finished(jobs, now, hours, limit=300):
     done = [j for j in jobs if ended_since(j, since)]
     done.sort(key=lambda j: end_time(j) or 0, reverse=True)
     return done[:limit]
+
+
+# Worker sizes always listed in a node composition, even when nobody uses them right now.
+NODE_SIZES = (1, 2, 4, 8)
+
+
+def _mix(entries):
+    """``entries``: [(job, gpus per worker, workers)] -> nodes, GPUs and jobs by worker size."""
+    by, jobs = {}, set()
+    for job, g, n in entries:
+        b = by.setdefault(g, {"gpus": g, "nodes": 0, "gpu_total": 0, "jobs": set(), "models": {}})
+        b["nodes"] += n
+        b["gpu_total"] += g * n
+        b["jobs"].add(job_key(job))
+        jobs.add(job_key(job))
+        model = job.get("_model")
+        if model:
+            b["models"][model] = b["models"].get(model, 0) + n
+    for g in NODE_SIZES:
+        by.setdefault(g, {"gpus": g, "nodes": 0, "gpu_total": 0, "jobs": set(), "models": {}})
+    rows = []
+    for g in sorted(by):
+        b = by[g]
+        rows.append({"gpus": g, "nodes": b["nodes"], "gpu_total": b["gpu_total"], "jobs": len(b["jobs"]),
+                     "standard": g in NODE_SIZES,
+                     "models": [{"name": k, "nodes": v} for k, v in
+                                sorted(b["models"].items(), key=lambda kv: (-kv[1], kv[0]))]})
+    other = [r for r in rows if not r["standard"]]
+    return {
+        "nodes": sum(r["nodes"] for r in rows),
+        "gpus": sum(r["gpu_total"] for r in rows),
+        "jobs": len(jobs),
+        "by_gpus": rows,
+        "other": {"nodes": sum(r["nodes"] for r in other), "gpus": sum(r["gpu_total"] for r in other)},
+    }
+
+
+def _small_mix(entries):
+    m = _mix(entries)
+    return {"nodes": m["nodes"], "gpus": m["gpus"], "jobs": m["jobs"], "by_gpus": m["by_gpus"]}
+
+
+def node_composition(jobs, me, models=None):
+    """My running nodes and my queued requests grouped by GPUs per worker.
+
+    ``models`` maps a job key to the GPU model nvidia-smi reported for it; jobs without a
+    sample show their spec description instead. Running nodes are also split by quota type
+    and by cluster.
+    """
+    models = models or {}
+    mine = [j for j in jobs if me and j.get("user") == me]
+
+    def entries(phase):
+        out = []
+        for j in mine:
+            if j.get("phase") != phase:
+                continue
+            key = job_key(j)
+            named = dict(j)
+            named["_model"] = models.get(key) or j.get("spec_desc") or ""
+            named["_model_src"] = "nvidia-smi" if models.get(key) else "spec"
+            for g, n in node_gpu_pairs(j):
+                out.append((named, g, n))
+        return out
+
+    run = entries("running")
+    running = _mix(run)
+    running["by_quota"] = {q: _small_mix([e for e in run if e[0].get("quota") == q]) for q in QUOTAS}
+    clusters = {}
+    for e in run:
+        clusters.setdefault(e[0].get("cluster") or "", []).append(e)
+    rows = []
+    for name, es in clusters.items():
+        row = _small_mix(es)
+        row.update(name=name, display_name=next((e[0].get("cluster_display") for e in es
+                                                 if e[0].get("cluster_display")), "") or "",
+                   kind=cluster_kind(name),
+                   by_quota={q: _small_mix([e for e in es if e[0].get("quota") == q]) for q in QUOTAS})
+        rows.append(row)
+    rows.sort(key=lambda r: (r["kind"] != "computing", -r["gpus"], r["name"]))
+    running["by_cluster"] = rows
+    src = {}
+    for job, g, n in run:
+        if job["_model"]:
+            k = (job["_model"], job["_model_src"])
+            cur = src.setdefault(k, {"name": job["_model"], "source": job["_model_src"], "nodes": 0, "gpus": 0})
+            cur["nodes"] += n
+            cur["gpus"] += g * n
+    running["models"] = sorted(src.values(), key=lambda m: (-m["gpus"], m["name"]))
+    queued = _mix(entries("queued"))
+    queued["by_quota"] = {q: _small_mix([e for e in entries("queued") if e[0].get("quota") == q])
+                          for q in QUOTAS}
+    return {"me": bool(me), "running": running, "queued": queued}
 
 
 def history_point(jobs, me, now, afs_used=None):

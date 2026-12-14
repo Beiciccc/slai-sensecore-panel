@@ -6,17 +6,17 @@
 
 ```
  sco（官方命令行，凭据由它自己读取）
-   ^  只读白名单
+   ^  只读白名单；exec 只经过 Sco.gpu_query（伪终端，常量命令）
    |
  sco.py ── 调用、错误分类、分页、表格解析
    ^
    |  原始记录 ──> model.normalize_job（白名单取字段，丢弃脚本/环境变量/挂载）
    |
  collector.py ── 后台线程，每 poll_seconds 一轮 ──> store.py（SQLite）
-   |                                              |
-   |  metrics.py（纯函数：汇总、集群、成员、排队统计）  |
+   |    gpu.py ── 另一个线程，每 gpu.interval_seconds 一轮 ──┤
+   |  metrics.py（纯函数：汇总、集群、成员、排队统计、节点构成）|
    v                                              v
- 快照（内存缓存）                     历史样本、事件、AFS 样本
+ 快照（内存缓存）                     历史样本、事件、AFS 样本、显卡样本
    |
  server.py ── 127.0.0.1，Host 校验，令牌，一次性启动码
    |
@@ -39,14 +39,15 @@ Windows 和 Linux 应用是 `scpanel/desktop/` 下的 Python 外壳（`python3 -
 | `scpanel/runtime.py` | 命令行和桌面外壳共用的组装：日志（0600 的轮转文件）和 `build()`（配置、数据库、sco、通知器、采集器） |
 | `scpanel/paths.py` | 数据目录、配置、数据库、日志文件的位置；桌面外壳的锁文件、状态文件和窗口配置目录 |
 | `scpanel/config.py` | 默认配置、逐项校验、原子写入（0600）、线程安全的 `ConfigStore`（保存前读回运行中的手动修改） |
-| `scpanel/sco.py` | 只读白名单、子进程执行、错误分类、分页与去重、JSON 和表格输出解析 |
-| `scpanel/model.py` | 任务规范化（字段白名单）、阶段判定、AFS 卷识别 |
-| `scpanel/metrics.py` | 纯函数：全空间/我的汇总、集群行、成员行、排队统计、GPU 时、历史样本与降采样、AFS 增速 |
-| `scpanel/store.py` | SQLite（WAL）：任务、历史样本、事件、AFS 样本、键值状态 |
+| `scpanel/sco.py` | 只读白名单、子进程执行、错误分类、分页与去重、JSON 和表格输出解析；显卡查询的专用 exec（伪终端、常量命令、标记解析） |
+| `scpanel/gpu.py` | nvidia-smi 输出解析、显卡采样的轮转调度（`GpuSampler`）、低利用率判断、汇总和趋势 |
+| `scpanel/model.py` | 任务规范化（字段白名单，含每个 worker 的卡数）、阶段判定、AFS 卷识别 |
+| `scpanel/metrics.py` | 纯函数：全空间/我的汇总、集群行、成员行、排队统计、GPU 时、我的节点构成、历史样本与降采样、AFS 增速 |
+| `scpanel/store.py` | SQLite（WAL）：任务、历史样本、事件、AFS 样本、显卡趋势和按节点的显卡明细、键值状态 |
 | `scpanel/collector.py` | 后台采集线程、增量同步、回填、事件与告警、快照拼装、环境自检 |
 | `scpanel/notify.py` | 系统通知（macOS `osascript`，Linux `notify-send`，Windows 用 PowerShell 弹出 Toast） |
 | `scpanel/server.py` | HTTP 服务、访问控制、一次性启动码、接口、导出 |
-| `scpanel/demo.py` | 演示模式：模拟工作空间，输出与真实 sco 同格式的文本 |
+| `scpanel/demo.py` | 演示模式：模拟工作空间，输出与真实 sco 同格式的文本（包括 exec 里 nvidia-smi 的输出） |
 | `scpanel/web/` | `index.html`、`app.js`（页面逻辑）、`charts.js`（手写 SVG 图表）、`style.css`、`favicon.svg`（内嵌 128 px 的学院标识） |
 | `scpanel/desktop/__init__.py`、`core.py` | `app` 子命令入口；`Shell` 控制器：状态文案、菜单模型、无托盘模式、启动与退出、单实例交接、自检 |
 | `scpanel/desktop/backend.py` | 进程内后端：在线程里运行 HTTP 服务和采集器，可以停止和重启 |
@@ -81,8 +82,12 @@ Windows 和 Linux 应用是 `scpanel/desktop/` 下的 Python 外壳（`python3 -
 3. **补终态**：库里标为活跃、但这一轮活跃列表和新任务列表里都已不活跃的任务，逐个 `describe` 拿最终状态（见下文）。
 4. **识别 AFS 卷**（需要时）。
 5. **回填**（需要时，后台线程）。
-6. **生成快照**：从内存里的活跃任务和库里时间窗口内的任务算出各项数字；活跃任务这一源成功时写一条历史样本并检测事件。
-7. 每小时清理一次超过 `retention_days` 的数据。
+6. **生成快照**：从内存里的活跃任务和库里时间窗口内的任务算出各项数字；活跃任务这一源成功时写一条历史样本、检测事件，
+   并把我的在跑任务交给显卡采样器（见下文“显卡采样”）。快照里另有我的节点构成（`node_mix`）和采样器的状态（`gpu`）。
+7. 每小时清理一次超过 `retention_days` 的数据；按节点的显卡明细只留 6 小时。
+
+一轮采集从不执行 exec。显卡采样在自己的线程里按自己的间隔进行，一轮结束后不调用 sco，只用内存里的数据重新拼一份快照，
+这时采集线程正好在跑一轮的话就跳过（那一轮结束时本来就会生成新快照）。
 
 ## 增量同步
 
@@ -110,9 +115,90 @@ Windows 和 Linux 应用是 `scpanel/desktop/` 下的 Python 外壳（`python3 -
   遇到 `received message larger than max`（单页超过 4 MB）时把每页条数减半重试，并换算页码保持偏移不变，最少 25 条。
 - **写库规则**：同一次运行只在新记录的 `update_time` 不早于库里的时才覆盖，避免旧数据覆盖新数据。
   任务名在任务删除后可以重新使用，所以按名字加 `uid` 区分运行，“近期结束”里可能出现两条同名记录。
-- **换工作空间**：清空 `jobs`、`history`、`afs_samples` 和 `ws:*` 状态（包括水位和覆盖起点），事件保留。
+- **换工作空间**：清空 `jobs`、`history`、`afs_samples`、`gpu_history`、`gpu_nodes` 和 `ws:*` 状态（包括水位和覆盖起点），事件保留。
+- **换账号**（工作空间不变）：只清空 `gpu_history`、`gpu_nodes` 和上一轮显卡采样的统计。账号名记在 `kv` 的 `user_name` 里，
+  面板没运行时改了账号，下次启动也会清。
 
 快照里的“近期结束”来自库里最近 `max(24, history_hours)` 小时内创建、开跑或结束的非活跃任务。
+
+## 显卡采样
+
+`gpu.GpuSampler` 读我的在跑节点上每张卡的利用率、显存、温度和功耗。平台没有监控接口（`sco acp jobs` 只有 copy、create、delete、describe、
+exec、get-workers、list、start、stop、stream-logs），所以用只读的 exec 在容器里运行 nvidia-smi。
+
+**一轮做什么**
+
+1. 候选是我的任务（账号名相同）里阶段为 `running`、并且有显卡（或 MIG）的任务的 Running worker；纯 CPU 任务不列 worker 也不 exec，
+   `get-workers` 的 RESOURCE 列写着“加速芯片:0”的 worker（多角色任务里的 CPU 角色）也跳过。worker 名用 `get-workers` 取，
+   按“任务名 + uid”（一次运行）缓存：全部 Running 的列表一直用到这次运行结束或换了一次运行；还有 worker 没 Running、一个 Running 的都没有、
+   或者列取失败时，下一轮再取（中间的“立即采样”不重取）；exec 报 `not_found` 时也是下一轮再取。重取到的列表里没有的 worker
+   （被替换、改名或缩容）连同它上次的结果一起丢掉。只对要采的任务取，一轮里 `get-workers` 的次数不超过 `gpu.max_nodes`，
+   次数用完时剩下的任务记为 `skipped`，下一轮先取。要取的任务按轮转顺序选，选到 `gpu.max_nodes` 个名额占满为止：
+   取过的任务按上次 Running 的 worker 数占位（至少 1 个），没取过的按规格上的节点数占位。选好的一批一起取：一轮的第一次调用单独进行，
+   报认证失败或请求过于频繁时本轮只调用这一次；其余的同时最多 2 个，给数据采集留出普通 sco 调用 3 个名额里的 1 个。
+   取回来的 Running worker 比占的位少时（有 worker 还没 Running，或者列取失败），按实际结果重算剩下的名额，再取下一批。
+2. 按上次尝试的时间排序，从没采过的在前，取前 `gpu.max_nodes`（默认 64）个节点；同一个任务里也是上次尝试最早的 worker 在前。
+   每轮都要重取列表的任务（有 worker 不是 Running）按它的 Running worker 里最早的一次尝试排队，而不是按上次取列表的时间，
+   所以这一轮没轮到的 worker 下一轮照样排在前面。
+   没轮到的记为 `skipped`，它们的上次尝试时间最早，下一轮先采。
+   失败的尝试也算一次尝试，所以失败的节点不会一直挤在前面。
+3. 线程池同时跑 `gpu.concurrency`（默认 3，最多 6）个查询；`Sco` 另有一个 6 个名额的信号量只给 exec 用，exec 不占普通 sco 调用的 3 个名额。
+   单个节点超过 `gpu.timeout_seconds`（默认 45 秒）就结束那个会话，记为超时。`get-workers` 或 exec 报认证失败、请求过于频繁或找不到 sco 时，
+   换一个节点也会一样失败，所以本轮剩下的调用都不再做，记为 `skipped`，`round.aborted` 写明原因。
+4. 结果合并进内存里的节点表：成功的替换数字；失败的保留上次成功的数字，只更新错误类型和时间。
+5. 写库：这一轮采到的节点明细（`gpu_nodes`）、所有新鲜样本的平均值（`gpu_history`，一轮一点）、上一轮的统计（`kv` 的 `ws:gpu_round`）。
+
+**什么时候采**
+
+- 采样线程每 10 秒醒一次：知道了我的在跑任务（第一轮采集之后）、并且距上一轮开始已超过 `gpu.interval_seconds`（默认 300 秒，最少 120 秒），
+  才开始一轮。上一轮的实际用时超过半个间隔时，还要等它结束满半个间隔，所以长轮之后不会一轮接一轮地 exec。
+  实际用时按 `time.monotonic()` 计，不含电脑睡眠的时间：一轮中途睡眠、醒来时墙钟上已过了很久的，不再额外等待。
+  `gpu.next_round_at` 按同一规则给出。
+- 一轮开始时在 `kv` 的 `ws:gpu_round_at` 里写下开始时间、进程号和本机标识（主机名的 SHA-256 前 16 位，只用来判断是不是同一台电脑），
+  结束时把这一轮的统计写进 `ws:gpu_round`。
+  同一个数据目录下的另一份面板（例如桌面应用旁边的 `top`）看到别人刚采过，就从库里读那一轮的结果，等下一个间隔再说，不重复 exec。
+  `ws:gpu_round_at` 比 `ws:gpu_round` 里的开始时间新，说明那一轮还没结束：这时不管间隔到没到都不开新一轮，“立即采样”也返回“正在采样”，
+  `gpu.elsewhere` 为真，页面写明是另一份面板在采样。所以一轮比间隔长时也不会有两份面板同时 exec。
+  一轮进行中，每次 `get-workers` 之后、每个节点开始和结束时都会刷新这个标记里的时间。面板退出时如果一轮还没写完，会撤回自己的标记；
+  进程被强行结束、崩溃或断电、来不及撤回的，另一份面板（或重启后的这一份）看到写标记的进程已经不在了，就不再等它，并替它撤回标记。
+  进程还在、但标记超过“单步最长时间 + 60 秒”没有刷新的（单步是一次 exec 或一次 `get-workers`，默认约 3 分钟），也不再等。
+  重启后也从库里读回最近的样本，不会一启动就采一轮。
+- “立即采样”（`POST /api/gpu/sample`）至少隔 60 秒；一轮正在进行时不另起一轮。
+- 设置里关掉、没有工作空间或账号名、或者这台电脑没有伪终端时不采；`gpu.reason` 给出原因。换工作空间或账号时清空采样器的状态；
+  换账号（包括面板没运行时改的）还会清掉库里的 `gpu_history`、`gpu_nodes` 和上一轮的统计，它们是上一个账号的节点。
+  切换时正在进行的那一轮不再采剩下的节点，结果整个丢掉，不写趋势点也不写上一轮的统计，取到的 worker 列表也不留下。
+
+**exec 怎么跑**
+
+- `Sco.gpu_query(工作空间, 任务名, worker 名)` 是唯一能启动 `acp jobs exec` 的地方，见“安全模型”。
+- exec 需要终端。macOS 和 Linux 上用 `os.forkpty()`（与标准库 `pty.fork()` 相同）在伪终端里启动 sco，子进程只设置终端大小（240 列）然后 `execve`。
+  先等 6 秒让 sco 连上、容器里的 shell 起来（实测一个节点的整个 exec 约 12 秒：登录约 6 秒，读数约 3 秒，再加查进程和退出），
+  再写入常量命令行 `sco.GPU_QUERY_SCRIPT`，读到结束标记后写 `exit`，最多再等 3 秒。
+  容器里卡住的查询靠命令行里的 `timeout`（读数 3 秒、进程列表 5 秒）和行末的 `exit` 结束。超时的时候先写 Ctrl-C 和 `exit`，再等 1 秒，
+  然后结束本地的 sco；这一步只是尽力而为：sco 没有把本地终端设成 raw 模式时，Ctrl-C 只会结束本地的 sco，到不了容器。
+  容器里没有 `timeout` 时，卡住的 nvidia-smi 会不会随会话断开而结束，取决于平台。
+  会话结束时关闭终端、对 sco 的进程组发 SIGKILL 并回收。`Sco.kill_all`（面板退出）也会结束所有还在跑的 exec 会话。
+  Windows 上没有伪终端，`tty_supported()` 为假，暂不支持显卡采样；页面、`doctor`（找不到 sco 时也会列出这一项）和快照里的 `gpu.reason` 都会注明，节点构成照常显示。
+- 常量命令以一个空格和 `unset HISTFILE` 开头：设置了 `HISTCONTROL=ignorespace` 的 shell 不记录以空格开头的行，没有 `HISTFILE` 的交互式
+  bash、zsh 退出时也不写历史文件，所以采样不会往容器用户的 `~/.bash_history` 里加东西，也不会挤掉用户自己的历史。
+  一个例外：zsh 开了 `INC_APPEND_HISTORY` 或 `SHARE_HISTORY`、又没开 `HIST_IGNORE_SPACE` 时，一行输入完就写进历史文件，
+  比 `unset HISTFILE` 执行得还早，所以每次采样会在历史文件里记下这一行。这在输入的命令里改不了；oh-my-zsh 默认开着 `HIST_IGNORE_SPACE`，不受影响。
+  接着先打印一个空行再打印开始标记：sco 登录比 6 秒慢时，命令行会在 shell 起来之前就写进去，dash、busybox sh 这类没有行编辑的 shell
+  会把提示符和第一行输出印在同一行，先换一行能让标记总在行首。容器里有 nvidia-smi 时，在 3 秒内用 `timeout 3 nvidia-smi ... -lms 500`
+  读约 6 次（没有 `timeout` 时循环 4 次、每次隔 1 秒），再用 `timeout 5` 查一次进程列表（没有 `timeout` 时直接查），最后打印结束标记并 `exit`，
+  shell 打印完就自己退出，不依赖本地还在；没有 nvidia-smi 时打印一个专门的标记。标记在命令里写成 `"__SCPANE""L_BEGIN__"` 这样两半，
+  shell 回显的命令行里不会出现完整的标记。整行约 650 字节，低于终端一行 1024 字节的限制（测试里断言小于 1000）。
+- 只解析两个标记之间的内容（先去掉终端转义序列和回车）。瞬时的利用率常常是 0（数据加载、通信的间隙），所以利用率、显存繁忙度和功耗取几次读数的平均，
+  显存已用、温度、功耗上限取最后一次。`[N/A]`、`[Not Supported]` 这类值记为空。GPU 的 UUID 只用来把进程对应到卡上，然后丢掉。
+- 失败分类：超时（`timeout`）、认证失败（`auth`）、没能进入容器（`login`）、容器里没有 nvidia-smi（`no_nvidia_smi`）、nvidia-smi 没输出显卡行（`smi_error`）、
+  输出不完整或无法解析（`parse`）、任务或 worker 已不存在（`not_found`）。失败只记在那个节点上，不进入 `sources`，不影响其他数据源。日志只记错误类型。
+
+**可能空闲**
+
+一张卡在一次采样里平均利用率低于 5% 记为 `low`；`low` 并且显存占用低于 10% 是空闲迹象，连续两次采样都有空闲迹象记为 `maybe_idle`。
+快照的 `alerts` 里每个有这种卡的任务一条 `gpu_idle` 告警，显示在总览和“节点与显卡”页；`/api/summary` 的 `alerts` 不数它（另计在 `gpu_idle`），
+所以菜单栏和托盘不会因此显示告警符号。默认不发系统通知，也不写事件（macOS 外壳会把 warn 级别的事件转成通知）；
+设置里打开 `notify.gpu_idle` 后才写 `gpu_idle` 事件并通知，同一节点同一段空闲（按开始的采样时间区分）只记一次。
 
 ## AFS 卷识别
 
@@ -132,6 +218,15 @@ Windows 和 Linux 应用是 `scpanel/desktop/` 下的 Python 外壳（`python3 -
 - **AFS 增速**：最近 7 天配额样本的最小二乘斜率，跨度不足 6 小时不估计；只有增速为正时才算“几天写满”。
 - **历史样本**：每轮一条，记录全空间、我的、各集群的运行/排队任务数和卡数（集群还按资源类型拆分），以及 AFS 用量。
   接口返回时按时间分桶平均，最多 600 个点。
+- **节点构成**：只算我的任务。一个 worker（副本）是一个节点；每个 worker 的卡数取规格里每副本的卡数（多个角色分别计），
+  所以 8 卡 × 2 副本是 2 个 8 卡节点。在跑的按资源类型和集群再拆一层，排队中的只计数。没有 `node_gpus` 的旧记录按总卡数除以副本数估计。
+- **显卡汇总**：我的在跑节点里，最近一次成功采样在新鲜期以内的卡的平均值。两轮开始之间的“轮距”是
+  `max(gpu.interval_seconds, 一轮用时 + 半个间隔)`，一轮用时取上一轮的（正在进行的一轮已经更久时按它算）。
+  用时按 `time.monotonic()` 计，不含电脑睡眠的时间，并且不超过当前设置下一轮最长可能的用时，所以一轮中途合上笔记本也不会把新鲜期拉长。
+  因认证失败或请求过于频繁而提前结束的一轮，以及所有节点都失败的一轮（例如断网时每个 exec 都立刻失败），不代表一轮要多久，
+  这时沿用上一轮完整的用时（`round.length_s`）。
+  新鲜期 = `max(3 × 轮距, 15 分钟, min((轮数 + 1) × 轮距, 6 小时))`，轮数是轮完一圈要几轮，即 `ceil(节点数 / max_nodes)`，
+  这样正常轮转的节点都算在里面。快照的 `gpu.fresh_seconds` 是当前的新鲜期，`gpu.period_seconds` 是当前的轮距。
 
 ## 事件与告警
 
@@ -158,12 +253,15 @@ Windows 和 Linux 应用是 `scpanel/desktop/` 下的 Python 外壳（`python3 -
 | `history` | `t` 和历史样本 JSON |
 | `events` | 自增 `id`、`t`、`level`、`kind`、`title`、`body`、`job`、唯一的 `dedupe` |
 | `afs_samples` | `t`、`used_bytes`、`quota_bytes` |
-| `kv` | `workspace`、`ws:watermark`、`ws:synced_at`、`ws:backfill_done`、`ws:coverage_from`、`ws:afs_high_fired`、`ws:afs_target` |
+| `gpu_history` | `t` 和显卡趋势点 JSON（每轮采样一点：平均利用率、平均显存占用、卡数、低利用率和可能空闲的卡数） |
+| `gpu_nodes` | `t`、`node`（“任务名:uid\|worker 名”）和这个节点最近一次的显卡数据 JSON；只保留 6 小时，重启后读回最近的样本 |
+| `kv` | `workspace`、`ws:watermark`、`ws:synced_at`、`ws:backfill_done`、`ws:coverage_from`、`ws:afs_high_fired`、`ws:afs_target`、`ws:gpu_round_at`、`ws:gpu_round` |
 
-库里只有规范化后的任务，没有原始记录。清理时删除结束（或创建）早于保留期的非活跃任务，以及更早的历史、事件和 AFS 样本。
+库里只有规范化后的任务，没有原始记录。清理时删除结束（或创建）早于保留期的非活跃任务，以及更早的历史、事件、AFS 样本和显卡趋势；
+按节点的显卡明细保留 6 小时。
 
-表结构版本记在 `PRAGMA user_version` 里，目前是 2。打开按任务名存储的旧库（版本 1）时，会删掉 `jobs` 表和同步水位、回填标记，
-让采集器重新回填；历史样本、事件和 AFS 样本保留。
+表结构版本记在 `PRAGMA user_version` 里，目前是 3。版本 3 只是新增了两张显卡表，打开版本 2 的库时直接建表。打开按任务名存储的旧库（版本 1）时，
+会删掉 `jobs` 表和同步水位、回填标记，让采集器重新回填；历史样本、事件和 AFS 样本保留。
 
 ## 安全模型
 
@@ -174,7 +272,17 @@ Windows 和 Linux 应用是 `scpanel/desktop/` 下的 Python 外壳（`python3 -
 - 所有 `sco` 调用都经过 `sco.check_command`：参数必须以 `acp jobs list`、`acp jobs describe`、`acp jobs get-workers`、
   `cci apps list`、`afs dir-quota list` 或 `version` 开头，否则在启动进程前抛 `ScoError(kind="forbidden_command")`。
   `--debug`（会打印签名请求头）在任何位置都被拒绝，包括藏在 `--profile=--debug` 这样的值里。追加 `--profile` 后会再检查一次。
-- `sco.Sco` 的子类（演示模式）只能覆盖最底层的 `_exec`，白名单检查在它之前。
+- **唯一的 exec**：`acp jobs exec`（`sco.EXEC_COMMAND`）不在 `ALLOWED_COMMANDS` 里，`check_command` 明确拒绝它，所以 `Sco.run` 等通用入口都不能执行它。
+  只有 `Sco.gpu_query` 能启动它，而且：
+  - 任务名必须匹配 `^[a-z0-9][a-z0-9-]{0,62}$`，worker 名必须匹配 `^[a-z0-9](?:[a-z0-9-]{0,126}[a-z0-9])?$`（不会以 `-` 开头，不能冒充参数），
+    工作空间只允许 `[A-Za-z0-9._/-]`；都用 `fullmatch` 检查整个值（Python 的 `$` 会放过结尾的换行符），不匹配时在任何进程启动之前就报错。
+  - 参数由 `check_exec_command` 按固定形状检查：正好是 `acp jobs exec --workspace-name=<ws> --worker-name=<worker> <任务名>`，
+    可选的最后一个 `--profile=<p>`，不能多也不能少，也不能有 `--debug`。
+  - 在容器里输入的命令行是模块常量 `GPU_QUERY_SCRIPT`，只由代码里的常量拼成，不包含配置、任务数据或请求里的任何值，也没有接受参数的接口；
+    它只运行两条只读的 nvidia-smi 查询，然后 `exit`。它在当前 shell 里 `unset HISTFILE`，并以空格开头，所以一般连 shell 的历史文件也不写
+    （例外是 zsh 开了即时追加历史、又没开 `HIST_IGNORE_SPACE`，见上文“显卡采样”）；除了 shell 自己的变量和这种历史记录，容器里不留任何改动。
+  - 只采我自己的任务（账号名相同、阶段为 `running`）里 Running 的 worker；输出只解析两个标记之间的内容。
+- `sco.Sco` 的子类（演示模式、测试）只能覆盖最底层的 `_exec` 和 `_exec_tty`，白名单、参数形状和常量命令的检查都在它们之前。
 - 子进程用参数列表启动，不经过 shell；标准输入接空设备；在新的进程组里运行，超时（默认 60 秒）时整组结束。
   面板退出或重启时，`Sco.kill_all` 结束所有还在运行的 `sco` 进程，之后不再启动新的调用。
   Windows 上没有进程组信号：子进程用 `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` 启动（没有控制台的桌面应用调用 `sco.exe`
@@ -193,7 +301,8 @@ Windows 和 Linux 应用是 `scpanel/desktop/` 下的 Python 外壳（`python3 -
 
 - `model.normalize_job` 按白名单复制字段，`startup_script`、`env`、`mount` 等其余字段当场丢弃，不进数据库、快照、日志、导出。
   唯一的例外是上文的 AFS 卷识别，只读我自己任务的 `mount` 里的卷 ID。
-- 日志不记录 `sco` 的原始输出，出错时只记录错误类型。`get-workers` 返回的 IP 只在打开任务详情时现取，不保存。
+- 日志不记录 `sco` 的原始输出，出错时只记录错误类型。`get-workers` 返回的 IP 只在打开任务详情时现取，不保存；
+  显卡采样只缓存 worker 名，不保存 IP。nvidia-smi 的输出只留每张卡的数字、容器内的进程号和显存，GPU 的 UUID 不保存、不返回。
 - 测试检查了规范化结果、快照、数据库和任务详情接口里都找不到 `startup_script`、`env` 等字段和脚本内容。
 
 **只在本机**
@@ -243,7 +352,10 @@ Windows 和 Linux 应用是 `scpanel/desktop/` 下的 Python 外壳（`python3 -
 
 `demo.FakeSco` 继承 `Sco`，只替换 `_exec`，按命令返回与真实 `sco` 同格式的文本：JSON 任务列表、`No jobs found`、
 带边框和硬折行的表格、空白对齐的 AFS 表、出错时 stderr 上的 JSON 错误行和退出码 70、超过 4 MB 时的 `larger than max` 错误。
-因此解析、分页减半、错误分类等真实代码路径都会被执行。
+因此解析、分页减半、错误分类等真实代码路径都会被执行。显卡采样也一样：`FakeSco` 覆盖 `_exec_tty`，
+按真实终端的样子返回登录提示、回显的命令行、标记和 nvidia-smi 的 CSV 输出（多次读数、`[N/A]`、偶尔超时；纯 CPU 任务不会被采样），
+解析和调度都走真实代码。演示世界里“我”除了 1 卡任务，每 6 小时还有几个 2 卡、4 卡、8 卡（有的是两个 worker）的任务，
+显卡有忙、时忙时闲、空闲、只占显存不计算几种用法，所以节点构成、低利用率和“可能空闲”都有内容。
 
 演示世界（`DemoWorld`）是固定种子和当前时间的纯函数：以 5 分钟为一格，按泊松过程生成任务，排队时长随一天中的时间和多日漂移起伏，
 任务排队、开跑、结束、失败、被回收或被取消；另有标准资源任务块、十几个 CCI 应用和缓慢增长的 AFS 用量。重启后状态连续。
@@ -451,7 +563,16 @@ Windows 和 Linux 应用是 `scpanel/desktop/` 下的 Python 外壳（`python3 -
 
 ## 测试
 
-`python3 -m unittest discover -s tests` 覆盖：白名单与 `--debug` 拒绝、错误分类、分页减半、各种表格解析（用脱敏的真实输出样本）、
+`python3 -m unittest discover -s tests` 覆盖：白名单与 `--debug` 拒绝（包括通用入口拒绝 exec、exec 参数形状和名字检查）、
+nvidia-smi 解析（多卡、多次读数、缺字段、`[N/A]`、无进程、没有 `timeout` 时的循环输出）、常量命令行本身（用 `/bin/sh`、bash、zsh、dash 和替身 nvidia-smi
+跑有无 `timeout`、有无 nvidia-smi 几种情况）、伪终端执行（用 shell 脚本冒充 sco：需要终端、登录失败、超时时先发 Ctrl-C 和 `exit`、`kill_all`；
+再让真实的 bash、zsh、dash 当容器 shell：不写历史文件、登录慢时 dash 的提示符、打印完结束标记后 shell 自己退出）、
+采样调度（轮转、上限、`get-workers` 次数上限和重取时机、并发、立即采样的限频、worker 缓存、被替换的 worker、纯 CPU 任务、
+认证失败或限流时提前结束、并行取 worker 名和按实际结果补取、同一任务的 worker 轮流采、长轮之后留出半个间隔、
+重启后先查状态也能读回样本、错误分类、可能空闲、新鲜期覆盖一整圈轮转（包括一轮比间隔长、一轮提前结束、一轮中途电脑睡眠时）、
+多份面板共用数据目录时不同时采样、
+被强行结束的副本留下的标记不挡住重启后的采样、不支持伪终端的系统）、换账号时清掉显卡数据并丢掉进行中的一轮、
+节点构成、页面结构（总览不再渲染全空间数字、事件入口没有未读数）、错误分类、分页减半、各种表格解析（用脱敏的真实输出样本）、
 任务规范化与阶段判定、统计函数、配置校验、数据库、采集与事件（用假时钟和假 sco）、演示模式、HTTP 访问控制与各接口
 （包括一次性启动码，以及用假的 `/proc/net` 内容测试的 uid 检查）、通知命令、命令行。桌面外壳部分覆盖：状态文案与 macOS 的各个分支一致、
 悬停提示长度、菜单模型、通知合并、找浏览器和开窗命令、只调起本副本的窗口（打桩）、
@@ -463,8 +584,8 @@ Windows 专属的行为（数据目录、sco 的查找顺序和结束方式、Po
 
 CI（`.github/workflows/ci.yml`）：
 
-- `test`：在 Ubuntu 上用 Python 3.9（ubuntu-24.04，较新的镜像没有 3.9）和 3.12、在 Windows 上用 3.9 和 3.12 跑测试和演示快照冒烟测试，
-  并检查前端脚本语法。
+- `test`：在 Ubuntu 上用 Python 3.9（ubuntu-24.04，较新的镜像没有 3.9）和 3.12、在 Windows 上用 3.9 和 3.12 跑测试和演示快照冒烟测试
+  （检查快照里有节点构成和显卡字段：Ubuntu 上要有采到的显卡数据，Windows 上要注明不支持），并检查前端脚本语法。
 - `macos-app`：先用系统自带的 `/usr/bin/python3` 跑一遍测试，再构建应用、检查包结构和签名。
 - `windows-app`：运行 `build.ps1`（需要时先装 Inno Setup），检查产物和版本信息；用打包好的 `SLAI Panel.exe --demo --self-test`
   自检（要求 `tray` 是 `win32`）；用 `scpanel.exe` 跑 `version` 和 `snapshot --demo`；静默安装后检查安装目录、开始菜单快捷方式，

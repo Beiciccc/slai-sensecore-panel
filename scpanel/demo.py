@@ -15,7 +15,8 @@ import time
 
 from .metrics import history_point
 from .model import normalize_job, parse_time
-from .sco import ACTIVE_STATES, Sco, parse_size
+from .sco import (ACTIVE_STATES, GPU_QUERY_SCRIPT, MARK_APPS, MARK_BEGIN, MARK_END, MARK_GPU, MARK_NO_SMI,
+                  Sco, ScoError, parse_size)
 
 DEMO_WORKSPACE = "demo-ws"
 DEMO_VOLUME = "11111111-2222-4333-8444-555555555555"
@@ -57,6 +58,12 @@ DEBUG_CPU = ("N6lS.Iu.I10.2c8g", "0XN6lS-80GB", 0, 2, 7, 0)
 MIG_SPEC = ("N6lv.Iu.I10.3g40g", "1Xn6lv-3g-40g-40GB", 0, 8, 128, 1)
 
 PREFIXES = ("exp", "sft", "rl", "eval", "sweep", "ablation", "pretrain", "probe")
+GPU_NAME = "NVIDIA H100 80GB HBM3"
+GPU_MEM_MIB = 81559
+MIG_MEM_MIB = 40192
+# How a demo job uses its GPUs: busy, bursty (readings jump between 0 and high, like a
+# real data-loading pause), idle (nothing loaded) or stalled (memory held, no compute).
+GPU_BEHAVIOURS = (("busy", 0.70), ("bursty", 0.12), ("idle", 0.10), ("stalled", 0.08))
 IMAGE = "registry.example.com/demo/ngc-pytorch:25.06-cu12.9-py3.12-ubuntu24.04"
 
 
@@ -229,6 +236,35 @@ class DemoWorld:
         self._reserved[b] = jobs
         return jobs
 
+    def _my_block(self, b):
+        """My multi-GPU spot jobs: a few per 6-hour block (2-, 4- and 8-GPU workers, some
+        with two workers), so the node composition has more than single-GPU nodes."""
+        key = ("mine", b)
+        if key in self._reserved:
+            return self._reserved[key]
+        rng = _rng("mine-block", b)
+        t0 = ANCHOR + b * 6 * HOUR
+        jobs = []
+        for k, (gpus, replicas) in enumerate(rng.sample(((8, 2), (8, 1), (4, 1), (4, 2), (2, 1), (2, 1)), 3)):
+            job = DemoJob()
+            job.created = t0 + rng.uniform(0, 4.5 * HOUR)
+            job.user = DEMO_ME
+            job.cluster, job.cluster_display = CLUSTERS[k % 2][0], CLUSTERS[k % 2][1]
+            job.spec = GPU_SPECS[gpus]
+            job.replicas = replicas
+            job.quota = "SPOT"
+            job.start = job.created + rng.uniform(4, 70) * 60
+            job.end = job.start + rng.uniform(2.5, 7) * HOUR
+            job.end_state = "SUCCEEDED" if rng.random() < 0.85 else "FAILED"
+            job.cancel_at = None
+            job.deleted_at = None
+            job.name = "pt-" + _letters(rng, 8)
+            job.display = "%s-%s" % (rng.choice(("pretrain", "grpo", "sft", "rm")), _hex(rng, 4))
+            job.uid = _hex(rng, 32)
+            jobs.append(job)
+        self._reserved[key] = jobs
+        return jobs
+
     def jobs(self, now):
         """All jobs created within the lookback window (visible or not)."""
         first = int((now - LOOKBACK - ANCHOR) // SLOT)
@@ -240,6 +276,8 @@ class DemoWorld:
             out.extend(self._slot(k))
         for b in range(int((now - LOOKBACK - ANCHOR) // (3 * HOUR)), int((now - ANCHOR) // (3 * HOUR)) + 1):
             out.extend(self._reserved_block(b))
+        for b in range(int((now - LOOKBACK - ANCHOR) // (6 * HOUR)), int((now - ANCHOR) // (6 * HOUR)) + 1):
+            out.extend(self._my_block(b))
         return out
 
     def find(self, name, now):
@@ -313,6 +351,65 @@ class DemoWorld:
         if describe:
             rec["AdditionalProperties"] = {}
         return rec
+
+    def worker_name(self, job, i):
+        return "pt-%s-worker-%d" % (job.uid, i)
+
+    def smi_output(self, job, worker, now):
+        """What the constant nvidia-smi query prints in one worker, as a terminal shows it."""
+        spec_id, desc, gpus, cpu, mem, mig = job.spec
+        bucket = int(now // SLOT)
+        rng = _rng("smi", job.uid, worker, bucket)
+        behaviour = _weighted(_rng("smi-kind", job.uid), GPU_BEHAVIOURS)
+        lines = ["Connecting to %s ..." % worker, "root@%s:/workspace# %s" % (worker, GPU_QUERY_SCRIPT),
+                 MARK_BEGIN]
+        if not gpus and not mig:
+            lines += [MARK_NO_SMI, MARK_END, "root@%s:/workspace# exit" % worker, "exit"]
+            return "\r\n".join(lines) + "\r\n"
+        count = gpus or 1
+        uuids = ["GPU-%s-%s-%s-%s-%s" % (_hex(r, 8), _hex(r, 4), _hex(r, 4), _hex(r, 4), _hex(r, 12))
+                 for r in [_rng("uuid", job.uid, worker, i) for i in range(count)]]
+        total = MIG_MEM_MIB if mig else GPU_MEM_MIB
+        base = []
+        for i in range(count):
+            if behaviour == "idle":
+                used, util, power, temp = rng.randint(300, 1800), (0, 2), rng.uniform(68, 92), rng.randint(29, 37)
+            elif behaviour == "stalled":
+                used, util, power, temp = int(total * rng.uniform(0.6, 0.85)), (0, 1), rng.uniform(95, 140), rng.randint(33, 42)
+            elif behaviour == "bursty":
+                used, util, power, temp = int(total * rng.uniform(0.55, 0.8)), (0, 95), rng.uniform(250, 520), rng.randint(45, 66)
+            else:
+                lo = rng.uniform(55, 85)
+                used, util, power, temp = (int(total * rng.uniform(0.55, 0.95)), (lo, min(100, lo + 15)),
+                                           rng.uniform(380, 690), rng.randint(52, 78))
+            base.append((used, util, power, temp))
+        lines.append(MARK_GPU)
+        for _ in range(6):
+            for i, (used, (u0, u1), power, temp) in enumerate(base):
+                if behaviour == "bursty":
+                    u = 0 if rng.random() < 0.4 else rng.randint(70, 98)
+                else:
+                    u = int(round(rng.uniform(u0, u1)))
+                if mig:
+                    util_text, memu_text, power_text = "[N/A]", "[N/A]", "[N/A]"
+                else:
+                    util_text = str(u)
+                    memu_text = str(int(u * rng.uniform(0.3, 0.6)))
+                    power_text = "%.2f" % (power * rng.uniform(0.95, 1.05))
+                lines.append("%d, %s, %s, %s, %s, %d, %d, %d, %s, %s" % (
+                    i, GPU_NAME, uuids[i], util_text, memu_text, used, total, temp, power_text,
+                    "[N/A]" if mig else "700.00"))
+        lines.append(MARK_APPS)
+        if behaviour != "idle":
+            for i, (used, _, _, _) in enumerate(base):
+                parts = rng.randint(1, 3)
+                left = used
+                for k in range(parts):
+                    share = left if k == parts - 1 else int(left * rng.uniform(0.3, 0.6))
+                    left -= share
+                    lines.append("%s, %d, %d" % (uuids[i], rng.randint(200, 600000), share))
+        lines += [MARK_END, "root@%s:/workspace# exit" % worker, "exit"]
+        return "\r\n".join(lines) + "\r\n"
 
     def cci_apps(self, now):
         """About fifteen apps from the last few days; states change hour by hour."""
@@ -459,10 +556,11 @@ class FakeSco(Sco):
 
     is_demo = True
 
-    def __init__(self, latency=0.0, clock=time.time, **kw):
+    def __init__(self, latency=0.0, clock=time.time, exec_latency=0.0, **kw):
         Sco.__init__(self, **kw)
         self.world = DemoWorld()
         self.latency = latency
+        self.exec_latency = exec_latency
         self.clock = clock
         self.calls = []
 
@@ -486,6 +584,25 @@ class FakeSco(Sco):
         if cmd == ("afs", "dir-quota", "list"):
             return self._afs(_parse_args(args[3:])[0], now)
         return _error("unknown command \"%s\" for \"sco\"" % " ".join(args[:3]), 1)
+
+    def _exec_tty(self, args, script, timeout):
+        """The demo answer to the GPU query (gpu_query has already checked the arguments)."""
+        self.calls.append(list(args))
+        if self.exec_latency:
+            time.sleep(self.exec_latency)
+        now = self.clock()
+        if script != GPU_QUERY_SCRIPT:
+            return _error("unexpected input")[2]
+        opts, pos = _parse_args(args[3:])
+        name, worker = (pos[0] if pos else ""), opts.get("worker-name", "")
+        job = self.world.find(name, now)
+        st = job.state_at(now) if job else None
+        if st is None or st[0] != "RUNNING" or worker not in [self.world.worker_name(job, i)
+                                                             for i in range(job.replicas)]:
+            return _not_found("worker", worker)[2]
+        if _rng("smi-timeout", job.uid, worker, int(now // SLOT)).random() < 0.02:
+            raise ScoError("timeout", "exec 超过 %d 秒没有完成" % timeout)
+        return self.world.smi_output(job, worker, now)
 
     def _list(self, opts, now):
         try:
@@ -545,7 +662,7 @@ class FakeSco(Sco):
             rng = _rng("workers", job.name)
             for i in range(job.replicas):
                 running = st[0] == "RUNNING"
-                rows.append(["%s-%s-worker-%d" % (job.name, job.uid[:12], i), resource,
+                rows.append([self.world.worker_name(job, i), resource,
                              "10.0.%d.%d" % (rng.randint(0, 255), rng.randint(1, 254)) if running else "",
                              "10.1.%d.%d" % (rng.randint(0, 255), rng.randint(1, 254)) if running else "",
                              "Running" if running else "Pending"])

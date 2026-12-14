@@ -259,7 +259,8 @@ a:hover { text-decoration: underline; }
   border: 1px solid var(--border-2); background: var(--surface);
 }
 .btn:hover { background: var(--surface-2); }
-.btn:disabled { opacity: 0.55; cursor: default; }
+.btn:disabled, .btn[aria-disabled="true"] { opacity: 0.55; cursor: default; }
+.btn[aria-disabled="true"]:hover { background: var(--surface); }
 .btn-primary { background: var(--accent-strong); border-color: var(--accent-strong); color: #ffffff; }
 .btn-primary:hover { background: color-mix(in srgb, var(--accent-strong) 88%, #000000); }
 .btn-link { border: 0; background: none; padding: 2px 4px; color: var(--link); cursor: pointer; }
@@ -320,10 +321,6 @@ input[type="checkbox"] { width: 14px; height: 14px; accent-color: var(--accent);
 .sidenav a:hover { background: var(--surface-2); }
 .sidenav a[aria-current="page"] { background: var(--accent-wash); font-weight: 600; }
 .nav-count { font-size: 11px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
-.nav-unread:not(:empty) {
-  min-width: 18px; padding: 0 5px; border-radius: 999px; text-align: center;
-  background: var(--critical-strong); color: #ffffff;
-}
 
 .main { padding: 16px 20px 40px; min-width: 0; }
 
@@ -357,6 +354,9 @@ input[type="checkbox"] { width: 14px; height: 14px; accent-color: var(--accent);
   display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px;
   margin-bottom: 12px;
 }
+/* Links that open the node table scroll it into view: keep it clear of the sticky top bar. */
+#gpu-filters { scroll-margin-top: 61px; }
+
 
 /* -------------------------------------------------------------------- KPI */
 
@@ -544,6 +544,46 @@ svg.viz text.ring-text { fill: var(--ink); font-size: 12px; font-weight: 600; }
 .split { display: inline-flex; gap: 2px; align-items: center; width: 64px; height: 6px; vertical-align: middle; margin-left: 6px; }
 .split span { display: block; height: 6px; border-radius: 3px; }
 
+.scope-note { margin: -6px 0 12px; }
+.card-head .card-link { margin-left: auto; font-size: 12px; }
+
+/* ------------------------------------------------------- nodes and GPUs */
+
+.mix-total { margin-bottom: 8px; }
+.mix-total b { font-weight: 600; font-variant-numeric: tabular-nums; }
+.mix-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 8px; margin-bottom: 4px; }
+.mix-tile {
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 8px 12px; min-width: 0;
+}
+.mix-tile.is-zero .mix-value { color: var(--ink-3); }
+.mix-value { font-size: 22px; font-weight: 600; line-height: 1.3; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.mix-grid.is-compact { grid-template-columns: repeat(auto-fit, minmax(96px, 1fr)); }
+.mix-grid.is-compact .mix-tile { padding: 6px 10px; }
+.mix-grid.is-compact .mix-value { font-size: 18px; }
+
+.gpu-status .card-head { margin-bottom: 6px; }
+.gpu-status > div { margin-top: 4px; }
+.gpu-sum { display: flex; flex-direction: column; gap: 10px; }
+.meter-row { display: grid; grid-template-columns: 9em minmax(0, 1fr) 3.5em; gap: 10px; align-items: center; }
+.meter-row .meter-label { color: var(--ink-2); font-size: 12px; white-space: nowrap; }
+.meter-row b { text-align: right; font-weight: 600; }
+
+/* One vertical bar per GPU in the node table. */
+.gcell { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
+.gbars { display: inline-flex; align-items: flex-end; gap: 2px; height: 22px; }
+.gbar {
+  position: relative; display: inline-block; width: 7px; height: 22px; border-radius: 2px;
+  background: var(--s1-track); overflow: hidden;
+}
+.gbar-fill { position: absolute; left: 0; right: 0; bottom: 0; background: var(--c-run); }
+.gbars-mem .gbar-fill { background: var(--s3); }
+.gbar.is-low .gbar-fill { background: var(--warning); }
+.gbar.is-low { box-shadow: inset 0 0 0 1px var(--warning); }
+.gbar.is-idle { box-shadow: inset 0 0 0 1px var(--critical); }
+.gbar.is-na { background: repeating-linear-gradient(135deg, var(--surface-3), var(--surface-3) 2px, transparent 2px, transparent 4px); }
+.gbar-avg { font-size: 12px; min-width: 3em; }
+
 /* ------------------------------------------------------------ queue tab */
 
 .conclusion { display: grid; grid-template-columns: minmax(260px, 1fr) minmax(0, 1.4fr); gap: 18px; align-items: start; }
@@ -707,6 +747,7 @@ svg.viz text.ring-text { fill: var(--ink); font-size: 12px; font-weight: 600; }
     padding: 6px 12px; border-right: 0; border-bottom: 1px solid var(--border);
   }
   .sidenav a { padding: 5px 10px; white-space: nowrap; }
+  #gpu-filters { scroll-margin-top: 108px; } /* the page links sit in a sticky row under the top bar */
   .row-2, .row-2.row-even { grid-template-columns: minmax(0, 1fr); gap: 0; }
   .conclusion { grid-template-columns: minmax(0, 1fr); }
   .afs-grid { grid-template-columns: minmax(0, 1fr); }
@@ -725,7 +766,7 @@ svg.viz text.ring-text { fill: var(--ink); font-size: 12px; font-weight: 600; }
 }
 
 @media (forced-colors: active) {
-  .pill::before, .st-ico, .meter-fill, .status .dot { forced-color-adjust: none; }
+  .pill::before, .st-ico, .meter-fill, .status .dot, .gbar, .gbar-fill { forced-color-adjust: none; }
 }
 
 @media print {

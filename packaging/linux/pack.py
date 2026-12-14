@@ -1,6 +1,6 @@
 """Pack the Linux PyInstaller build into the release archive (used by build.sh).
 
-    python3 packaging/linux/pack.py --dist dist --version 0.2.0 --arch x86_64
+    python3 packaging/linux/pack.py --dist dist --version 0.3.0 --arch x86_64
 
 writes dist/slai-panel-<version>-linux-<arch>.tar.gz with a single top-level folder:
 

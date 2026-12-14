@@ -20,6 +20,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import __version__
 from . import config as config_mod
+from . import gpu as gpu_mod
 from . import metrics, model, paths
 from .collector import doctor_checks
 from .sco import JOB_NAME_RE, ScoError
@@ -102,9 +103,12 @@ def build_summary(snap):
     else:
         base = mine if has_me else ws
         title = "▶%d ⏳%d" % (base["running_jobs"], base["queued_jobs"])
+    # "Possibly idle" GPUs are shown on the page only: they do not put the menu bar and tray
+    # into the alert state, so they are counted apart.
+    gpu_idle = sum(1 for a in snap["alerts"] if a.get("kind") == "gpu_idle")
     return {"status": status, "title": title, "mine": mine, "ws": ws,
-            "alerts": len(snap["alerts"]), "updated_at": _iso_utc(src.get("updated_at")),
-            "demo": snap.get("demo", False)}
+            "alerts": len(snap["alerts"]) - gpu_idle, "gpu_idle": gpu_idle,
+            "updated_at": _iso_utc(src.get("updated_at")), "demo": snap.get("demo", False)}
 
 
 def _flatten(row, prefix=""):
@@ -553,7 +557,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def api_job(self, q):
         name = (q.get("name") or [""])[0]
-        if not JOB_NAME_RE.match(name):
+        if not JOB_NAME_RE.fullmatch(name):
             return self._error(400, "invalid job name")
         cfg = self.app.cfg_store.get()
         if not cfg["workspace"]:
@@ -572,6 +576,20 @@ class Handler(BaseHTTPRequestHandler):
             except ScoError as e:
                 result["workers_error"] = e.message
         self._json(200, result)
+
+    def api_gpu(self, q):
+        """Latest GPU figures of each of my running nodes, with the sampler's status."""
+        cfg = self.app.cfg_store.get()
+        now = self.app.clock()
+        sampler = self.app.collector.gpu
+        self._json(200, {"status": sampler.status(cfg, now), "nodes": sampler.nodes_view(cfg, now)})
+
+    def api_gpu_history(self, q):
+        cfg = self.app.cfg_store.get()
+        hours = _int_arg(q, "hours", 24, 1, cfg["retention_days"] * 24)
+        now = self.app.clock()
+        points = gpu_mod.downsample(self.app.store.gpu_history_since(now - hours * 3600), 600)
+        self._json(200, {"hours": hours, "points": points})
 
     def api_events(self, q):
         after = _int_arg(q, "after", 0, 0, 2 ** 62)
@@ -618,6 +636,18 @@ class Handler(BaseHTTPRequestHandler):
         self.app.collector.wake()
         self._json(200, {"ok": True})
 
+    def api_gpu_sample(self, body):
+        """The page's "sample now" button; refused within 60 seconds of the previous press."""
+        result = self.app.collector.gpu.request_round()
+        if result.get("ok"):
+            return self._json(200, result)
+        reason = result.get("reason")
+        if reason == "rate_limited":
+            wait = int(result.get("retry_after") or gpu_mod.MANUAL_MIN_INTERVAL)
+            return self._json(429, dict(result, error="请 %d 秒后再试" % wait), {"Retry-After": str(wait)})
+        text = gpu_mod.REASON_TEXT.get(reason, "现在不能采样")
+        self._json(409, dict(result, error=text))
+
     def api_notify_test(self, body):
         notifier = self.app.notifier
         sent = notifier.send("测试通知", "这是一条测试通知，通知功能正常。") if notifier else False
@@ -636,6 +666,8 @@ GET_ROUTES = {
     "/api/jobs": Handler.api_jobs,
     "/api/job": Handler.api_job,
     "/api/events": Handler.api_events,
+    "/api/gpu": Handler.api_gpu,
+    "/api/gpu/history": Handler.api_gpu_history,
     "/api/config": Handler.api_config_get,
     "/api/export": Handler.api_export,
     "/api/doctor": Handler.api_doctor,
@@ -645,6 +677,7 @@ POST_ROUTES = {
     "/api/config": Handler.api_config_post,
     "/api/refresh": Handler.api_refresh,
     "/api/notify-test": Handler.api_notify_test,
+    "/api/gpu/sample": Handler.api_gpu_sample,
 }
 
 

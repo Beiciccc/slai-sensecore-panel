@@ -21,6 +21,7 @@ from _util import NOW, ROOT
 
 from scpanel import __main__ as cli
 from scpanel import __version__, paths
+from scpanel import sco as sco_mod
 from scpanel.collector import Collector
 from scpanel.config import ConfigStore
 from scpanel.demo import FakeSco
@@ -46,7 +47,7 @@ class ArgTests(unittest.TestCase):
         with redirect_stdout(buf):
             self.assertEqual(cli.main(["version"]), 0)
         self.assertEqual(buf.getvalue().strip(), "scpanel %s" % __version__)
-        self.assertEqual(__version__, "0.2.0")
+        self.assertEqual(__version__, "0.3.0")
 
     def test_app_command(self):
         a = cli.parse_args(["app"])
@@ -94,6 +95,31 @@ class RenderTests(unittest.TestCase):
         self.assertIn("全空间", text)
         self.assertIn("gpu-cluster-a", text)
         self.assertIn("演示数据", text)
+
+    def test_node_and_gpu_lines(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(sco_mod, "tty_supported", lambda: True):
+            cfg = ConfigStore(os.path.join(d, "config.json"), demo=True)
+            store = Store(os.path.join(d, "panel.db"))
+            col = Collector(cfg, store, FakeSco(clock=lambda: NOW), demo=True, clock=lambda: NOW)
+            col.gpu.supported = True
+            try:
+                col.run_cycle(backfill="sync")
+                col.gpu.run_round()
+                col.rebuild_snapshot()
+                snap = col.snapshot()
+            finally:
+                col.stop()
+                store.close()
+        text = cli.render_text(snap, 140, now=NOW)
+        node = next(line for line in text.splitlines() if line.startswith("节点"))
+        self.assertIn("在跑 %d 个节点" % snap["node_mix"]["running"]["nodes"], node)
+        self.assertRegex(node, r"\d卡×\d")
+        gpu_line = next(line for line in text.splitlines() if line.startswith("显卡"))
+        self.assertIn("平均利用率", gpu_line)
+        snap["gpu"]["reason"] = "unsupported"
+        self.assertIn("本平台暂不支持显卡采样", cli.render_text(snap, 140, now=NOW))
+        snap["config"]["user_name"] = ""
+        self.assertNotIn("节点    在跑", cli.render_text(snap, 140, now=NOW))
 
     def test_mig_jobs_and_cluster_job_counts(self):
         snap = self.demo_snapshot()
@@ -317,6 +343,13 @@ class ProcessTests(unittest.TestCase):
             snap = json.loads(out.stdout.decode("utf-8"))
             self.assertTrue(snap["demo"])
             self.assertTrue(os.path.exists(os.path.join(home, "demo", "panel.db")))
+            self.assertGreater(snap["node_mix"]["running"]["nodes"], 0)
+            self.assertTrue({1, 2, 4, 8} <= {r["gpus"] for r in snap["node_mix"]["running"]["by_gpus"]})
+            if sco_mod.tty_supported():
+                self.assertGreater(snap["gpu"]["summary"]["gpus"], 0)
+                self.assertIsNotNone(snap["gpu"]["round"])
+            else:
+                self.assertEqual(snap["gpu"]["reason"], "unsupported")
             self.assertTrue(os.path.exists(os.path.join(home, "demo", "panel.log")))
 
     def test_serve_announce(self):

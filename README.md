@@ -2,8 +2,8 @@
 
 装在自己电脑上的实时算力看板，给在商汤大装置 SenseCore 上跑实验的深圳河套学院（SLAI）同学用。
 它通过你本机已经配置好的官方命令行 `sco`，**只读地**拉取工作空间里的任务、CCI 应用和 AFS 存储信息，
-在本地网页、桌面应用窗口、菜单栏或系统托盘里实时显示：现在有多少任务和卡在跑、在排队，按集群和资源类型怎么分布，
-排队大概要等多久，我自己的任务和标准卡用得怎么样，存储还剩多少。
+在本地网页、桌面应用窗口、菜单栏或系统托盘里实时显示：我自己的任务和标准卡用得怎么样，我在跑的节点是怎么构成的、
+每张卡的利用率和显存占用多少；整个工作空间有多少任务和卡在跑、在排队，按集群和资源类型怎么分布，排队大概要等多久，存储还剩多少。
 
 macOS、Windows、Linux 都能用：macOS 有菜单栏应用（本机构建），Windows 有安装包和便携版，
 Linux 有预编译包和源码安装脚本；装了 Python 3.9 的任何系统也可以直接在浏览器里用。
@@ -16,11 +16,21 @@ Linux 有预编译包和源码安装脚本；装了 Python 3.9 的任何系统�
 
 ## 功能
 
-- **运行与排队一目了然**：全工作空间运行中、排队中、启动中的任务数和卡数，活跃成员数；
-  按集群拆开，再按标准资源（RESERVED）和闲时资源（SPOT）拆开。
-- **我的任务**：我在跑和在排的任务与卡数、标准卡占用（例如 1/1）、近 24 小时 GPU 时、完成数、失败数和可能被回收的闲时任务数。
+- **总览只看自己**：我在跑和在排的任务与卡数、标准卡占用（例如 1/1）、近 24 小时 GPU 时、完成数、失败数和可能被回收的闲时任务数；
+  我的运行与排队趋势（1 小时到 7 天）、我在各集群的卡数、我的节点构成、我的显卡利用率摘要，以及和我有关的告警。
+- **全空间**（侧栏单独一页）：全工作空间运行中、排队中、启动中的任务数和卡数，活跃成员数；按集群拆开，再按标准资源（RESERVED）
+  和闲时资源（SPOT）拆开；全空间或单个集群的趋势图。
 - **集群明细**：每个集群的最久排队时间、近 6 小时排队时长中位数和 P90、“现在交 1 卡闲时任务大概要等多久”、近 1 小时开跑/结束/闲时失败数。
-- **趋势图**：运行卡数和排队卡数随时间的变化，可看全空间、单个集群或只看自己，范围 1 小时到 7 天。
+- **节点与显卡**（只看自己的在跑节点）：
+  - 节点构成：在跑的节点按每个 worker 的卡数分组，1 卡、2 卡、4 卡、8 卡（以及其他卡数）各多少个节点、合计多少张卡，
+    再按资源类型和集群拆开；显卡型号取自 nvidia-smi，还没采样时显示规格描述。排队中的请求也按卡数统计。
+  - 显卡指标：汇总卡片、按节点的表格（可按利用率排序和筛选）、平均利用率和显存占用的趋势图。表格里每张卡一根 GPU 利用率竖条
+    （一次采样里读几次取平均）和一根显存占用竖条，温度、功耗按节点汇总（最高温度、合计功耗/功耗上限），另有进程数；
+    悬停竖条能看到这张卡的全部读数：利用率、显存已用/总量、显存读写繁忙度（`utilization.memory`）、温度、功耗/上限、进程数。
+  - 低利用率提示：连续两次采样利用率低于 5%、显存占用也低于 10% 的卡标成“可能空闲”，显示在本页和总览的告警里
+    （默认不发系统通知，也不让菜单栏和托盘显示告警符号）。
+  - **显卡采样会对你自己的在跑节点执行只读 exec**：在容器里运行一条固定的 nvidia-smi 查询，读完就退出。默认每 5 分钟一轮、
+    同时最多 3 个节点、每轮最多 64 个节点，“立即采样”至少隔 60 秒；都可以在设置里调整或关闭。Windows 上暂不支持（见“已知限制”）。
 - **排队分析**：各集群、各资源类型的排队时长分布直方图、P50/P90、按每任务卡数拆分、按小时的中位数趋势。
 - **任务列表**：活跃任务和近期结束的任务，可按“只看我的”、集群、阶段、资源类型、关键词筛选和排序；
   点一行打开详情（基本信息、时间线、worker 列表）。
@@ -28,8 +38,8 @@ Linux 有预编译包和源码安装脚本；装了 Python 3.9 的任何系统�
 - **CCI 应用**：应用列表（状态、集群、规格、副本就绪数、创建者），按状态和集群汇总。
 - **AFS 存储**：已用/配额/百分比、文件数、7 天用量趋势、按近期增速估计几天写满。
 - **事件与提醒**：我的任务开跑、完成、失败（闲时任务会注明“可能被回收”）、停止，排队过久，标准卡空着，
-  AFS 快满，数据源连续出错。事件页始终记录，系统通知可以按类型关闭。
-- **菜单栏和托盘**：macOS 应用常驻菜单栏，显示我的运行中/排队中任务数（没填账号名时显示全空间的，菜单里会注明），有告警时带警告符号；菜单里能看到全空间的数字，可立即刷新、在浏览器中打开、开机自动启动。
+  AFS 快满，数据源连续出错。事件页始终记录，系统通知可以按类型关闭。侧栏的事件入口不显示未读数。
+- **菜单栏和托盘**：macOS 应用常驻菜单栏，显示我的运行中/排队中任务数（没填账号名时显示全空间的，菜单里会注明），有告警时带警告符号（显卡“可能空闲”不算）；菜单里能看到全空间的数字，可立即刷新、在浏览器中打开、开机自动启动。
   Windows 和 Linux 应用常驻系统托盘，菜单相同；Windows 托盘图标旁不能显示文字，数字在鼠标悬停提示里，有告警或出错时图标会变。
 - **终端模式**：`python3 -m scpanel top` 在终端里实时刷新摘要，适合 SSH。
 - **导出**：活跃任务、近期任务、成员、集群可导出 CSV 或 JSON。
@@ -39,13 +49,17 @@ Linux 有预编译包和源码安装脚本；装了 Python 3.9 的任何系统�
 
 以下截图全部来自演示模式的合成数据。
 
-| 任务列表 | 排队分析 |
+| 节点与显卡 | 任务列表 |
 |---|---|
-| ![任务列表](docs/img/jobs.png) | ![排队分析](docs/img/queue.png) |
+| ![节点与显卡](docs/img/nodes.png) | ![任务列表](docs/img/jobs.png) |
 
-| 设置 | 深色主题 |
+| 排队分析 | 设置 |
 |---|---|
-| ![设置](docs/img/settings.png) | ![深色主题](docs/img/overview-dark.png) |
+| ![排队分析](docs/img/queue.png) | ![设置](docs/img/settings.png) |
+
+| 深色主题 |
+|---|
+| ![深色主题](docs/img/overview-dark.png) |
 
 ## 准备工作
 
@@ -261,7 +275,7 @@ Windows 和 Linux 应用加 `--demo` 启动演示副本。Windows 上在 PowerSh
 ## 终端模式
 
 `python3 -m scpanel top` 在终端里显示与面板相同的数据：全空间和我的运行/排队数、标准卡占用、
-各集群表（运行和排队都写成“卡数/任务数”）、我的活跃任务（只用 MIG 的任务显示为 `MIG×N`）、当前告警和各数据源状态。适合在 SSH 会话里看。
+我的节点构成（例如 `1卡×5  8卡×2`）和平均显卡利用率、各集群表（运行和排队都写成“卡数/任务数”）、我的活跃任务（只用 MIG 的任务显示为 `MIG×N`）、当前告警和各数据源状态。适合在 SSH 会话里看。
 如果想在远程机器上跑网页面板，可以在远程运行 `python3 -m scpanel serve --no-browser --port 8765`，
 再在本地用 `ssh -L 8765:127.0.0.1:8765 <主机>` 转发端口，然后打开远程终端里打印的链接
 （本地和远程用**同一个端口号**，因为服务只接受 `127.0.0.1:<端口>` 或 `localhost:<端口>` 的 Host 头）。
@@ -293,7 +307,7 @@ Windows 和 Linux 应用加 `--demo` 启动演示副本。Windows 上在 PowerSh
 | `show_other_users` | `true` | `true`/`false` | 成员页和成员导出是否包含其他成员。任务列表、CCI 页以及活跃任务、近期任务的导出不受影响 |
 | `ui_refresh_seconds` | `5` | 2–600 | 页面多久向本机后端取一次快照（不会额外调用 sco） |
 | `port` | `8765` | 0–65535 | 命令行 `serve` 的默认端口，下次启动时生效；被占用时自动换随机端口；0 表示随机。桌面应用（macOS、Windows、Linux）每次启动使用随机端口，不受此项影响 |
-| `ui` | `{}` | 见说明 | 页面的显示偏好（主题、趋势图和排队分析的范围、事件已读位置），由页面自动保存，一般不用手动改。最多 24 项，键名是小写字母开头的小写字母、数字和下划线，值只能是布尔值、数字或不超过 64 个字符的字符串 |
+| `ui` | `{}` | 见说明 | 页面的显示偏好（主题、各趋势图和排队分析的范围），由页面自动保存，一般不用手动改。最多 24 项，键名是小写字母开头的小写字母、数字和下划线，值只能是布尔值、数字或不超过 64 个字符的字符串 |
 | `notify.enabled` | `true` | | 是否发系统通知。关闭后事件页照常记录 |
 | `notify.job_running` | `true` | | 我的任务开始运行时通知 |
 | `notify.job_finished` | `true` | | 我的任务成功结束、被停止或被删除时通知 |
@@ -302,6 +316,12 @@ Windows 和 Linux 应用加 `--demo` 启动演示副本。Windows 上在 PowerSh
 | `notify.afs_warn_pct` | `90` | 1–100 | AFS 用量达到这个百分比时提醒一次，回落 5 个百分点后复位 |
 | `notify.reserved_idle_minutes` | `10` | 0–1440 | 标准卡没有用满持续这么多分钟后提醒一次，用满后复位 |
 | `notify.source_error_cycles` | `3` | 1–100 | 某个数据源连续失败这么多轮才提醒 |
+| `notify.gpu_idle` | `false` | | 有显卡“可能空闲”时发系统通知。默认只在总览的告警和“节点与显卡”页里提示 |
+| `gpu.enabled` | `true` | | 是否做显卡采样（对你自己的在跑节点执行只读 exec，运行固定的 nvidia-smi 查询）。关闭后节点构成照常显示 |
+| `gpu.interval_seconds` | `300` | 120–86400 | 两轮显卡采样开始之间的间隔（秒）；一轮比半个间隔长时，下一轮在它结束半个间隔后才开始 |
+| `gpu.concurrency` | `3` | 1–6 | 同时进行的 exec 个数 |
+| `gpu.timeout_seconds` | `45` | 20–300 | 单个节点一次 exec 的超时（秒），超时记为失败，不影响别的节点 |
+| `gpu.max_nodes` | `64` | 1–1000 | 每轮最多采样的节点数，也是每轮最多调用 `get-workers` 的次数。节点更多时，没轮到的留到下一轮，最久没采的先采 |
 
 ### 数据目录与环境变量
 
@@ -335,7 +355,9 @@ macOS 应用还认识以下变量（从终端直接运行 `SLAI Panel.app/Conten
 ## 读取哪些数据（只读）
 
 程序里所有 `sco` 调用都要先经过 `scpanel/sco.py` 的白名单，只允许下面这些只读命令，其他任何命令在启动进程之前就会被拒绝
-（`ScoError(kind="forbidden_command")`），`--debug` 也会被拒绝。
+（`ScoError(kind="forbidden_command")`），`--debug` 也会被拒绝。唯一的 exec 是显卡采样：通用入口 `Sco.run` 照样拒绝
+`acp jobs exec`，只有专门的 `Sco.gpu_query` 能启动它，参数形状固定，任务名和 worker 名都要通过严格的正则检查，
+在容器里输入的是代码里的常量命令，不接受任何外部输入。
 
 | 命令 | 用途 | 频率 |
 |---|---|---|
@@ -343,13 +365,24 @@ macOS 应用还认识以下变量（从终端直接运行 `SLAI Panel.app/Conten
 | `sco acp jobs list ... --created-after=<时间>` | 上一轮以来新建的任务；第一次启动时回填最近 max(24, `history_hours`) + 24 小时 | 每轮一次 |
 | `sco acp jobs list ... --user-name=<账号> --page-size=20` | 找你自己的任务（自检，以及识别 AFS 卷） | 自检时；未识别出卷时最多每小时一次 |
 | `sco acp jobs describe <任务名> --workspace-name=<ws> --format json` | 离开活跃列表的任务的最终状态；任务详情 | 每轮最多 40 个；打开详情时 |
-| `sco acp jobs get-workers <任务名> --workspace-name=<ws>` | 任务的 worker 列表 | 只在打开活跃任务详情时 |
+| `sco acp jobs get-workers <任务名> --workspace-name=<ws>` | 任务的 worker 列表 | 打开活跃任务详情时；显卡采样时，我的每个有显卡的任务通常每次运行取一次（worker 没全部 Running、列取失败或节点不见了时下一轮再取），每轮最多 `gpu.max_nodes` 次 |
+| `sco acp jobs exec --workspace-name=<ws> --worker-name=<worker> <任务名>` | 在我自己的在跑节点里运行固定的 nvidia-smi 查询（见下文） | 每 `gpu.interval_seconds` 一轮，每轮最多 `gpu.max_nodes` 个节点、同时 `gpu.concurrency` 个；“立即采样”至少隔 60 秒 |
 | `sco cci apps list -w <ws> --page-size 500` | CCI 应用 | 每 `cci_poll_seconds` 一次 |
 | `sco afs dir-quota list -i <卷 ID> -d <目录>` | 你的 AFS 目录配额 | 每 `afs_poll_seconds` 一次 |
 | `sco version` | 自检 | 自检时 |
 
+显卡采样在容器的 shell 里输入的命令是固定的：两条 nvidia-smi 查询（`--query-gpu=index,name,uuid,utilization.gpu,utilization.memory,memory.used,memory.total,temperature.gpu,power.draw,power.limit`
+和 `--query-compute-apps=gpu_uuid,pid,used_memory`，CSV 格式），前者在 3 秒内读几次（容器里没有 `timeout` 时改为循环 4 次），
+后者用 `timeout 5` 限时，前后各打印一个标记，然后 `exit`。这一行以空格和 `unset HISTFILE` 开头，一般不会写进容器用户的 shell 历史记录；
+例外是 zsh 开了即时追加历史（`INC_APPEND_HISTORY` 或 `SHARE_HISTORY`）、又没开 `HIST_IGNORE_SPACE`，这时每次采样会在历史文件里记下这一行。
+程序只解析两个标记之间的内容；超时、登录失败、容器里没有 nvidia-smi、输出无法解析都按类别记在这个节点上，
+不影响其他节点和其他数据源；认证失败或请求过于频繁时本轮剩下的节点不再 exec。容器里卡住的查询靠命令里的 `timeout` 和行末的 `exit` 结束；
+超时的会话在被结束前还会尝试写入 Ctrl-C 和 `exit`，但这一步不一定能传到容器里。
+exec 需要终端，macOS 和 Linux 上用标准库的伪终端；Windows 上暂不支持。
+
 程序**不会**调用 `sco init`、`sco config` 或任何创建、删除、停止、修改类命令，也不会打开 `~/.sco`、`~/.config/sco` 等凭据文件；
-凭据只由 `sco` 自己读取。同一时间最多 3 个 `sco` 进程，单次调用超过 60 秒会被结束；面板退出或重启后端时，正在运行的 `sco` 调用也会被结束。
+凭据只由 `sco` 自己读取。普通的只读调用同一时间最多 3 个，单次超过 60 秒就结束；显卡采样的 exec 另算，同一时间最多 `gpu.concurrency` 个（最多 6），
+单次超过 `gpu.timeout_seconds` 就结束；面板退出或重启后端时，正在运行的这两类调用都会被结束。
 Windows 上调用 `sco` 时不弹出命令行窗口，结束调用时连同 `sco` 自己启动的子进程一起结束。
 
 ## 隐私与安全
@@ -382,6 +415,10 @@ Windows 上调用 `sco` 时不弹出命令行窗口，结束调用时连同 `sco
   这些信息本来就能通过 `sco` 看到。关掉 `show_other_users` 只会让“成员”页和成员导出只显示你自己，
   活跃任务和近期任务的导出总会包含所有人。分享导出文件或截图前请自行检查。
 - 任务详情里的 worker IP 只在打开详情时现取，不保存。
+- **显卡采样只碰你自己的节点**：只对账号名是你的、状态为运行中、并且有显卡的任务里处于 Running 的 worker 执行 exec，输入的是固定的只读查询，
+  不会修改容器里的任何东西，一般也不写 shell 的历史记录（例外见上文“读取哪些数据”一节）。保存下来的只有每张卡的利用率、显存、温度、功耗和容器内的进程号与显存，GPU 的 UUID 用完即丢；
+  另外，为了不让同一数据目录下的两份面板同时采样，库里会记下正在采样的面板的进程号和本机标识（主机名的散列，不是主机名本身）；
+  按节点的明细只保留 6 小时，平均值的趋势按 `retention_days` 保留。
 
 ## 已知限制
 
@@ -391,6 +428,9 @@ Windows 上调用 `sco` 时不弹出命令行窗口，结束调用时连同 `sco
   它无法预测之后别人的提交和闲时资源的回收，只能参考。
 - **AFS 用量精度只有 0.1 TB**（`sco` 就是这样显示的）。增速用最近 7 天的样本做线性拟合，至少要有 6 小时的数据；
   用量增长很慢时，“几天写满”的估计误差很大。
+- **Windows 上没有显卡采样**：`sco acp jobs exec` 需要终端，Windows 版暂未实现，页面和环境自检会注明；节点构成照常显示。
+- **显卡指标是抽样**：默认每 5 分钟采一轮，每次在几秒内读几次取平均，看不到两次采样之间的变化；节点多于每轮上限时，单个节点的采样间隔会更长。
+  “可能空闲”是按利用率和显存占用推断的，请结合任务自己的日志判断。
 - **“可能被回收”是推断**：闲时任务开跑后变成失败就会这样标注，可能是资源被回收，也可能是程序本身出错，请结合日志判断。
 - **统计只覆盖本机有记录的时间段**。第一次启动只回填最近 max(24, `history_hours`) + 24 小时提交的任务。
   回填还没完成或失败时，顶栏状态灯显示“回填中”或“回填失败”，受影响的数字会标注“还不完整”；
@@ -431,7 +471,8 @@ Windows 上调用 `sco` 时不弹出命令行窗口，结束调用时连同 `sco
 - 页面的最小宽度（`style.css` 里 `body` 的 `min-width: 880px`）要和 macOS 窗口的最小宽度（`main.swift` 里的 `kMinContentSize`）一致，改一处时另一处也要改。
 - **仓库里不能出现任何真实标识**：真实的工作空间名、账号名、UUID、集群名、IP。测试只用 `tests/fixtures/` 里已脱敏的样本
   （集群叫 `gpu-cluster-a` 之类，账号叫 `L900000001` 之类，工作空间叫 `demo-ws`）；新增样本前请先脱敏。截图只用演示模式。
-- 新的 `sco` 调用必须是只读命令，加进 `sco.py` 的 `ALLOWED_COMMANDS` 并补测试。
+- 新的 `sco` 调用必须是只读命令，加进 `sco.py` 的 `ALLOWED_COMMANDS` 并补测试。`acp jobs exec` 不进这个白名单，
+  只能经过 `Sco.gpu_query`；不要给它加参数，也不要让任何外部输入进入在容器里执行的命令。
 - 原始任务记录里的新字段只能通过 `model.normalize_job` 的白名单引入，不要把原始记录存起来或传给前端。
 
 ### 打包 Windows 和 Linux 应用
@@ -496,6 +537,9 @@ installers: <https://sco.sensecore.cn/registry/install.sh> for macOS and Linux, 
 and shows, in real time: running, starting and queued jobs and GPUs
 for the whole workspace and for you, split by cluster and by quota type (RESERVED / SPOT); queue-time statistics and a
 "how long would a 1-GPU spot job wait now" estimate; per-member usage; CCI apps; AFS quota usage; and events with desktop notifications.
+The overview shows your own usage only; workspace-wide figures have their own page. A "Nodes and GPUs" page shows how your running
+nodes are made up (1-, 2-, 4- and 8-GPU workers) and, from a read-only `nvidia-smi` query, per-GPU utilisation and memory,
+with temperature and power per node (every reading of a GPU on hover).
 
 - macOS app (menu bar + window, built on your Mac): `git clone https://github.com/Beiciccc/slai-sensecore-panel.git && cd slai-sensecore-panel && ./macos/install.sh --open`
 - Windows 10/11 (x64): download the installer (`SLAI-Panel-Setup-<version>-x64.exe`, per-user, no admin rights) or the portable zip
@@ -509,6 +553,8 @@ for the whole workspace and for you, split by cluster and by quota type (RESERVE
 - Try it without an account: `python3 -m scpanel serve --demo` (or `app --demo` for the Windows/Linux desktop app). Terminal view: `python3 -m scpanel top`.
 
 Only an allowlist of read-only `sco` commands can run (`acp jobs list/describe/get-workers`, `cci apps list`, `afs dir-quota list`, `version`).
+GPU sampling runs a read-only exec in your own running nodes: `acp jobs exec` is refused by the general entry point and can only be started by one
+method with validated job and worker names, typing a constant `nvidia-smi` query (every 5 minutes by default, can be turned off; not available on Windows).
 Other users' startup scripts, environment variables and mounts are dropped when a job record is first parsed and are never stored or served.
 The server binds to 127.0.0.1, checks the Host header and requires a token that is new on every launch; links handed to a browser
 carry a one-time launch code instead of the token. The code is licensed under MIT.

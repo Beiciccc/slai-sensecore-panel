@@ -63,7 +63,7 @@ def build(args, log_to_stderr=False, notifier=None):
     store = Store(paths.db_path(base))
     if args.demo:
         from .demo import FakeSco, seed_history
-        sco = FakeSco(latency=0.2)
+        sco = FakeSco(latency=0.2, exec_latency=0.3)
         cfg = cfg_store.get()
         seed_history(store, sco.world, cfg["user_name"], time.time())
     else:

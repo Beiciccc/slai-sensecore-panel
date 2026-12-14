@@ -12,7 +12,7 @@ ACTIVE_PHASES = ("queued", "starting", "running", "recovering", "stopping")
 # Fields of a normalized job, in the order normalize_job builds them (exports use this order).
 JOB_FIELDS = ("name", "uid", "display_name", "user", "mine", "cluster", "cluster_display", "quota",
               "priority", "spec", "spec_desc", "gpus", "mig", "cpu", "mem_gib", "nodes", "ready",
-              "state", "phase", "created", "started", "completed", "suspended", "updated", "image",
+              "node_gpus", "state", "phase", "created", "started", "completed", "suspended", "updated", "image",
               "wait_s", "run_s", "maybe_preempted")
 PENDING_STATES = ("STARTING", "INIT", "CREATING", "WAITING", "QUEUEING")
 
@@ -98,24 +98,29 @@ def normalize_job(raw, me="", now=0.0):
     cpu = mem = 0.0
     nodes = ready = 0
     spec = spec_desc = image = ""
+    per_node = {}  # GPUs per worker -> number of workers
     for ri, role in enumerate(roles):
         replicas = int(_num(role.get("total_replicas")))
         nodes += replicas
         specs = [s for s in _list(role.get("resource_spec")) if isinstance(s, dict)]
         if ri == 0:
             image = str(role.get("image_path") or "").rstrip("/").rsplit("/", 1)[-1]
+        role_gpus = 0
         for si, rs in enumerate(specs):
             if ri == 0 and si == 0:
                 spec = str(rs.get("name") or "")
                 spec_desc = str(rs.get("description") or "")
             ready += int(_num(rs.get("replicas")))
             req = _dict(rs.get("requests")) or _dict(rs.get("limits"))
+            role_gpus += int(_num(req.get("nvidia.com/gpu")))
             gpus += int(_num(req.get("nvidia.com/gpu"))) * replicas
             for key, val in req.items():
                 if isinstance(key, str) and key.startswith("nvidia.com/mig-"):
                     mig += int(_num(val)) * replicas
             cpu += _num(req.get("cpu")) * replicas
             mem += _num(req.get("memory")) * replicas
+        if replicas > 0:
+            per_node[role_gpus] = per_node.get(role_gpus, 0) + replicas
 
     user = str(ownership.get("user_name") or "")
     state = str(raw.get("state") or "").upper()
@@ -140,6 +145,7 @@ def normalize_job(raw, me="", now=0.0):
         "mem_gib": round(mem, 2),
         "nodes": nodes,
         "ready": ready,
+        "node_gpus": [[g, n] for g, n in sorted(per_node.items(), reverse=True)],
         "state": state,
         "phase": phase_of(state, started, ready),
         "created": created,
@@ -174,6 +180,30 @@ def refresh(job, now, me=None):
     job["maybe_preempted"] = (job.get("quota") == "SPOT" and job.get("state") == "FAILED"
                               and started is not None)
     return job
+
+
+def node_gpu_pairs(job):
+    """``[(GPUs per worker, number of workers), ...]`` of a job.
+
+    Records stored by older versions have no ``node_gpus``; their total is spread evenly over
+    the workers when it divides, and otherwise counted as one worker.
+    """
+    pairs = job.get("node_gpus")
+    if isinstance(pairs, list) and pairs:
+        out = []
+        for p in pairs:
+            if isinstance(p, (list, tuple)) and len(p) == 2:
+                g, n = int(p[0] or 0), int(p[1] or 0)
+                if n > 0:
+                    out.append((g, n))
+        if out:
+            return out
+    nodes, gpus = int(job.get("nodes") or 0), int(job.get("gpus") or 0)
+    if nodes > 0 and gpus % nodes == 0:
+        return [(gpus // nodes, nodes)]
+    if gpus or nodes:
+        return [(gpus, 1)]
+    return []
 
 
 def is_active(job):

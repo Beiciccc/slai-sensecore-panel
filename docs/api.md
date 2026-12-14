@@ -1,6 +1,6 @@
 # HTTP 接口与快照格式
 
-本文描述 `scpanel/server.py` 实际提供的接口，版本 0.2.0。前端页面、macOS 外壳和你自己的脚本都通过这些接口取数据。
+本文描述 `scpanel/server.py` 实际提供的接口，版本 0.3.0。前端页面、macOS 外壳和你自己的脚本都通过这些接口取数据。
 所有接口都只在本机 `127.0.0.1` 上提供，返回 UTF-8 JSON（导出接口除外）。
 
 ## 启动与发现
@@ -86,7 +86,7 @@ Cache-Control: no-store
 
 | 方法和路径 | 说明 |
 |---|---|
-| `GET /api/health` | `{"ok": true, "version": "0.2.0"}`，不需要令牌 |
+| `GET /api/health` | `{"ok": true, "version": "0.3.0"}`，不需要令牌 |
 | `GET /api/about` | `{"version", "demo", "data_dir", "python"}` |
 | `GET /api/snapshot` | 完整快照，见下文 |
 | `GET /api/summary` | 菜单栏用的小摘要 |
@@ -95,6 +95,9 @@ Cache-Control: no-store
 | `GET /api/jobs?scope=active\|recent&hours=24` | 任务列表 |
 | `GET /api/job?name=<任务名>` | 现查一个任务的详情和 worker |
 | `GET /api/events?after=<id>&limit=100` | 事件流 |
+| `GET /api/gpu` | 我的在跑节点最近一次的显卡明细和采样状态 |
+| `GET /api/gpu/history?hours=24` | 我的平均显卡利用率和显存占用的趋势 |
+| `POST /api/gpu/sample` | 立即采样一轮（至少隔 60 秒） |
 | `GET /api/config` | 当前完整配置 |
 | `POST /api/config` | 部分更新配置 |
 | `POST /api/refresh` | 立即采集一轮 |
@@ -105,7 +108,7 @@ Cache-Control: no-store
 ### GET /api/summary
 
 ```json
-{"status": "ok", "title": "...", "alerts": 0, "updated_at": "2026-12-07T21:33:28Z", "demo": false,
+{"status": "ok", "title": "...", "alerts": 0, "gpu_idle": 0, "updated_at": "2026-12-07T21:33:28Z", "demo": false,
  "mine": {"running_gpus": 27, "queued_gpus": 2, "running_jobs": 5, "queued_jobs": 1},
  "ws":   {"running_gpus": 113, "queued_gpus": 23, "running_jobs": 33, "queued_jobs": 7}}
 ```
@@ -115,7 +118,8 @@ Cache-Control: no-store
   `stale`（活跃任务还没成功过一次，或任一数据源过期）；其余为 `ok`。
 - `title`：没设置工作空间时是 `"未设置"`；否则是 `"▶<运行中任务数> ⏳<排队中任务数>"`，
   设置了账号名时用“我的”数字，否则用全空间的数字。
-- `alerts`：当前告警条数（快照里 `alerts` 的长度）。
+- `alerts`：当前告警条数，不含 `gpu_idle`（显卡“可能空闲”只在页面上提示，不让菜单栏和托盘显示告警符号、切换托盘图标）。
+- `gpu_idle`：当前 `gpu_idle` 告警的条数（每个有“可能空闲”显卡的任务一条）。
 - `updated_at`：活跃任务最近一次成功获取的 UTC 时间，从未成功时为空字符串。
 
 ### GET /api/history?hours=24
@@ -190,6 +194,50 @@ worker 信息不保存。
 事件类型见下文。macOS 外壳启动时先取最新 id 作为基线，之后每 15 秒用 `after` 轮询。
 Windows、Linux 桌面应用不轮询这个接口：它和后端在同一个进程里，采集器产生事件时直接调用它的通知器。
 
+### GET /api/gpu
+
+我的在跑节点最近一次的显卡数据，以及采样器的状态。`status` 与快照里的 `gpu` 相同（见下文），`nodes` 每个已知节点一行，
+包括已经知道 worker 名、但还没采样过的节点。
+
+```json
+{"status": {...},
+ "nodes": [{"key": "pt-abc12345:<uid>|pt-<uid>-worker-0", "job": "pt-abc12345", "uid": "<uid>",
+            "display_name": "grpo-1a2b", "cluster": "gpu-cluster-a", "cluster_display": "gpu_cluster_a",
+            "quota": "SPOT", "spec_desc": "8XN6lS-80GB", "node_gpus": 8, "worker": "pt-<uid>-worker-0",
+            "state": "ok", "t": 1796679208.6, "sampled_at": 1796679208.6, "stale": false,
+            "error": null, "error_kind": null, "ms": 9120, "samples": 6,
+            "gpus": [{"index": 0, "name": "H100 80GB HBM3", "util": 63.5, "mem_util": 21.0,
+                      "mem_used_mib": 65134, "mem_total_mib": 81559, "mem_pct": 79.9, "temp_c": 50,
+                      "power_w": 471.4, "power_limit_w": 700.0, "readings": 6, "procs": 3, "proc_mem_mib": 65112,
+                      "low": false, "idle_streak": 0, "idle_since": null, "maybe_idle": false}],
+            "procs": [{"gpu": 0, "pid": 799, "mem_mib": 21598}]}]}
+```
+
+- `state`：`ok`（最近一次采样成功）、`error`（最近一次失败，`error_kind`、`error` 给出原因；之前成功过时 `gpus` 仍是上次的数字）、
+  `pending`（还没采样）。`stale` 表示上次成功的采样早于新鲜期（`status.fresh_seconds`，见下文 `gpu`）。
+- `node_gpus`：这个 worker 应有的卡数（按任务规格）。`gpus` 按 `index` 排序，`name` 去掉了开头的 `NVIDIA `。
+- `util`、`mem_util`、`power_w` 是一次采样里几次读数的平均；`mem_used_mib`、`temp_c`、`power_limit_w` 取最后一次读数。
+  nvidia-smi 给出 `[N/A]` 或 `[Not Supported]` 的字段为 `null`。`mem_pct` = `mem_used_mib / mem_total_mib`。
+- `low`：利用率低于 5%。`maybe_idle`：连续 `idle_streak ≥ 2` 次采样利用率低于 5% 且显存占用低于 10%，`idle_since` 是这一段开始的采样时间。
+- `procs`：容器里使用显卡的进程（容器内的进程号和显存，MiB）；`gpu` 为 `null` 表示进程所在的卡不在查询结果里。GPU 的 UUID 只用来对应进程，不返回也不保存。
+
+### GET /api/gpu/history?hours=24
+
+`hours` 取 1 到 `retention_days × 24`。每轮采样后记一个点：当时所有新鲜样本（新鲜期内的最近一次成功采样，见下文 `gpu` 的 `fresh_seconds`）的平均值，
+超过 600 个点时按时间分桶平均。
+
+```json
+{"hours": 24, "points": [{"t": 1796679208.6, "util": 63.2, "mem_pct": 71.0, "mem_util": 20.8,
+                          "gpus": 120, "nodes": 38, "low": 5, "idle": 2}]}
+```
+
+### POST /api/gpu/sample
+
+页面上的“立即采样”。成功时唤醒采样线程，返回 `{"ok": true, "started": true, "running": false}`；
+一轮正在进行时（包括同一个数据目录下的另一份面板正在采样）返回 `{"ok": true, "started": false, "running": true}`，不另起一轮。距上次按下不到 60 秒时返回
+`429 {"ok": false, "reason": "rate_limited", "retry_after": 37, "error": "请 37 秒后再试"}`，并带 `Retry-After` 头。
+采样不可用时返回 `409`，`reason` 是 `unsupported`（Windows）、`disabled`（设置里关了）、`no_workspace` 或 `no_user`。
+
 ### GET /api/config 与 POST /api/config
 
 `GET` 返回完整配置（字段见 README 的配置表），包括 `ui`。`POST` 接受部分更新，例如：
@@ -198,7 +246,7 @@ Windows、Linux 桌面应用不轮询这个接口：它和后端在同一个进�
 {"poll_seconds": 45, "notify": {"queue_long_minutes": 60}}
 ```
 
-`notify` 里的键合并进现有设置，不会覆盖未提到的键；`ui` 则整个替换。未知键、类型不对或超出范围时返回 400 和中文说明，配置不变；
+`notify` 和 `gpu` 里的键合并进现有设置，不会覆盖未提到的键；`ui` 则整个替换。未知键、类型不对或超出范围时返回 400 和中文说明，配置不变；
 成功时返回新的完整配置，并唤醒采集线程按新配置立即跑一轮。只改 `ui` 时不唤醒采集线程、不重新同步，也不产生事件。
 如果面板运行期间 `config.json` 被手动改过（按修改时间、大小和 inode 判断），保存前先读回文件内容，再在它上面应用这次更新，
 所以手动修改不会被覆盖。读回的文件不是合法的 JSON 对象时返回 400，文件和配置都保持不变。
@@ -216,7 +264,9 @@ Windows、Linux 桌面应用不轮询这个接口：它和后端在同一个进�
   Program Files 普通用户不能写。`profile` 仍按原来的字符规则校验。
 - `ui`：页面的显示偏好，一个扁平对象，默认 `{}`。最多 24 项；键名必须匹配 `^[a-z][a-z0-9_]{0,31}$`；
   值只能是布尔值、有限的数字，或不超过 64 个字符、不含控制字符的字符串，否则返回 400。
-  页面用到的键有 `theme`（`auto`、`light` 或 `dark`）、`trend_scope`、`trend_metric`、`trend_range`、`queue_hours`、`queue_quota`、`last_seen_event`。
+  页面用到的键有 `theme`（`auto`、`light` 或 `dark`）、`trend_scope`、`trend_metric`、`trend_range`（全空间页的趋势）、
+  `mine_trend_metric`、`mine_trend_range`（总览里我的趋势）、`gpu_range`（显卡趋势）、`queue_hours`、`queue_quota`。
+  旧版本留下的 `last_seen_event`（事件未读位置）不再使用，留在配置里也没有影响。
   页面启动时从 `GET /api/config` 读取，改动后稍等片刻把整个对象 POST 回来；浏览器的 `localStorage` 只做缓存。
 
 ### POST /api/refresh 与 POST /api/notify-test
@@ -242,7 +292,7 @@ Windows、Linux 桌面应用不轮询这个接口：它和后端在同一个进�
 
 - `active` 和 `recent` 用同一个固定的字段顺序，也就是下文“任务字段”的顺序：`name`、`uid`、`display_name`、`user`、`mine`、
   `cluster`、`cluster_display`、`quota`、`priority`、`spec`、`spec_desc`、`gpus`、`mig`、`cpu`、`mem_gib`、`nodes`、`ready`、
-  `state`、`phase`、`created`、`started`、`completed`、`suspended`、`updated`、`image`、`wait_s`、`run_s`、`maybe_preempted`。
+  `node_gpus`、`state`、`phase`、`created`、`started`、`completed`、`suspended`、`updated`、`image`、`wait_s`、`run_s`、`maybe_preempted`。
   CSV 的列和 JSON 每一行的键都按这个顺序排列；没有任务时 CSV 也有表头。`users` 和 `clusters` 的列按第一次出现的顺序排列。
 - JSON：快照里对应的数组（时间是 epoch 秒）。
 - CSV：UTF-8 带 BOM（方便 Excel 打开）。嵌套对象展开成 `by_quota.SPOT.running_gpus` 这样的列名，列表写成 JSON 字符串，
@@ -256,9 +306,10 @@ Windows、Linux 桌面应用不轮询这个接口：它和后端在同一个进�
             {"name": "能看到我的账号", "ok": false, "detail": "...", "warn": true}]}
 ```
 
-依次检查：找到 sco、sco 版本、工作空间可列任务、能看到我的账号、CCI 应用可读、AFS 可读、数据目录可写。
+依次检查：找到 sco、sco 版本、工作空间可列任务、能看到我的账号、CCI 应用可读、AFS 可读、显卡采样、数据目录可写。
+“显卡采样”只看这台电脑能不能用、设置里开没开，不执行 exec；Windows 上它是带 `warn` 的项（暂不支持，节点构成照常显示）。
 带 `"warn": true` 的项是新账号也可能出现的情况，不算硬性失败（`python3 -m scpanel doctor` 的退出码也不把它们算进去）。
-找不到 sco 时只返回第一项。
+找不到 sco 时只返回第一项；没有伪终端的平台（Windows）上还会接着返回“显卡采样”这一项。
 
 ## 快照（GET /api/snapshot）
 
@@ -279,6 +330,8 @@ Windows、Linux 桌面应用不轮询这个接口：它和后端在同一个进�
 | `users` | 成员行；`show_other_users` 为 `false` 时只有自己 |
 | `cci_apps` | CCI 应用 |
 | `afs` | AFS 配额块，没有数据时为 `null` |
+| `node_mix` | 我的在跑节点和排队请求按每个 worker 卡数的构成，见下文 |
+| `gpu` | 显卡采样的状态和我的显卡汇总，见下文 |
 | `alerts` | 当前仍成立的告警 |
 | `events` | 最近 50 条事件（新的在前） |
 | `collector` | 采集统计：`cycles`、`cycle_ms`、`last_cycle_at`、`described`、`deleted`、`describe_failed`、`vanished_pending` |
@@ -355,6 +408,7 @@ Windows、Linux 桌面应用不轮询这个接口：它和后端在同一个进�
 | `gpus`, `mig` | 总卡数（每副本卡数 × 副本数，跨角色求和）；MIG 份数单独计入 `mig` |
 | `cpu`, `mem_gib` | 总 vCPU 和内存（GiB） |
 | `nodes`, `ready` | 副本总数；已就绪副本数 |
+| `node_gpus` | 每个副本（worker）的卡数及副本数，`[[每副本卡数, 副本数], ...]`，按卡数降序，例如 `[[8, 2]]`。CSV 导出里写成 JSON 字符串 |
 | `state`, `phase` | 原始状态和归类后的阶段，见下表 |
 | `created`, `started`, `completed`, `suspended`, `updated` | epoch 秒，没有时为 `null` |
 | `image` | 镜像路径的最后一段 |
@@ -378,6 +432,64 @@ Windows、Linux 桌面应用不轮询这个接口：它和后端在同一个进�
 所以 `recent` 和 `/api/jobs?scope=recent` 里可能有两条同名记录，区分时请同时看 `uid`。`/api/job?name=` 返回 sco 现在按这个名字查到的那一次运行。
 页面打开某一行的详情时会比较 `uid`（任一方没有 `uid` 时比较精确到秒的创建时间）。
 查到的不是同一次运行时，抽屉里显示本机记录的那一行，并提供切换到最新一次运行的按钮。
+
+### node_mix
+
+只统计我的任务（`config.user_name`）；没设置账号名时 `me` 为 `false`，各项都是 0。
+
+```json
+{"me": true,
+ "running": {"nodes": 12, "gpus": 40, "jobs": 9,
+             "by_gpus": [{"gpus": 1, "nodes": 5, "gpu_total": 5, "jobs": 5, "standard": true,
+                          "models": [{"name": "H100 80GB HBM3", "nodes": 5}]},
+                         {"gpus": 2, "nodes": 3, "gpu_total": 6, "jobs": 2, "standard": true, "models": [...]},
+                         {"gpus": 4, ...}, {"gpus": 8, ...}],
+             "other": {"nodes": 0, "gpus": 0},
+             "by_quota": {"SPOT": {"nodes": 11, "gpus": 39, "jobs": 8, "by_gpus": [...]}, "RESERVED": {...}},
+             "by_cluster": [{"name": "gpu-cluster-a", "display_name": "gpu_cluster_a", "kind": "computing",
+                             "nodes": 7, "gpus": 23, "jobs": 5, "by_gpus": [...], "by_quota": {...}}],
+             "models": [{"name": "H100 80GB HBM3", "source": "nvidia-smi", "nodes": 10, "gpus": 36},
+                        {"name": "1XN6lS-80GB", "source": "spec", "nodes": 2, "gpus": 4}]},
+ "queued": {"nodes": 2, "gpus": 9, "jobs": 2, "by_gpus": [...], "other": {...}, "by_quota": {...}}}
+```
+
+- 节点是 worker（副本）：一个 8 卡 × 2 副本的任务算 2 个 8 卡节点。卡数取任务规格里每个副本的卡数（见任务字段 `node_gpus`）。
+- `running` 只算阶段为 `running` 的任务，`queued` 只算 `queued`。`by_gpus` 按卡数升序，1、2、4、8 卡总是列出（可能为 0），
+  其他卡数（包括 0 卡的 CPU 或 MIG 节点）`standard` 为 `false`，并汇总在 `other` 里。
+- 型号：采样到的 nvidia-smi 名称（`source: "nvidia-smi"`），还没采样时用任务规格描述（`source: "spec"`）。
+
+### gpu
+
+```json
+{"enabled": true, "supported": true, "reason": null, "reason_text": null,
+ "interval_seconds": 300, "concurrency": 3, "timeout_seconds": 45, "max_nodes": 64,
+ "running": false, "elsewhere": false, "next_round_at": 1796679508.6, "manual_min_interval": 60, "manual_ready_at": null,
+ "nodes_known": 52, "fresh_seconds": 900, "period_seconds": 300,
+ "round": {"started_at": 1796679208.6, "finished_at": 1796679301.2, "duration_s": 92.6, "length_s": 92.6, "manual": false,
+           "nodes_total": 52, "planned": 40, "sampled": 38, "failed": 2, "skipped": 12, "not_ready": 0,
+           "worker_lists": 3, "aborted": null, "errors": {"timeout": 1, "smi_error": 1}},
+ "summary": {"nodes": 38, "gpus": 120, "avg_util": 63.2, "avg_mem_pct": 71.0, "avg_mem_util": 20.8,
+             "low_gpus": 5, "idle_gpus": 2, "power_w": 41250.3, "temp_max": 78, "newest_at": 1796679301.0,
+             "oldest_at": 1796678700.4, "models": [{"name": "H100 80GB HBM3", "gpus": 120}]},
+ "errors": {"timeout": 1},
+ "thresholds": {"low_util_pct": 5.0, "idle_mem_pct": 10.0, "idle_streak": 2}}
+```
+
+- `reason`：不采样的原因，`unsupported`（这台电脑没有伪终端，即 Windows）、`disabled`、`no_workspace`、`no_user`；能采样时为 `null`。
+  `reason_text` 是给页面看的中文说明。
+- `round`：上一轮。`planned` 是这一轮采的节点数（不超过 `max_nodes`），`skipped` 是没轮到的节点（因为上限、`get-workers` 次数用完或本轮提前结束），
+  下一轮先采它们；`not_ready` 是还不是 Running 的 worker；`worker_lists` 是这一轮调用 `get-workers` 的次数（不超过 `max_nodes`）；
+  `aborted` 是本轮提前结束的原因（`auth`、`rate_limited` 或 `not_installed`：换一个节点也会一样失败，所以遇到第一个就停），正常结束时为 `null`；
+  `errors` 按错误类型计数（见文末“显卡采样的错误类型”）。`failed` 也包括取 worker 列表失败的任务（`errors.workers`）。
+  `duration_s` 是这一轮的实际用时（不含电脑睡眠的时间）；`length_s` 是算轮距用的用时，一般等于 `duration_s`；本轮提前结束、或者所有节点都失败时，沿用上一轮完整的用时。
+- `period_seconds`：轮距，即两轮开始之间的时间，`max(间隔, 一轮用时 + 半个间隔)`。一轮比半个间隔长时，下一轮在它结束半个间隔后才开始。
+- `fresh_seconds`：新鲜期。一个节点最近一次成功采样在这段时间以内才算进汇总、趋势和“可能空闲”。
+  它是 `max(3 × 轮距, 15 分钟, min((轮数 + 1) × 轮距, 6 小时))`，轮数是轮完一圈要几轮，即 `ceil(节点数 / max_nodes)`。
+- `summary`：我的在跑节点里新鲜样本的平均值；`errors` 是最近一次采样失败的节点数，按类型。
+- `manual_ready_at`：“立即采样”下一次可用的时间；`next_round_at`：下一轮计划开始的时间（上一轮开始后一个间隔；上一轮实际用时超过半个间隔时，还要在它结束半个间隔之后）。快照里的 `running` 可能晚一轮采集才更新，
+  所以“节点与显卡”页在采样进行中改看 `/api/gpu` 的实时状态；两份里取较新的一份，改了采样设置或账号后不会停在旧状态。
+- `elsewhere`：同一个数据目录下的另一份面板正在采样。这时 `running` 是 `false`、`next_round_at` 是 `null`，这一份等它的结果，
+  “立即采样”返回 `{"ok": true, "started": false, "running": true}`。那一份被强行结束、来不及收尾时，它的进程不在了，这里马上变回 `false`。
 
 ### users
 
@@ -418,8 +530,9 @@ Windows、Linux 桌面应用不轮询这个接口：它和后端在同一个进�
 | `queue_long` | `warn` | 我的任务排队超过 `queue_long_minutes`；带 `job` 字段 |
 | `afs_high` | `warn` | AFS 用量达到 `afs_warn_pct` |
 | `reserved_idle` | `warn` | 我的标准卡没用满已超过 `reserved_idle_minutes` |
+| `gpu_idle` | `warn` | 我的某个任务有显卡“可能空闲”（连续两次采样利用率低于 5% 且显存占用低于 10%），每个任务一条；带 `job` 字段 |
 
-每条告警有 `kind`、`level`、`title`、`body`。
+每条告警有 `kind`、`level`、`title`、`body`。`gpu_idle` 不计入 `/api/summary` 的 `alerts`（单独计在 `gpu_idle`），所以不会让菜单栏和托盘进入告警状态。
 
 ## 事件类型
 
@@ -440,6 +553,7 @@ Windows、Linux 桌面应用不轮询这个接口：它和后端在同一个进�
 | `source_recovered` | info | 上述数据源恢复 | 是 |
 | `afs_detected` | info | 自动识别出 AFS 卷 | 否 |
 | `notify_test` | warn | 设置页点了“发送测试通知” | 是 |
+| `gpu_idle` | warn | 我的节点上有显卡“可能空闲”；同一节点同一段空闲只记一次。只在 `notify.gpu_idle` 打开时才写入事件并通知 | `notify.gpu_idle`（默认关） |
 
 所有通知都受 `notify.enabled` 总开关控制（测试通知除外）。
 
@@ -457,3 +571,19 @@ Windows、Linux 桌面应用不轮询这个接口：它和后端在同一个进�
 | `not_installed` | 找不到或无法启动 sco |
 | `server` | 其他错误（包括面板退出时被中止的调用） |
 | `forbidden_command` | 不在只读白名单里的命令（程序内部保护，正常使用不会出现） |
+
+### 显卡采样的错误类型
+
+显卡采样失败时，节点的 `error_kind` 和每轮的 `errors` 用下面这些类型。它们只记在这个节点（或任务）上，不影响 `sources` 里的数据源。
+
+| `kind` | 含义 |
+|---|---|
+| `timeout` | 单个节点的 exec 超过 `gpu.timeout_seconds` 没有完成 |
+| `auth` | `sco` 报认证错误（401/403、AccessKey 或签名错误） |
+| `login` | `sco` 没能进入容器（没有看到开始标记就退出了） |
+| `no_nvidia_smi` | 容器里没有 nvidia-smi（多见于 CPU 任务） |
+| `smi_error` | nvidia-smi 运行了，但没有输出任何显卡行（例如驱动不可用） |
+| `parse` | 输出不完整或无法解析 |
+| `not_found` | 任务或 worker 已不存在（之后会重新取 worker 列表） |
+| `workers` | 取这个任务的 worker 列表失败（只出现在 `round.errors` 里） |
+| `rate_limited`、`not_installed`、`server` | 与上表相同 |

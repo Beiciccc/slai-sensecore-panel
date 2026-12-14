@@ -120,6 +120,40 @@ def _dur(seconds):
     return "%d分" % m if m < 60 else "%d时%02d分" % (m // 60, m % 60)
 
 
+def _mix_text(mix):
+    parts = ["%d卡×%d" % (r["gpus"], r["nodes"]) for r in mix.get("by_gpus") or [] if r["nodes"]]
+    return "  ".join(parts) if parts else "无"
+
+
+def node_lines(snap, now):
+    """My node composition and average GPU use, for the terminal views."""
+    out = []
+    mix = snap.get("node_mix") or {}
+    run, queued = mix.get("running") or {}, mix.get("queued") or {}
+    if run or queued:
+        text = "节点    在跑 %d 个节点 / %d 卡：%s" % (run.get("nodes", 0), run.get("gpus", 0), _mix_text(run))
+        if queued.get("nodes"):
+            text += "   排队 %d 个节点 / %d 卡：%s" % (queued["nodes"], queued["gpus"], _mix_text(queued))
+        out.append(text)
+    g = snap.get("gpu")
+    if g:
+        summ = g.get("summary") or {}
+        if g.get("reason") in ("unsupported", "disabled"):
+            out.append("显卡    %s" % ("本平台暂不支持显卡采样" if g["reason"] == "unsupported" else "显卡采样已关闭"))
+        elif summ.get("gpus"):
+            text = "显卡    平均利用率 %s%%  显存占用 %s%%  采样 %d 张卡 / %d 个节点（%s）" % (
+                _num(summ.get("avg_util")), _num(summ.get("avg_mem_pct")), summ["gpus"], summ.get("nodes", 0),
+                _ago(summ.get("newest_at"), now))
+            if summ.get("low_gpus"):
+                text += "  低利用率 %d 张" % summ["low_gpus"]
+            if summ.get("idle_gpus"):
+                text += "（可能空闲 %d 张）" % summ["idle_gpus"]
+            out.append(text)
+        else:
+            out.append("显卡    还没有采样数据")
+    return out
+
+
 def render_text(snap, width=100, now=None):
     now = now or time.time()
     cfg = snap["config"]
@@ -147,6 +181,8 @@ def render_text(snap, width=100, now=None):
             mine["reserved_running_gpus"], mine["reserved_quota_gpus"], mine["gpu_hours_24h"]))
         lines.append("        24h 完成 %d   失败 %d（其中可能被回收 %d）" % (
             mine["finished_24h"], mine["failed_24h"], mine["maybe_preempted_24h"]))
+    if cfg["user_name"]:
+        lines.extend(node_lines(snap, now))
     lines.append("CCI     应用 %d 个，运行中 %d 个" % (cci["apps"], cci["running"]))
     afs = snap.get("afs")
     if afs:
@@ -348,6 +384,13 @@ def cmd_doctor(args):
 def cmd_snapshot(args):
     base, cfg_store, store, sco, notifier, collector = build(args)
     snap = collector.run_cycle(backfill="sync")
+    if args.demo:
+        # The demo answers the GPU query instantly, so take one round to fill in the figures.
+        # Against the real workspace the latest saved samples are shown instead of running
+        # a round of exec from a one-off command.
+        collector.gpu.run_round()
+        collector.rebuild_snapshot()
+        snap = collector.snapshot()
     if args.json:
         print(json.dumps(snap, ensure_ascii=False, indent=1))
     else:

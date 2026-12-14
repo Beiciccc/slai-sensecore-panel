@@ -5,12 +5,14 @@ import stat
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from _util import NOW, fixture_text
 
 from scpanel.collector import Collector
 from scpanel.config import ConfigStore
 from scpanel.model import parse_time
+from scpanel import sco as sco_mod
 from scpanel.sco import Sco, rfc3339
 from scpanel.store import Store
 
@@ -594,6 +596,152 @@ class SourceTests(CollectorTestCase):
         for needle in ("startup_script", "base64 -d", '"env"', "SECRET_TOKEN", "/tmp/job.sh"):
             self.assertNotIn(needle, blob)
             self.assertNotIn(needle.encode(), db)
+
+
+class IdleSco(WorldSco):
+    """WorldSco whose GPU query reports one idle GPU and one busy GPU."""
+
+    def __init__(self):
+        WorldSco.__init__(self)
+        self.tty_calls = []
+
+    def _exec_tty(self, args, script, timeout):
+        from scpanel.sco import MARK_APPS, MARK_BEGIN, MARK_END, MARK_GPU
+        self.tty_calls.append(list(args))
+        rows = ["0, NVIDIA H100 80GB HBM3, GPU-a, 0, 0, 300, 81559, 30, 70.00, 700.00",
+                "1, NVIDIA H100 80GB HBM3, GPU-b, 90, 40, 70000, 81559, 70, 650.00, 700.00"]
+        return "\r\n".join([MARK_BEGIN, MARK_GPU] + rows + [MARK_APPS, MARK_END]) + "\r\n"
+
+
+class GpuCollectorTests(CollectorTestCase):
+    def setUp(self):
+        CollectorTestCase.setUp(self)
+        # The stand-in answers the query itself, so this runs on systems without a pseudo-terminal too.
+        patcher = mock.patch.object(sco_mod, "tty_supported", lambda: True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.sco = IdleSco()
+        self.col = Collector(self.cfg, self.store, self.sco, self.notifier, clock=lambda: self.now[0])
+        self.col.gpu.supported = True
+
+    def test_snapshot_has_my_node_mix_and_gpu_status(self):
+        self.sco.add(raw_job("pt-mine0001", "RUNNING", NOW - 3600, started=NOW - 3000, gpus=8))
+        self.sco.add(raw_job("pt-mine0002", "QUEUEING", NOW - 600, gpus=2))
+        self.sco.add(raw_job("pt-other001", "RUNNING", NOW - 3600, started=NOW - 3000, user="L900000002", gpus=4))
+        snap = self.cycle()
+        run = snap["node_mix"]["running"]
+        self.assertEqual((run["nodes"], run["gpus"]), (1, 8))
+        self.assertEqual(next(r for r in run["by_gpus"] if r["gpus"] == 8)["nodes"], 1)
+        self.assertEqual(snap["node_mix"]["queued"]["gpus"], 2)
+        self.assertEqual(snap["gpu"]["summary"]["gpus"], 0)
+        self.assertEqual(self.sco.tty_calls, [])  # a collection round never execs
+        self.assertNotIn("acp jobs get-workers", [" ".join(c[:3]) for c in self.sco.calls])
+
+    def test_idle_gpus_become_an_alert_and_no_notification_by_default(self):
+        self.sco.add(raw_job("pt-mine0001", "RUNNING", NOW - 3600, started=NOW - 3000, gpus=2))
+        self.cycle()
+        self.col.gpu.run_round()
+        self.now[0] += 300
+        self.col.gpu.run_round()
+        snap = self.cycle(1)
+        alerts = [a for a in snap["alerts"] if a["kind"] == "gpu_idle"]
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0]["job"], "pt-mine0001")
+        self.assertEqual(snap["gpu"]["summary"]["idle_gpus"], 1)
+        self.assertEqual(snap["node_mix"]["running"]["models"][0]["name"], "H100 80GB HBM3")
+        self.assertNotIn("gpu_idle", self.kinds())
+        self.assertEqual(self.notifier.sent, [])
+        # Only the Running worker of the fixture was sampled, and only my job.
+        self.assertTrue(all(a[4].endswith("-worker-0") for a in self.sco.tty_calls))
+
+    def test_idle_notification_when_turned_on(self):
+        self.cfg.update({"notify": {"gpu_idle": True}})
+        self.sco.add(raw_job("pt-mine0001", "RUNNING", NOW - 3600, started=NOW - 3000, gpus=2))
+        self.cycle()
+        for _ in range(3):
+            self.col.gpu.run_round()
+            self.now[0] += 300
+        self.assertEqual(self.kinds().count("gpu_idle"), 1)
+        self.assertEqual(len(self.notifier.sent), 1)
+        self.assertIn("可能空闲", self.notifier.sent[0][0])
+
+    def test_workspace_change_resets_sampling(self):
+        self.sco.add(raw_job("pt-mine0001", "RUNNING", NOW - 3600, started=NOW - 3000, gpus=2))
+        self.cycle()
+        self.col.gpu.run_round()
+        self.assertEqual(self.cycle(1)["gpu"]["summary"]["gpus"], 2)
+        self.cfg.update({"workspace": "other-ws"})
+        snap = self.cycle(30)
+        self.assertEqual(snap["gpu"]["summary"]["gpus"], 0)
+        self.assertIsNone(snap["gpu"]["round"])
+
+    def test_account_change_clears_the_gpu_figures(self):
+        self.sco.add(raw_job("pt-mine0001", "RUNNING", NOW - 3600, started=NOW - 3000, gpus=2))
+        self.cycle()
+        self.col.gpu.run_round()
+        self.assertEqual(len(self.store.gpu_history_since(0)), 1)
+        self.assertEqual(len(self.store.latest_gpu_nodes(0)), 1)
+        jobs_before = len(self.store.jobs_in_window(0))
+        self.cfg.update({"user_name": "L900000099"})
+        snap = self.cycle(30)
+        self.assertEqual(self.store.gpu_history_since(0), [])
+        self.assertEqual(self.store.latest_gpu_nodes(0), [])
+        self.assertIsNone(snap["gpu"]["round"])
+        self.assertEqual(snap["gpu"]["summary"]["gpus"], 0)
+        # Same workspace: the job cache stays.
+        self.assertEqual(len(self.store.jobs_in_window(0)), jobs_before)
+
+    def test_account_changed_while_the_panel_was_not_running(self):
+        self.sco.add(raw_job("pt-mine0001", "RUNNING", NOW - 3600, started=NOW - 3000, gpus=2))
+        self.cycle()
+        self.col.gpu.run_round()
+        self.col.stop()
+        self.cfg.update({"user_name": "L900000099"})
+        self.col = Collector(self.cfg, self.store, self.sco, self.notifier, clock=lambda: self.now[0])
+        self.col.gpu.supported = True
+        snap = self.cycle(60)
+        self.assertEqual(self.store.gpu_history_since(0), [])
+        self.assertIsNone(snap["gpu"]["round"])
+        # Restarting with the same account keeps them.
+        self.col.gpu.run_round()
+        self.col.stop()
+        self.col = Collector(self.cfg, self.store, self.sco, self.notifier, clock=lambda: self.now[0])
+        self.col.gpu.supported = True
+        self.cycle(60)
+        self.assertEqual(len(self.store.gpu_history_since(0)), 1)
+
+    def test_doctor_reports_gpu_sampling(self):
+        from scpanel import collector as collector_mod
+        # A stand-in path: the check must not depend on sco being installed on this machine.
+        self.sco.executable = lambda: "/fake/sco"
+        checks = {c["name"]: c for c in collector_mod.doctor_checks(self.cfg.get(), self.sco, self.tmp.name)}
+        c = checks["显卡采样"]
+        supported = collector_mod.tty_supported()
+        if supported:
+            self.assertTrue(c["ok"])
+            self.assertIn("只读 exec", c["detail"])
+        else:
+            self.assertFalse(c["ok"])
+            self.assertTrue(c["warn"])
+        self.cfg.update({"gpu": {"enabled": False}})
+        checks = {c["name"]: c for c in collector_mod.doctor_checks(self.cfg.get(), self.sco, self.tmp.name)}
+        if supported:
+            self.assertIn("关闭", checks["显卡采样"]["detail"])
+        self.assertEqual(self.sco.tty_calls, [])
+
+    def test_doctor_without_sco_still_says_when_sampling_cannot_work_here(self):
+        from scpanel import collector as collector_mod
+        self.sco.executable = lambda: None
+        with mock.patch.object(collector_mod, "tty_supported", lambda: False):
+            checks = collector_mod.doctor_checks(self.cfg.get(), self.sco, self.tmp.name)
+        self.assertEqual([c["name"] for c in checks], ["找到 sco", "显卡采样"])
+        self.assertFalse(checks[1]["ok"])
+        self.assertTrue(checks[1]["warn"])
+        self.assertIn("本平台暂不支持显卡采样", checks[1]["detail"])
+        # Where exec can run, a missing sco is the only thing reported.
+        with mock.patch.object(collector_mod, "tty_supported", lambda: True):
+            checks = collector_mod.doctor_checks(self.cfg.get(), self.sco, self.tmp.name)
+        self.assertEqual([c["name"] for c in checks], ["找到 sco"])
 
 
 class StopTests(unittest.TestCase):

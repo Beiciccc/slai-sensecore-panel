@@ -230,5 +230,63 @@ class AfsTests(unittest.TestCase):
         self.assertIsNone(metrics.afs_block(None, "vol", "/x", []))
 
 
+
+class NodeCompositionTests(unittest.TestCase):
+    def mixjob(self, name, per, n, phase="running", quota="SPOT", cluster="gpu-cluster-a", user="L900000001",
+               uid=None, spec="8XN6lS-80GB"):
+        j = job(name, phase, cluster=cluster, quota=quota, gpus=per * n, user=user)
+        j.update(uid=uid or name, nodes=n, node_gpus=[[per, n]], spec_desc=spec)
+        return j
+
+    def by(self, mix):
+        return {r["gpus"]: (r["nodes"], r["gpu_total"], r["jobs"]) for r in mix["by_gpus"]}
+
+    def test_running_nodes_grouped_by_gpus_per_worker(self):
+        jobs = [self.mixjob("pt-a", 1, 1), self.mixjob("pt-b", 1, 1), self.mixjob("pt-c", 2, 1),
+                self.mixjob("pt-d", 4, 1, quota="RESERVED"), self.mixjob("pt-e", 8, 2, cluster="gpu-cluster-b"),
+                self.mixjob("pt-f", 3, 1), self.mixjob("pt-g", 0, 1, spec="1Xn6lv-3g-40g-40GB"),
+                self.mixjob("pt-other", 8, 4, user="L900000002"),
+                self.mixjob("pt-q1", 8, 1, phase="queued"), self.mixjob("pt-q2", 1, 1, phase="queued"),
+                self.mixjob("pt-s", 2, 1, phase="starting")]
+        mix = metrics.node_composition(jobs, "L900000001", {"pt-e:pt-e": "H100 80GB HBM3"})
+        self.assertTrue(mix["me"])
+        run = mix["running"]
+        self.assertEqual(self.by(run), {0: (1, 0, 1), 1: (2, 2, 2), 2: (1, 2, 1), 3: (1, 3, 1), 4: (1, 4, 1),
+                                        8: (2, 16, 1)})
+        self.assertEqual((run["nodes"], run["gpus"], run["jobs"]), (8, 27, 7))
+        self.assertEqual(run["other"], {"nodes": 2, "gpus": 3})
+        self.assertEqual([r["standard"] for r in run["by_gpus"]], [False, True, True, False, True, True])
+        self.assertEqual(run["by_quota"]["RESERVED"]["nodes"], 1)
+        self.assertEqual(run["by_quota"]["SPOT"]["gpus"], 23)
+        clusters = {c["name"]: c for c in run["by_cluster"]}
+        self.assertEqual(clusters["gpu-cluster-b"]["nodes"], 2)
+        self.assertEqual(clusters["gpu-cluster-b"]["by_quota"]["SPOT"]["gpus"], 16)
+        self.assertEqual(clusters["gpu-cluster-a"]["gpus"], 11)
+        models = {(m["name"], m["source"]): m["gpus"] for m in run["models"]}
+        self.assertEqual(models[("H100 80GB HBM3", "nvidia-smi")], 16)
+        self.assertEqual(models[("8XN6lS-80GB", "spec")], 11)
+        eight = next(r for r in run["by_gpus"] if r["gpus"] == 8)
+        self.assertEqual(eight["models"], [{"name": "H100 80GB HBM3", "nodes": 2}])
+        q = mix["queued"]
+        self.assertEqual(self.by(q)[8], (1, 8, 1))
+        self.assertEqual(self.by(q)[1], (1, 1, 1))
+        self.assertEqual((q["nodes"], q["gpus"]), (2, 9))
+        self.assertEqual(q["by_quota"]["SPOT"]["nodes"], 2)
+
+    def test_standard_sizes_are_always_listed(self):
+        mix = metrics.node_composition([], "L900000001")
+        self.assertEqual([r["gpus"] for r in mix["running"]["by_gpus"]], [1, 2, 4, 8])
+        self.assertEqual(mix["running"]["nodes"], 0)
+        none = metrics.node_composition([self.mixjob("pt-a", 1, 1)], "")
+        self.assertFalse(none["me"])
+        self.assertEqual(none["running"]["nodes"], 0)
+
+    def test_records_without_per_worker_counts(self):
+        j = job("pt-old", "running", gpus=16)
+        j.update(nodes=2, spec_desc="8XN6lS-80GB")
+        mix = metrics.node_composition([j], "L900000001")
+        self.assertEqual(self.by(mix["running"])[8], (2, 16, 1))
+
+
 if __name__ == "__main__":
     unittest.main()

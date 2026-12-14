@@ -146,5 +146,64 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(len(self.store.recent_events()), 1)
 
 
+
+class GpuStoreTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = Store(os.path.join(self.tmp.name, "panel.db"))
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def test_latest_record_per_node(self):
+        self.store.add_gpu_nodes(NOW - 600, [{"key": "a|w0", "v": 1}, {"key": "b|w0", "v": 1}])
+        self.store.add_gpu_nodes(NOW, [{"key": "a|w0", "v": 2}])
+        latest = {r["key"]: r["v"] for r in self.store.latest_gpu_nodes(NOW - 3600)}
+        self.assertEqual(latest, {"a|w0": 2, "b|w0": 1})
+        self.assertEqual({r["key"] for r in self.store.latest_gpu_nodes(NOW - 60)}, {"a|w0"})
+        self.store.add_gpu_nodes(NOW, [])
+
+    def test_prune_keeps_details_shorter(self):
+        self.store.add_gpu_point({"t": NOW - 7 * 3600, "util": 50.0})
+        self.store.add_gpu_point({"t": NOW, "util": 60.0})
+        self.store.add_gpu_nodes(NOW - 7 * 3600, [{"key": "a|w0"}])
+        self.store.add_gpu_nodes(NOW, [{"key": "b|w0"}])
+        self.store.prune(NOW - 14 * 86400, detail_cutoff=NOW - 6 * 3600)
+        self.assertEqual(len(self.store.gpu_history_since(0)), 2)
+        self.assertEqual([r["key"] for r in self.store.latest_gpu_nodes(0)], ["b|w0"])
+        self.store.prune(NOW - 3600)
+        self.assertEqual([p["util"] for p in self.store.gpu_history_since(0)], [60.0])
+
+    def test_reset_and_schema_version(self):
+        self.store.add_gpu_point({"t": NOW, "util": 1.0})
+        self.store.add_gpu_nodes(NOW, [{"key": "a|w0"}])
+        self.store.kv_set("ws:gpu_round_at", NOW)
+        self.store.reset_workspace_data()
+        self.assertEqual(self.store.gpu_history_since(0), [])
+        self.assertEqual(self.store.latest_gpu_nodes(0), [])
+        self.assertIsNone(self.store.kv_get("ws:gpu_round_at"))
+        db = sqlite3.connect(self.store.path)
+        try:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
+        finally:
+            db.close()
+
+    def test_reset_gpu_data_keeps_everything_else(self):
+        self.store.add_gpu_point({"t": NOW, "util": 1.0})
+        self.store.add_gpu_nodes(NOW, [{"key": "a|w0"}])
+        self.store.add_history({"t": NOW, "ws": {}, "mine": {}, "c": {}})
+        for k in ("ws:gpu_round_at", "ws:gpu_round", "ws:watermark", "workspace"):
+            self.store.kv_set(k, NOW)
+        self.store.reset_gpu_data()
+        self.assertEqual(self.store.gpu_history_since(0), [])
+        self.assertEqual(self.store.latest_gpu_nodes(0), [])
+        self.assertIsNone(self.store.kv_get("ws:gpu_round_at"))
+        self.assertIsNone(self.store.kv_get("ws:gpu_round"))
+        self.assertEqual(self.store.kv_get("ws:watermark"), NOW)
+        self.assertEqual(self.store.kv_get("workspace"), NOW)
+        self.assertEqual(len(self.store.history_since(0)), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

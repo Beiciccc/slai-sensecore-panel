@@ -49,6 +49,9 @@ jobs:
           python -m scpanel snapshot --demo > "$RUNNER_TEMP/snapshot.txt"
           python -m scpanel snapshot --demo --json > "$RUNNER_TEMP/snapshot.json"
           python -c "import json, sys; s = json.load(open(sys.argv[1], encoding='utf-8', errors='replace')); assert s['demo'] and not s['setup_required'] and s['jobs']" "$RUNNER_TEMP/snapshot.json"
+          # Node composition and GPU figures: sampled in the demo where there is a pseudo-terminal
+          # (Linux, macOS), reported as unsupported on Windows.
+          python -c "import json, os, sys; s = json.load(open(sys.argv[1], encoding='utf-8', errors='replace')); m = s['node_mix']['running']; g = s['gpu']; assert m['nodes'] > 0 and {1, 2, 4, 8} <= {r['gpus'] for r in m['by_gpus']}, m; assert (g['summary']['gpus'] > 0 and g['round']['sampled'] > 0) if os.name == 'posix' else g['reason'] == 'unsupported', g" "$RUNNER_TEMP/snapshot.json"
 
       - name: Check front-end syntax
         run: |

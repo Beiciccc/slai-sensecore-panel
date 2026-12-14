@@ -8,7 +8,7 @@ from scpanel.model import find_afs_volume, normalize_job, parse_time, phase_of
 
 ME = "L900000001"
 WHITELIST = {"name", "uid", "display_name", "user", "mine", "cluster", "cluster_display", "quota", "priority",
-             "spec", "spec_desc", "gpus", "mig", "cpu", "mem_gib", "nodes", "ready", "state", "phase",
+             "spec", "spec_desc", "gpus", "mig", "cpu", "mem_gib", "nodes", "ready", "node_gpus", "state", "phase",
              "created", "started", "completed", "suspended", "updated", "image", "wait_s", "run_s",
              "maybe_preempted"}
 
@@ -200,6 +200,33 @@ class VolumeTests(unittest.TestCase):
         self.assertIsNone(find_afs_volume(raw, ME, "/elsewhere"))
         self.assertIsNone(find_afs_volume(raw, "L900000099", "/L900000099"))
         self.assertIsNone(find_afs_volume(raw, "", "/x"))
+
+
+
+class NodeGpuTests(unittest.TestCase):
+    def raw(self, roles):
+        return {"name": "pt-multi001", "state": "RUNNING", "ownership": {"user_name": ME},
+                "roles": [{"total_replicas": n, "resource_spec": [{"replicas": n, "requests": {
+                    "nvidia.com/gpu": str(g), "cpu": "8", "memory": "64"}}]} for g, n in roles]}
+
+    def test_gpus_per_worker(self):
+        j = normalize_job(self.raw([(8, 2)]), ME, NOW)
+        self.assertEqual(j["node_gpus"], [[8, 2]])
+        self.assertEqual((j["gpus"], j["nodes"]), (16, 2))
+        mixed = normalize_job(self.raw([(8, 1), (4, 3), (8, 1)]), ME, NOW)
+        self.assertEqual(mixed["node_gpus"], [[8, 2], [4, 3]])
+        self.assertEqual(model.node_gpu_pairs(mixed), [(8, 2), (4, 3)])
+        cpu = normalize_job(self.raw([(0, 1)]), ME, NOW)
+        self.assertEqual(cpu["node_gpus"], [[0, 1]])
+        self.assertEqual(normalize_job({"name": "pt-x"}, ME, NOW)["node_gpus"], [])
+        for j in by_name(normalize_job(r, ME, NOW) for r in fixture_json("jobs_list.json")).values():
+            self.assertEqual(sum(g * n for g, n in j["node_gpus"]), j["gpus"])
+
+    def test_older_records_without_the_field(self):
+        self.assertEqual(model.node_gpu_pairs({"gpus": 16, "nodes": 2}), [(8, 2)])
+        self.assertEqual(model.node_gpu_pairs({"gpus": 3, "nodes": 2}), [(3, 1)])
+        self.assertEqual(model.node_gpu_pairs({"gpus": 0, "nodes": 0}), [])
+        self.assertEqual(model.node_gpu_pairs({"gpus": 4, "nodes": 1, "node_gpus": [["x"]]}), [(4, 1)])
 
 
 if __name__ == "__main__":

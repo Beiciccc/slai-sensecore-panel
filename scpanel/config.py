@@ -40,6 +40,16 @@ DEFAULTS = {
         "afs_warn_pct": 90,
         "reserved_idle_minutes": 10,
         "source_error_cycles": 3,
+        "gpu_idle": False,
+    },
+    # GPU sampling: a read-only nvidia-smi query run over `sco acp jobs exec` in my own
+    # running nodes (see gpu.py).
+    "gpu": {
+        "enabled": True,
+        "interval_seconds": 300,
+        "concurrency": 3,
+        "timeout_seconds": 45,
+        "max_nodes": 64,
     },
     "port": 8765,
     # Display preferences of the web page (theme, chart ranges, ...). A flat object
@@ -78,7 +88,16 @@ _NOTIFY_INT_RANGES = {
     "reserved_idle_minutes": (0, 1440),
     "source_error_cycles": (1, 100),
 }
-_NOTIFY_BOOLS = ("enabled", "job_running", "job_finished", "job_failed")
+_NOTIFY_BOOLS = ("enabled", "job_running", "job_finished", "job_failed", "gpu_idle")
+_GPU_INT_RANGES = {
+    "interval_seconds": (120, 86400),
+    "concurrency": (1, 6),
+    "timeout_seconds": (20, 300),
+    "max_nodes": (1, 1000),
+}
+_GPU_BOOLS = ("enabled",)
+# Nested objects whose keys are merged into the current values on update.
+_NESTED = ("notify", "gpu")
 
 _LABELS = {
     "poll_seconds": "任务轮询间隔",
@@ -93,6 +112,10 @@ _LABELS = {
     "afs_warn_pct": "AFS 告警阈值",
     "reserved_idle_minutes": "标准卡空闲阈值",
     "source_error_cycles": "数据源失败轮数",
+    "interval_seconds": "显卡采样间隔",
+    "concurrency": "显卡采样并发数",
+    "timeout_seconds": "显卡采样单次超时",
+    "max_nodes": "每轮最多采样节点数",
 }
 
 
@@ -131,7 +154,7 @@ def _as_str(key, value, pattern, what, max_len=256):
     if not isinstance(value, str):
         raise ConfigError("%s 必须是字符串" % key)
     value = value.strip()
-    if len(value) > max_len or (pattern is not None and not pattern.match(value)):
+    if len(value) > max_len or (pattern is not None and not pattern.fullmatch(value)):
         raise ConfigError("%s 只能包含%s" % (key, what))
     return value
 
@@ -191,6 +214,19 @@ def validate_value(key, value):
                 out[k] = _as_int(k, v, lo, hi)
             else:
                 raise ConfigError("未知的通知设置：%s" % k)
+        return out
+    if key == "gpu":
+        if not isinstance(value, dict):
+            raise ConfigError("gpu 必须是对象")
+        out = {}
+        for k, v in value.items():
+            if k in _GPU_BOOLS:
+                out[k] = _as_bool("gpu." + k, v)
+            elif k in _GPU_INT_RANGES:
+                lo, hi = _GPU_INT_RANGES[k]
+                out[k] = _as_int(k, v, lo, hi)
+            else:
+                raise ConfigError("未知的显卡采样设置：%s" % k)
         return out
     raise ConfigError("未知的设置项：%s" % key)
 
@@ -314,8 +350,8 @@ def apply_patch(current, patch, from_api=False):
         checked = validate_value(key, value)
         if key == "sco_path" and from_api and checked and checked != current.get("sco_path"):
             check_trusted_sco(checked)
-        if key == "notify":
-            new["notify"].update(checked)
+        if key in _NESTED:
+            new[key].update(checked)
         else:
             new[key] = checked
     return new
@@ -329,12 +365,12 @@ def from_file_data(data):
     for key, value in data.items():
         if key not in DEFAULTS:
             continue
-        if key == "notify" and isinstance(value, dict):
+        if key in _NESTED and isinstance(value, dict):
             for k, v in value.items():
                 try:
-                    cfg["notify"].update(validate_value("notify", {k: v}))
+                    cfg[key].update(validate_value(key, {k: v}))
                 except ConfigError as e:
-                    log.warning("ignoring config notify.%s: %s", k, e)
+                    log.warning("ignoring config %s.%s: %s", key, k, e)
             continue
         try:
             cfg[key] = validate_value(key, value)

@@ -275,7 +275,7 @@
    * opts:
    *   times: [epoch, ...]
    *   series: [{label, color, values: [number|null, ...], area: bool}]
-   *   height, yFmt(v), yAxisFmt(v), integer, domain: [t0, t1]
+   *   height, yFmt(v), yAxisFmt(v), integer, domain: [t0, t1], yMax (fixed top of the scale)
    *   title(t, i) -> string, extra(i) -> [{label, value}]
    *   endLabels (default true), dots (draw a marker on each point), ariaLabel
    */
@@ -312,7 +312,8 @@
     series.forEach(function (s) {
       s.values.forEach(function (v) { if (v !== null && v !== undefined && v > maxV) maxV = v; });
     });
-    var ys = yTicks(maxV * 1.05, H < 160 ? 3 : 4, o.integer);
+    // yMax fixes the top of the scale (for example 100 for percentages).
+    var ys = o.yMax ? yTicks(Math.max(o.yMax, maxV), H < 160 ? 3 : 4, o.integer) : yTicks(maxV * 1.05, H < 160 ? 3 : 4, o.integer);
     function X(t) { return m.l + (t - t0) / (t1 - t0) * pw; }
     function Y(v) { return m.t + ph - (v / ys.max) * ph; }
 

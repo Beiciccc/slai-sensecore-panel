@@ -415,5 +415,35 @@ class StoreTests(unittest.TestCase):
             self.assertTrue(cs.get()["notify"]["enabled"])
 
 
+
+class GpuSettingsTests(unittest.TestCase):
+    def test_defaults(self):
+        g = config.DEFAULTS["gpu"]
+        self.assertEqual(g, {"enabled": True, "interval_seconds": 300, "concurrency": 3, "timeout_seconds": 45,
+                             "max_nodes": 64})
+        self.assertFalse(config.DEFAULTS["notify"]["gpu_idle"])
+
+    def test_patch_merges_and_validates(self):
+        cfg = config.apply_patch(config.DEFAULTS, {"gpu": {"interval_seconds": 600}, "notify": {"gpu_idle": True}})
+        self.assertEqual(cfg["gpu"]["interval_seconds"], 600)
+        self.assertEqual(cfg["gpu"]["concurrency"], 3)  # untouched keys stay
+        self.assertTrue(cfg["notify"]["gpu_idle"])
+        for bad, text in (({"interval_seconds": 119}, "显卡采样间隔"), ({"concurrency": 7}, "显卡采样并发数"),
+                          ({"concurrency": 0}, "显卡采样并发数"), ({"timeout_seconds": 5}, "显卡采样单次超时"),
+                          ({"max_nodes": 0}, "每轮最多采样节点数"), ({"enabled": "maybe"}, "gpu.enabled"),
+                          ({"command": "nvidia-smi"}, "未知的显卡采样设置")):
+            with self.assertRaises(config.ConfigError) as ctx:
+                config.apply_patch(config.DEFAULTS, {"gpu": bad})
+            self.assertIn(text, str(ctx.exception))
+        with self.assertRaises(config.ConfigError):
+            config.apply_patch(config.DEFAULTS, {"gpu": "on"})
+
+    def test_bad_file_values_fall_back_one_by_one(self):
+        cfg = config.from_file_data({"gpu": {"interval_seconds": 10, "concurrency": 2, "x": 1}})
+        self.assertEqual(cfg["gpu"]["interval_seconds"], 300)
+        self.assertEqual(cfg["gpu"]["concurrency"], 2)
+        self.assertNotIn("x", cfg["gpu"])
+
+
 if __name__ == "__main__":
     unittest.main()

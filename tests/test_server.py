@@ -425,6 +425,20 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(s["title"], "▶%d ⏳%d" % (ws["running_jobs"], ws["queued_jobs"]))
         self.assertEqual(json.loads(json.dumps(s))["mine"], None)
 
+    def test_possibly_idle_gpus_do_not_raise_the_menu_bar_alert(self):
+        from scpanel.desktop import core
+        snap = copy.deepcopy(self.collector.snapshot())
+        idle = {"kind": "gpu_idle", "level": "warn", "title": "显卡可能空闲", "body": "x", "job": "pt-a"}
+        snap["alerts"] = [idle, dict(idle, job="pt-b")]
+        s = build_summary(snap)
+        self.assertEqual((s["alerts"], s["gpu_idle"]), (0, 2))
+        # The tray and menu bar read only `alerts`: no warning sign, no alert icon.
+        self.assertEqual(core.icon_state_for("ready", s, 0), "normal")
+        self.assertNotIn(core.WARN, core.status_title("ready", s, 0))
+        snap["alerts"].append({"kind": "afs_high", "level": "warn", "title": "AFS 存储快满了", "body": ""})
+        s = build_summary(snap)
+        self.assertEqual((s["alerts"], s["gpu_idle"]), (1, 2))
+
     def test_history_and_waits(self):
         h = self.get_json("/api/history?hours=24")
         self.assertEqual(h["hours"], 24)
@@ -614,6 +628,53 @@ class ServerTests(unittest.TestCase):
         resp, data = self.request("POST", "/api/notify-test", token=True)
         self.assertEqual(resp.status, 200)
         self.assertTrue(json.loads(data)["ok"])
+
+    def test_gpu_endpoints(self):
+        snap = self.get_json("/api/snapshot")
+        self.assertIn("node_mix", snap)
+        sizes = [r["gpus"] for r in snap["node_mix"]["running"]["by_gpus"]]
+        self.assertTrue({1, 2, 4, 8} <= set(sizes))
+        self.assertEqual(sizes, sorted(sizes))
+        for key in ("enabled", "supported", "interval_seconds", "max_nodes", "summary", "round", "reason"):
+            self.assertIn(key, snap["gpu"])
+        self.collector.gpu.run_round()
+        d = self.get_json("/api/gpu")
+        self.assertEqual(set(d), {"status", "nodes"})
+        if self.collector.gpu.supported:
+            ok = [n for n in d["nodes"] if n["state"] == "ok"]
+            self.assertTrue(ok)
+            g = ok[0]["gpus"][0]
+            for key in ("index", "name", "util", "mem_util", "mem_used_mib", "mem_total_mib", "mem_pct", "temp_c",
+                        "power_w", "power_limit_w", "procs", "low", "maybe_idle"):
+                self.assertIn(key, g)
+            self.assertNotIn("uuid", json.dumps(d))
+            self.assertGreater(d["status"]["summary"]["gpus"], 0)
+        else:
+            self.assertEqual(d["status"]["reason"], "unsupported")
+        h = self.get_json("/api/gpu/history?hours=6")
+        self.assertEqual(h["hours"], 6)
+        if self.collector.gpu.supported:
+            self.assertTrue(h["points"])
+            self.assertEqual(set(h["points"][-1]) >= {"t", "util", "mem_pct", "gpus", "low", "idle"}, True)
+        resp, _ = self.request("GET", "/api/gpu")
+        self.assertEqual(resp.status, 401)
+
+    def test_gpu_sample_button(self):
+        resp, _ = self.request("POST", "/api/gpu/sample")
+        self.assertEqual(resp.status, 403)
+        resp, data = self.request("POST", "/api/gpu/sample", token=True, body={})
+        if not self.collector.gpu.supported:
+            self.assertEqual(resp.status, 409)
+            self.assertEqual(json.loads(data)["reason"], "unsupported")
+            return
+        self.assertEqual(resp.status, 200, data)
+        self.assertTrue(json.loads(data)["ok"])
+        resp, data = self.request("POST", "/api/gpu/sample", token=True, body={})
+        self.assertEqual(resp.status, 429)
+        body = json.loads(data)
+        self.assertEqual(body["reason"], "rate_limited")
+        self.assertIn("秒后再试", body["error"])
+        self.assertEqual(resp.getheader("Retry-After"), str(body["retry_after"]))
 
     def test_busy_port_falls_back(self):
         other = make_server(self.app, self.port)

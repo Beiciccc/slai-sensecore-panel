@@ -11,7 +11,7 @@ import threading
 
 from .model import ACTIVE_PHASES, end_time, job_key
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 # One row per run: a job name can be reused once the earlier job is deleted, so rows are
 # keyed by name and uid (see model.job_key).
@@ -40,6 +40,11 @@ CREATE INDEX IF NOT EXISTS events_t ON events(t);
 CREATE TABLE IF NOT EXISTS afs_samples (t REAL NOT NULL, used_bytes INTEGER, quota_bytes INTEGER);
 CREATE INDEX IF NOT EXISTS afs_samples_t ON afs_samples(t);
 CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS gpu_history (t REAL NOT NULL, data TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS gpu_history_t ON gpu_history(t);
+CREATE TABLE IF NOT EXISTS gpu_nodes (t REAL NOT NULL, node TEXT NOT NULL, data TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS gpu_nodes_t ON gpu_nodes(t);
+CREATE INDEX IF NOT EXISTS gpu_nodes_node ON gpu_nodes(node, t);
 """
 
 _UPSERT = """
@@ -72,7 +77,9 @@ class Store:
             self._db.commit()
 
     def _migrate(self):
-        """Version 1 keyed jobs by name only: drop that cache and let the collector refill it."""
+        """Version 1 keyed jobs by name only: drop that cache and let the collector refill it.
+
+        Version 3 only added the GPU tables, which the schema script creates."""
         version = self._db.execute("PRAGMA user_version").fetchone()[0]
         if version >= SCHEMA_VERSION:
             return
@@ -213,21 +220,69 @@ class Store:
                              (key, json.dumps(value)))
             self._db.commit()
 
+    # --------------------------------------------------------------- gpu
+
+    def add_gpu_point(self, point):
+        """One averaged GPU sample of all my nodes (the trend)."""
+        with self._lock:
+            self._db.execute("INSERT INTO gpu_history (t, data) VALUES (?, ?)",
+                             (point["t"], json.dumps(point, separators=(",", ":"))))
+            self._db.commit()
+
+    def gpu_history_since(self, since):
+        return [json.loads(r["data"]) for r in
+                self._rows("SELECT data FROM gpu_history WHERE t >= ? ORDER BY t", (since,))]
+
+    def add_gpu_nodes(self, t, nodes):
+        """Latest record of each sampled node; kept only for a short time (see prune)."""
+        rows = [(t, n["key"], json.dumps(n, ensure_ascii=False, separators=(",", ":"))) for n in nodes]
+        if not rows:
+            return
+        with self._lock:
+            self._db.executemany("INSERT INTO gpu_nodes (t, node, data) VALUES (?, ?, ?)", rows)
+            self._db.commit()
+
+    def latest_gpu_nodes(self, since):
+        """The newest saved record of each node written at or after ``since``."""
+        rows = self._rows(
+            "SELECT g.data FROM gpu_nodes g JOIN (SELECT node, MAX(t) AS mt FROM gpu_nodes WHERE t >= ? "
+            "GROUP BY node) m ON g.node = m.node AND g.t = m.mt", (since,))
+        out, seen = [], set()
+        for r in rows:
+            rec = json.loads(r["data"])
+            if rec.get("key") not in seen:
+                seen.add(rec.get("key"))
+                out.append(rec)
+        return out
+
     # ----------------------------------------------------------- upkeep
 
-    def prune(self, cutoff):
+    def prune(self, cutoff, detail_cutoff=None):
+        """Drop data older than ``cutoff``; per-node GPU rows older than ``detail_cutoff`` too."""
         with self._lock:
             self._db.execute("DELETE FROM jobs WHERE active = 0 AND COALESCE(ended, created, 0) < ?",
                              (cutoff,))
             self._db.execute("DELETE FROM history WHERE t < ?", (cutoff,))
             self._db.execute("DELETE FROM events WHERE t < ?", (cutoff,))
             self._db.execute("DELETE FROM afs_samples WHERE t < ?", (cutoff,))
+            self._db.execute("DELETE FROM gpu_history WHERE t < ?", (cutoff,))
+            self._db.execute("DELETE FROM gpu_nodes WHERE t < ?",
+                             (cutoff if detail_cutoff is None else max(cutoff, detail_cutoff),))
+            self._db.commit()
+
+    def reset_gpu_data(self):
+        """Drop the GPU trend and per-node rows (used when the account changes: they were
+        sampled from the previous account's nodes)."""
+        with self._lock:
+            for table in ("gpu_history", "gpu_nodes"):
+                self._db.execute("DELETE FROM %s" % table)
+            self._db.execute("DELETE FROM kv WHERE k IN ('ws:gpu_round', 'ws:gpu_round_at')")
             self._db.commit()
 
     def reset_workspace_data(self):
         """Drop cached jobs and samples (used when the workspace changes)."""
         with self._lock:
-            for table in ("jobs", "history", "afs_samples"):
+            for table in ("jobs", "history", "afs_samples", "gpu_history", "gpu_nodes"):
                 self._db.execute("DELETE FROM %s" % table)
             self._db.execute("DELETE FROM kv WHERE k LIKE 'ws:%'")
             self._db.commit()

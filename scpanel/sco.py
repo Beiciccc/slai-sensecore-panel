@@ -3,6 +3,11 @@
 Every invocation goes through :meth:`Sco.run`, which checks the allowlist
 before any process is started. Output parsers for the JSON and table formats
 printed by ``sco`` also live here.
+
+The one exception to "list and describe only" is ``acp jobs exec``, used to read
+GPU figures with nvidia-smi. It is not reachable through :meth:`Sco.run`: only
+:meth:`Sco.gpu_query` may start it, with a fixed argument shape (validated names,
+no other flags) and a constant command line typed into the container shell.
 """
 
 import calendar
@@ -11,11 +16,14 @@ import logging
 import ntpath
 import os
 import re
+import select
 import shutil
 import signal
+import struct
 import subprocess
 import threading
 import time
+import warnings
 
 log = logging.getLogger("scpanel.sco")
 
@@ -25,6 +33,7 @@ CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 CREATE_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
 TASKKILL_TIMEOUT = 5
 
+# Commands any caller may run through Sco.run. All of them only read.
 ALLOWED_COMMANDS = (
     ("acp", "jobs", "list"),
     ("acp", "jobs", "describe"),
@@ -33,6 +42,8 @@ ALLOWED_COMMANDS = (
     ("afs", "dir-quota", "list"),
     ("version",),
 )
+# Allowed only through Sco.gpu_query (see check_exec_command); Sco.run refuses it.
+EXEC_COMMAND = ("acp", "jobs", "exec")
 FORBIDDEN_FLAGS = ("--debug",)
 
 ACTIVE_STATES = (
@@ -42,6 +53,11 @@ ACTIVE_STATES = (
 ACTIVE_FILTER = " OR ".join('state="%s"' % s for s in ACTIVE_STATES)
 
 JOB_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
+# Worker (pod) names, e.g. "pt-<32 hex digits>-worker-0": lower-case letters, digits and
+# inner hyphens, at most 128 characters. They never start with "-", so cannot pass as a flag.
+WORKER_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,126}[a-z0-9])?$")
+_WORKSPACE_RE = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
+_PROFILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _NO_ITEMS_RE = re.compile(r"^no\s+[\w\s-]*\s+found\.?$", re.I)
 
 DEFAULT_TIMEOUT = 60
@@ -49,6 +65,99 @@ DEFAULT_PAGE_SIZE = 200
 MIN_PAGE_SIZE = 25
 DEFAULT_MAX_PAGES = 20
 MAX_CONCURRENCY = 3
+
+# ------------------------------------------------------- GPU query over exec
+#
+# `sco acp jobs exec` needs a terminal. It is started on a pseudo-terminal; once the
+# container shell is up, the constant line below is typed into it and everything printed
+# between the two markers is read back. The markers are written split in two ("__X""Y__")
+# so the shell's echo of the typed line never contains them.
+
+MARK_BEGIN = "__SCPANEL_BEGIN__"
+MARK_END = "__SCPANEL_END__"
+MARK_GPU = "__SCPANEL_GPU__"
+MARK_APPS = "__SCPANEL_APPS__"
+MARK_NO_SMI = "__SCPANEL_NOSMI__"
+
+GPU_QUERY_FIELDS = ("index,name,uuid,utilization.gpu,utilization.memory,memory.used,memory.total,"
+                    "temperature.gpu,power.draw,power.limit")
+GPU_APPS_FIELDS = "gpu_uuid,pid,used_memory"
+# Utilisation is averaged over several readings taken during one exec: a single reading
+# is often 0 on a busy GPU. `timeout` plus nvidia-smi's own loop gives about six readings
+# in three seconds; containers without `timeout` take four readings one second apart.
+GPU_SAMPLE_SECONDS = 3
+GPU_SAMPLE_LOOP_MS = 500
+GPU_FALLBACK_READINGS = 4
+# The process list is read once, also under `timeout` when the container has it: nvidia-smi
+# can hang on a GPU in a bad state, and the end marker must still come out.
+GPU_APPS_SECONDS = 5
+
+
+def _split_marker(mark):
+    half = len(mark) // 2
+    return '"%s""%s"' % (mark[:half], mark[half:])
+
+
+def _gpu_query_script():
+    """The line typed into the container shell.
+
+    - The leading space and ``unset HISTFILE`` keep the line (and the session) out of the
+      shell history file: a space-prefixed line is not recorded where HISTCONTROL has
+      ignorespace, and without HISTFILE an interactive bash or zsh saves no history on exit.
+      The exception is a zsh with INC_APPEND_HISTORY or SHARE_HISTORY and without
+      HIST_IGNORE_SPACE: it writes each line as soon as it is entered, before it runs.
+    - ``echo`` before the begin marker puts the marker at the start of a line even when a
+      shell without line editing (dash, busybox sh) prints its prompt right before running a
+      line that was typed ahead of it.
+    - ``T`` and ``S`` are ``timeout`` and ``5`` when the container has ``timeout``; otherwise
+      both are empty and ``$T $S`` expands to nothing (in sh, bash and zsh alike).
+    - The trailing ``exit`` ends the shell as soon as the end marker is out, so nothing is
+      left running in the container if the local side goes away.
+    """
+    smi = "nvidia-smi --query-gpu=$Q $F"
+    return (
+        " unset HISTFILE; echo; echo {begin}; "
+        "if command -v nvidia-smi >/dev/null 2>&1; then "
+        "Q={fields}; F=--format=csv,noheader,nounits; T=; S=; "
+        "command -v timeout >/dev/null 2>&1 && T=timeout && S={apps_secs}; echo {gpu}; "
+        "if [ -n \"$T\" ]; then timeout {secs} {smi} -lms {ms}; "
+        "else for i in {loop}; do {smi}; sleep 1; done; fi; "
+        "echo {apps}; $T $S nvidia-smi --query-compute-apps={apps_fields} $F; "
+        "else echo {nosmi}; fi; "
+        "echo {end}; exit"
+    ).format(begin=_split_marker(MARK_BEGIN), end=_split_marker(MARK_END),
+             gpu=_split_marker(MARK_GPU), apps=_split_marker(MARK_APPS),
+             nosmi=_split_marker(MARK_NO_SMI), fields=GPU_QUERY_FIELDS, smi=smi,
+             secs=GPU_SAMPLE_SECONDS, ms=GPU_SAMPLE_LOOP_MS, apps_secs=GPU_APPS_SECONDS,
+             loop=" ".join(str(i + 1) for i in range(GPU_FALLBACK_READINGS)),
+             apps_fields=GPU_APPS_FIELDS)
+
+
+# Built from the constants above only; nothing from configuration or job data goes in.
+GPU_QUERY_SCRIPT = _gpu_query_script()
+
+EXEC_TIMEOUT = 45
+# sco needs a few seconds to connect before the container shell reads input (measured
+# about six seconds for the whole login).
+EXEC_LOGIN_WAIT = 6.0
+EXEC_EXIT_WAIT = 3.0
+# After a timeout, Ctrl-C and "exit" are typed and the session gets this long to end by
+# itself before it is killed. This is best effort: when sco leaves the local terminal in
+# cooked mode, Ctrl-C only interrupts sco itself and never reaches the container.
+EXEC_ABORT_WAIT = 1.0
+EXEC_MAX_OUTPUT = 1 << 20
+MAX_EXEC_CONCURRENCY = 6
+# Rows and columns of the pseudo-terminal, wide enough that nothing wraps.
+_WINSIZE = struct.pack("HHHH", 60, 240, 0, 0)
+
+UNSUPPORTED_TTY = "本平台暂不支持显卡采样（sco exec 需要伪终端，Windows 上还没有实现）"
+
+_ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][0-9A-Za-z]|\x1b[@-Z\\-_=>]")
+
+
+def tty_supported():
+    """Whether exec can run here: it needs a pseudo-terminal (macOS and Linux)."""
+    return os.name == "posix" and hasattr(os, "forkpty")
 
 
 class ScoError(Exception):
@@ -60,16 +169,71 @@ class ScoError(Exception):
         self.message = message or kind
 
 
-def check_command(args):
-    """Raise ScoError(kind="forbidden_command") unless ``args`` is an allowed read-only call."""
-    if not isinstance(args, (list, tuple)) or not args or not all(isinstance(a, str) for a in args):
-        raise ScoError("forbidden_command", "invalid argument list")
-    if not any(tuple(args[:len(path)]) == path for path in ALLOWED_COMMANDS):
-        raise ScoError("forbidden_command", "not an allowed read-only command: %s" % " ".join(args[:3]))
+def _check_flags(args):
     for a in args:
         for part in a.split("=", 1):
             if part.split("=", 1)[0] in FORBIDDEN_FLAGS:
                 raise ScoError("forbidden_command", "flag not allowed: --debug")
+
+
+def check_command(args):
+    """Raise ScoError(kind="forbidden_command") unless ``args`` is an allowed read-only call.
+
+    ``acp jobs exec`` is always refused here; only :meth:`Sco.gpu_query` may run it.
+    """
+    if not isinstance(args, (list, tuple)) or not args or not all(isinstance(a, str) for a in args):
+        raise ScoError("forbidden_command", "invalid argument list")
+    if tuple(args[:len(EXEC_COMMAND)]) == EXEC_COMMAND:
+        raise ScoError("forbidden_command", "exec is only allowed through the GPU query")
+    if not any(tuple(args[:len(path)]) == path for path in ALLOWED_COMMANDS):
+        raise ScoError("forbidden_command", "not an allowed read-only command: %s" % " ".join(args[:3]))
+    _check_flags(args)
+
+
+def check_exec_command(args):
+    """Raise ScoError(kind="forbidden_command") unless ``args`` is exactly
+    ``acp jobs exec --workspace-name=<ws> --worker-name=<worker> <job> [--profile=<p>]``
+    with every value matching its strict pattern."""
+    if not isinstance(args, (list, tuple)) or not all(isinstance(a, str) for a in args):
+        raise ScoError("forbidden_command", "invalid argument list")
+    if len(args) not in (6, 7) or tuple(args[:3]) != EXEC_COMMAND:
+        raise ScoError("forbidden_command", "unexpected exec arguments")
+    ws_flag, worker_flag, job = args[3], args[4], args[5]
+    ok = (ws_flag.startswith("--workspace-name=") and _WORKSPACE_RE.fullmatch(ws_flag.split("=", 1)[1])
+          and worker_flag.startswith("--worker-name=")
+          and WORKER_NAME_RE.fullmatch(worker_flag.split("=", 1)[1])
+          and JOB_NAME_RE.fullmatch(job))
+    if ok and len(args) == 7:
+        ok = args[6].startswith("--profile=") and _PROFILE_RE.fullmatch(args[6].split("=", 1)[1])
+    if not ok:
+        raise ScoError("forbidden_command", "unexpected exec arguments")
+    _check_flags(args)
+
+
+# Control characters other than newline and tab. sco exec starts each chunk of the
+# container's output with a stray \x01 (the stream id of its framing), so a marker line
+# can read "\x01__SCPANEL_END__".
+_CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
+
+def strip_terminal(text):
+    """Terminal output -> plain text: escape sequences, carriage returns and other control
+    characters removed."""
+    return _CTRL_RE.sub("", _ANSI_RE.sub("", text or "").replace("\r", ""))
+
+
+def marked_section(text):
+    """The lines printed between the begin and end markers, or None if either is missing."""
+    lines = strip_terminal(text).split("\n")
+    begin = None
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if begin is None:
+            if s == MARK_BEGIN:
+                begin = i
+        elif s == MARK_END:
+            return "\n".join(lines[begin + 1:i])
+    return None
 
 
 def classify_error(message):
@@ -469,6 +633,152 @@ def _system_tool(name, environ=None):
     return name
 
 
+class _TtyChild:
+    """A sco process on a pseudo-terminal (POSIX only).
+
+    The child is a session leader (forkpty calls setsid), so its process group id is its
+    pid and one killpg ends it together with anything it started. Reaping and the
+    registry entry change together under ``lock``, so Sco.kill_all, which signals under
+    the same lock, never signals a pid that was already reaped and could be reused.
+    """
+
+    def __init__(self, argv, env, lock, registry):
+        import fcntl
+        import termios
+        self.lock = lock
+        self.registry = registry
+        self.status = None
+        with warnings.catch_warnings():
+            # Python 3.12 warns about forking a multi-threaded process. The child only
+            # sets the window size and calls execve, so it never touches locks that
+            # another thread could have held at the moment of the fork.
+            warnings.simplefilter("ignore", DeprecationWarning)
+            pid, fd = os.forkpty()
+        if pid == 0:  # child
+            try:
+                try:
+                    fcntl.ioctl(1, termios.TIOCSWINSZ, _WINSIZE)
+                except Exception:
+                    pass
+                os.execve(argv[0], argv, env)
+            except BaseException:
+                pass
+            os._exit(127)
+        self.pid, self.fd = pid, fd
+        registry.add(pid)
+
+    def poll(self):
+        """Reap the child if it has exited; True once it has."""
+        with self.lock:
+            if self.status is None and self.pid in self.registry:
+                try:
+                    pid, status = os.waitpid(self.pid, os.WNOHANG)
+                except ChildProcessError:
+                    pid, status = self.pid, 0
+                if pid:
+                    self.status = status
+                    self.registry.discard(self.pid)
+            return self.status is not None
+
+    def read(self, timeout):
+        """Bytes from the terminal; b"" at end of output; None if nothing came in ``timeout``."""
+        try:
+            ready, _, _ = select.select([self.fd], [], [], max(0.0, timeout))
+        except (OSError, ValueError):
+            return b""
+        if not ready:
+            return None
+        try:
+            return os.read(self.fd, 65536)
+        except OSError:  # EIO once the other side of the terminal is closed
+            return b""
+
+    def write(self, data):
+        try:
+            os.write(self.fd, data)
+            return True
+        except OSError:
+            return False
+
+    def close(self):
+        """Close the terminal, kill the process group if still running, and reap it."""
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+        with self.lock:
+            if self.status is None and self.pid in self.registry:
+                for kill in (os.killpg, os.kill):
+                    try:
+                        kill(self.pid, signal.SIGKILL)
+                        break
+                    except OSError:
+                        continue
+        deadline = time.monotonic() + 5
+        while not self.poll() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        with self.lock:
+            self.registry.discard(self.pid)
+
+
+def _converse(child, script, timeout, login_wait, exit_wait=EXEC_EXIT_WAIT, abort_wait=EXEC_ABORT_WAIT):
+    """Wait for the login, type ``script``, read until the end marker, then leave.
+
+    Returns everything the terminal printed (decoded). Raises ScoError("timeout") when the
+    end marker does not arrive in time; before that, Ctrl-C and ``exit`` are typed in case
+    they reach the container shell. A query stuck in the container is ended by the
+    ``timeout`` and the trailing ``exit`` of the query line itself.
+    """
+    start = time.monotonic()
+    deadline = start + timeout
+    end_mark = MARK_END.encode("ascii")
+    buf = bytearray()
+
+    def pump(until, stop_at_end):
+        while True:
+            now = time.monotonic()
+            if now >= until:
+                return "time"
+            chunk = child.read(min(0.25, until - now))
+            if chunk is None:
+                if child.poll():
+                    # Exited: whatever is still buffered in the terminal comes next.
+                    rest = child.read(0.1)
+                    while rest:
+                        buf.extend(rest)
+                        rest = child.read(0.05)
+                    return "eof"
+                continue
+            if not chunk:
+                child.poll()
+                return "eof"
+            buf.extend(chunk)
+            if len(buf) > EXEC_MAX_OUTPUT:
+                return "big"
+            if stop_at_end and end_mark in buf:
+                return "end"
+
+    def text():
+        return bytes(buf).decode("utf-8", "replace")
+
+    if pump(min(deadline, start + login_wait), False) == "eof":
+        return text()  # sco ended before the shell came up (login failed)
+    if not child.write(script.encode("utf-8") + b"\n"):
+        return text()
+    how = pump(deadline, True)
+    if how == "time":
+        if child.write(b"\x03") and pump(time.monotonic() + min(0.2, abort_wait), False) != "eof" \
+                and child.write(b"exit\n"):
+            pump(time.monotonic() + abort_wait, False)
+        raise ScoError("timeout", "exec 超过 %d 秒没有完成" % timeout)
+    if how == "big":
+        raise ScoError("parse", "exec 的输出过大")
+    if how == "end":
+        child.write(b"exit\n")
+        pump(min(deadline, time.monotonic() + exit_wait), False)
+    return text()
+
+
 def taskkill_tree(pid):
     """Windows: kill process ``pid`` and all its descendants. True on success.
 
@@ -487,15 +797,20 @@ def taskkill_tree(pid):
 
 
 class Sco:
-    """Read-only sco client. Subclasses may override :meth:`_exec` only."""
+    """Read-only sco client. Subclasses may override :meth:`_exec` and :meth:`_exec_tty` only."""
 
     def __init__(self, path="", profile="", timeout=DEFAULT_TIMEOUT):
         self.path = path
         self.profile = profile
         self.timeout = timeout
         self.page_size = DEFAULT_PAGE_SIZE
+        self.login_wait = EXEC_LOGIN_WAIT
         self._sem = threading.BoundedSemaphore(MAX_CONCURRENCY)
+        # exec sessions last several seconds each; they have their own limit so they never
+        # hold up the regular listing calls.
+        self._tty_sem = threading.BoundedSemaphore(MAX_EXEC_CONCURRENCY)
         self._procs = set()
+        self._tty_pids = set()
         self._procs_lock = threading.Lock()
         self._closed = False
 
@@ -542,6 +857,33 @@ class Sco:
                 self._procs.discard(proc)
         return proc.returncode, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
 
+    # Low-level execution on a pseudo-terminal: types ``script`` once the session is up and
+    # returns everything printed. Only gpu_query calls it, after check_exec_command.
+    def _exec_tty(self, args, script, timeout):
+        if not tty_supported():
+            raise ScoError("unsupported", UNSUPPORTED_TTY)
+        exe = self.executable()
+        if not exe:
+            raise ScoError("not_installed", "找不到 sco 可执行文件")
+        argv = [exe] + list(args)
+        env = dict(os.environ)
+        env.update(NO_COLOR="1", TZ="UTC", TERM="dumb")
+        with self._procs_lock:
+            if self._closed:
+                raise ScoError("server", "面板正在退出")
+            try:
+                child = _TtyChild(argv, env, self._procs_lock, self._tty_pids)
+            except OSError as e:
+                raise ScoError("not_installed", "无法启动 sco：%s" % (e.strerror or e))
+        try:
+            text = _converse(child, script, timeout, self.login_wait)
+        finally:
+            child.close()
+        if child.status is not None and os.WIFEXITED(child.status) and os.WEXITSTATUS(child.status) == 127 \
+                and not text.strip():
+            raise ScoError("not_installed", "无法启动 sco")
+        return text
+
     @staticmethod
     def _signal(proc):
         if _WINDOWS:
@@ -573,9 +915,19 @@ class Sco:
         with self._procs_lock:
             self._closed = True
             procs = list(self._procs)
+            ttys = list(self._tty_pids)
+            # Signalled under the lock: a pid is removed from the set (under the same lock)
+            # as it is reaped, so every pid here still belongs to our child.
+            for pid in ttys:
+                for kill in (os.killpg, os.kill):
+                    try:
+                        kill(pid, signal.SIGKILL)
+                        break
+                    except OSError:
+                        continue
         for proc in procs:
             self._signal(proc)
-        return len(procs)
+        return len(procs) + len(ttys)
 
     def run(self, args, timeout=None):
         """Run an allowed sco command and return stdout; raise ScoError on failure."""
@@ -666,17 +1018,57 @@ class Sco:
         return self.list_jobs(workspace, filter_expr=ACTIVE_FILTER, **kw)
 
     def describe_job(self, workspace, name):
-        if not JOB_NAME_RE.match(name or ""):
+        if not JOB_NAME_RE.fullmatch(name or ""):
             raise ScoError("not_found", "非法任务名")
         out = self.run(["acp", "jobs", "describe", name, "--workspace-name=%s" % workspace,
                         "--format", "json"])
         return parse_json_object(out)
 
     def get_workers(self, workspace, name):
-        if not JOB_NAME_RE.match(name or ""):
+        if not JOB_NAME_RE.fullmatch(name or ""):
             raise ScoError("not_found", "非法任务名")
         return parse_workers(self.run(["acp", "jobs", "get-workers", name,
                                        "--workspace-name=%s" % workspace]))
+
+    def gpu_query(self, workspace, name, worker, timeout=None):
+        """Run the constant nvidia-smi query in one worker of one job; returns the text
+        printed between the markers (see gpu.parse_smi).
+
+        This is the only way to start ``acp jobs exec``. The job, worker and workspace
+        names must match strict patterns; the command typed into the container is the
+        module constant GPU_QUERY_SCRIPT and takes no input at all.
+        """
+        if not JOB_NAME_RE.fullmatch(name or ""):
+            raise ScoError("not_found", "非法任务名")
+        if not WORKER_NAME_RE.fullmatch(worker or ""):
+            raise ScoError("not_found", "非法 worker 名")
+        if not _WORKSPACE_RE.fullmatch(workspace or ""):
+            raise ScoError("forbidden_command", "非法工作空间名")
+        args = ["acp", "jobs", "exec", "--workspace-name=%s" % workspace, "--worker-name=%s" % worker, name]
+        if self.profile:
+            args.append("--profile=%s" % self.profile)
+        check_exec_command(args)
+        if not tty_supported():
+            raise ScoError("unsupported", UNSUPPORTED_TTY)
+        if self._closed:
+            raise ScoError("server", "面板正在退出")
+        timeout = timeout or EXEC_TIMEOUT
+        with self._tty_sem:
+            text = self._exec_tty(args, GPU_QUERY_SCRIPT, timeout)
+        section = marked_section(text)
+        if section is not None:
+            return section
+        plain = strip_terminal(text)
+        msg = error_from_output("", plain)
+        if msg is not None:
+            kind = classify_error(msg)
+            raise ScoError("login" if kind == "server" else kind, _short(msg))
+        if MARK_BEGIN in plain:
+            raise ScoError("parse", "exec 的输出不完整")
+        lines = [l.strip() for l in plain.splitlines() if l.strip() and MARK_BEGIN[:6] not in l]
+        detail = _short(lines[-1]) if lines else "sco 没有输出"
+        kind = classify_error(detail)
+        raise ScoError("login" if kind == "server" else kind, "没能进入容器：%s" % detail)
 
     def list_cci_apps(self, workspace, me=""):
         return parse_cci(self.run(["cci", "apps", "list", "-w", workspace, "--page-size", "500"]), me)

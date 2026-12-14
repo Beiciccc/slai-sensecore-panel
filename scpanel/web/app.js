@@ -174,7 +174,7 @@
   var KINDS = {
     job_running: '任务开跑', job_finished: '任务完成', job_failed: '任务失败', job_stopped: '任务停止',
     queue_long: '排队过久', afs_high: '存储将满', reserved_idle: '标准卡空闲', source_error: '数据源出错',
-    source_recovered: '数据源恢复', afs_detected: '识别存储卷', notify_test: '测试通知'
+    source_recovered: '数据源恢复', afs_detected: '识别存储卷', notify_test: '测试通知', gpu_idle: '显卡可能空闲'
   };
   var SOURCES = { jobs_active: '活跃任务', jobs_recent: '新任务', cci: 'CCI 应用', afs: 'AFS 存储' };
   var ERROR_KINDS = {
@@ -355,9 +355,14 @@
   function uiFromPrefs() {
     var scope = pref('trend_scope', 'ws');
     return {
-      trendScope: typeof scope === 'string' && scope ? scope : 'ws',
+      // The workspace page's trend: the whole workspace or one cluster.
+      trendScope: typeof scope === 'string' && scope && scope !== 'mine' ? scope : 'ws',
       trendMetric: oneOf(pref('trend_metric'), ['g', 'j'], 'g'),
       trendRange: oneOf(pref('trend_range'), [1, 6, 24, 168], 24),
+      // The overview's trend of my own jobs.
+      mineMetric: oneOf(pref('mine_trend_metric'), ['g', 'j'], 'g'),
+      mineRange: oneOf(pref('mine_trend_range'), [1, 6, 24, 168], 24),
+      gpuRange: oneOf(pref('gpu_range'), [6, 24, 168], 24),
       qHours: oneOf(pref('queue_hours'), [6, 24, 72, 168], 24),
       qQuota: oneOf(pref('queue_quota'), ['ALL', 'SPOT', 'RESERVED'], 'ALL')
     };
@@ -378,34 +383,35 @@
     Object.keys(ui).forEach(function (k) { prefs.ui[k] = ui[k]; });
     // Changes made in the first moments, before this answer arrived, are kept.
     Object.keys(prefs.touched).forEach(function (k) { prefs.ui[k] = local[k]; });
-    if (isNum(local.last_seen_event) && !(isNum(ui.last_seen_event) && ui.last_seen_event >= local.last_seen_event)) {
-      prefs.ui.last_seen_event = local.last_seen_event;
-    }
     writeUiCache();
     syncUiFromPrefs();
   }
 
   function syncUiFromPrefs() {
     var u = uiFromPrefs();
-    var rangeChanged = u.trendRange !== S.ui.trendRange;
     var hoursChanged = u.qHours !== S.ui.qHours;
+    var gpuChanged = u.gpuRange !== S.ui.gpuRange;
     S.ui.trendScope = u.trendScope;
     S.ui.trendScopeWanted = u.trendScope;
     S.ui.trendMetric = u.trendMetric;
     S.ui.trendRange = u.trendRange;
+    S.ui.mineMetric = u.mineMetric;
+    S.ui.mineRange = u.mineRange;
+    S.ui.gpuRange = u.gpuRange;
     S.ui.qHours = u.qHours;
     S.ui.qQuota = u.qQuota;
     applyTheme(themePref(), false);
     setSeg($('trend-metric'), S.ui.trendMetric);
     setSeg($('trend-range'), S.ui.trendRange);
+    setSeg($('mine-trend-metric'), S.ui.mineMetric);
+    setSeg($('mine-trend-range'), S.ui.mineRange);
+    setSeg($('gpu-range'), S.ui.gpuRange);
     setSeg($('q-hours'), S.ui.qHours);
     setSeg($('q-quota'), S.ui.qQuota);
-    var seen = pref('last_seen_event', null);
-    if (isNum(seen)) S.lastSeenEvent = seen;
-    if (rangeChanged && S.tab === 'overview') loadHistory(true);
+    if (S.tab === 'overview' || S.tab === 'workspace') loadHistory(false);
     if (hoursChanged && S.tab === 'queue') loadWaits(true);
+    if (gpuChanged && S.tab === 'nodes') loadGpuHistory(true);
     renderTab();
-    renderUnread();
   }
 
   // ================================================================= state
@@ -433,13 +439,15 @@
     tab: 'overview',
     config: null,
     about: null,
-    history: null, historyAt: 0, historyLoading: false,
+    hist: {},   // hours -> {data, at, loading, error}: /api/history answers
     spark: null, sparkAt: 0,
+    gpu: null, gpuAt: 0, gpuLoading: false, gpuError: null,
+    gpuHist: null, gpuHistAt: 0, gpuHistLoading: false,
+    gpuSampling: false,
     waits: null, waitsAt: 0, waitsLoading: false,
     afsHist: null, afsHistAt: 0,
     events: {},
     eventsLoaded: false,
-    lastSeenEvent: isNum(pref('last_seen_event')) ? pref('last_seen_event') : null,
     refreshing: false,
     snapTimer: null,
     ui: {
@@ -447,12 +455,16 @@
       trendScopeWanted: INITIAL_UI.trendScope,
       trendMetric: INITIAL_UI.trendMetric,
       trendRange: INITIAL_UI.trendRange,
+      mineMetric: INITIAL_UI.mineMetric,
+      mineRange: INITIAL_UI.mineRange,
+      gpuRange: INITIAL_UI.gpuRange,
       qHours: INITIAL_UI.qHours,
       qQuota: INITIAL_UI.qQuota,
       evLevel: '',
       evKind: ''
     },
     jf: { mine: false, cluster: '', phase: '', quota: '', q: '' },
+    gf: { cluster: '', quota: '', state: '', q: '' },
     cf: { mine: false, state: '', cluster: '', q: '' },
     wizard: { open: false, step: 1, dismissed: false }
   };
@@ -500,16 +512,21 @@
 
   // ================================================================= tabs
 
-  var TABS = ['overview', 'jobs', 'queue', 'users', 'cci', 'storage', 'events', 'settings'];
+  var TABS = ['overview', 'workspace', 'nodes', 'jobs', 'queue', 'users', 'cci', 'storage', 'events', 'settings'];
   var TAB_TITLES = {
-    overview: '总览', jobs: '任务', queue: '排队分析', users: '成员', cci: 'CCI', storage: '存储', events: '事件', settings: '设置'
+    overview: '总览', workspace: '全空间', nodes: '节点与显卡', jobs: '任务', queue: '排队分析', users: '成员',
+    cci: 'CCI', storage: '存储', events: '事件', settings: '设置'
   };
 
   function showTab(name) {
     if (TABS.indexOf(name) < 0) name = 'overview';
     var changed = S.tab !== name;
     S.tab = name;
-    if (changed) window.scrollTo(0, 0);
+    // A link may ask for a part of the page (for example the filtered node table) instead of its top.
+    var target = S.scrollTarget;
+    S.scrollTarget = null;
+    S.scrollHold = null;
+    if (changed && !target) window.scrollTo(0, 0);
     TABS.forEach(function (t) { $('tab-' + t).hidden = t !== name; });
     document.querySelectorAll('#sidenav a').forEach(function (a) {
       if (a.getAttribute('data-tab') === name) a.setAttribute('aria-current', 'page');
@@ -519,6 +536,33 @@
     Charts.hideTip();
     renderTab();
     loadForTab(false);
+    if (target && $(target)) {
+      $(target).scrollIntoView({ block: 'start' });
+      // The parts above the target may still be loading and push it down when their data comes
+      // in (on the nodes page: the sampling status and table, and the trend chart).
+      if (name === 'nodes') S.scrollHold = { id: target, tab: name, until: Date.now() + 10000, wait: { gpu: 1, hist: 1 } };
+    }
+  }
+
+  /* Bring the target of a jump back into view after a part of the page has rendered with its
+   * data (``part``: 'gpu' or 'hist'). Stops once those parts are in, after 10 seconds, on
+   * another page, or as soon as the user scrolls, clicks or types (see releaseScroll). */
+  function keepScroll(part) {
+    var h = S.scrollHold;
+    if (!h) return;
+    var node = $(h.id);
+    if (h.tab !== S.tab || Date.now() > h.until || !node) { S.scrollHold = null; return; }
+    node.scrollIntoView({ block: 'start' });
+    if (part) delete h.wait[part];
+    if (!Object.keys(h.wait).length) S.scrollHold = null;
+  }
+
+  function releaseScroll() { S.scrollHold = null; }
+
+  /* Open the nodes page at its node table (filters first). */
+  function goNodeTable() {
+    S.scrollTarget = 'gpu-filters';
+    goTab('nodes');
   }
 
   function updateTitle() {
@@ -537,6 +581,8 @@
     if (t === 'events') { renderEvents(); return; }
     if (!S.snap) return;
     if (t === 'overview') renderOverview();
+    else if (t === 'workspace') renderWorkspace();
+    else if (t === 'nodes') renderNodes();
     else if (t === 'jobs') renderJobs();
     else if (t === 'queue') renderQueue();
     else if (t === 'users') renderUsers();
@@ -547,6 +593,8 @@
   function loadForTab(force) {
     var t = S.tab;
     if (t === 'overview') { loadHistory(force); loadSpark(force); }
+    else if (t === 'workspace') { loadHistory(force); loadSpark(force); }
+    else if (t === 'nodes') { loadGpu(force); loadGpuHistory(force); }
     else if (t === 'queue') loadWaits(force);
     else if (t === 'storage') loadAfsHistory(force);
     else if (t === 'events') loadEvents();
@@ -650,16 +698,29 @@
       var cci = snap.summary.cci;
       $('nav-cci').textContent = cci.apps ? cci.running + '/' + cci.apps : '';
       $('nav-storage').textContent = snap.afs && isNum(snap.afs.used_pct) ? Math.round(snap.afs.used_pct) + '%' : '';
+      var mix = snap.node_mix && snap.node_mix.running;
+      $('nav-nodes').textContent = snap.config.user_name && mix && mix.nodes ? String(mix.nodes) : '';
     } else {
-      ['nav-jobs', 'nav-users', 'nav-cci', 'nav-storage'].forEach(function (id) { $(id).textContent = ''; });
+      ['nav-jobs', 'nav-users', 'nav-cci', 'nav-storage', 'nav-nodes'].forEach(function (id) { $(id).textContent = ''; });
     }
-    renderUnread();
     if (!$('status-pop').hidden) renderStatusPop();
     renderBanner();
     tick();
   }
 
+  /* Relative times marked with data-ago inside ``host`` ("2 分钟前"), brought up to date in
+   * place; left alone while text in ``host`` is selected, so the selection stays. */
+  function refreshAgo(host) {
+    if (!host || selectionInside(host)) return;
+    var spans = host.querySelectorAll('[data-ago]');
+    for (var i = 0; i < spans.length; i++) {
+      var text = fmtAgo(Number(spans[i].getAttribute('data-ago'))) + (spans[i].getAttribute('data-ago-suffix') || '');
+      if (spans[i].textContent !== text) spans[i].textContent = text;
+    }
+  }
+
   function tick() {
+    if (S.tab === 'nodes') { updateSampleButton(); refreshAgo($('gpu-table')); }
     var u = $('updated');
     var snap = S.snap;
     if (!snap || snap.setup_required) { u.textContent = ''; u.removeAttribute('title'); return; }
@@ -880,6 +941,9 @@
   DataTable.prototype.render = function () {
     var self = this, o = this.o, host = this.host;
     var focus = tableFocus(host);
+    // A rebuild keeps a wide table scrolled sideways where it was.
+    var oldWrap = host.querySelector('.table-wrap');
+    var scrollLeft = oldWrap ? oldWrap.scrollLeft : 0;
     clear(host);
     var rows = this.sorted();
     if (!rows.length) {
@@ -933,7 +997,8 @@
       tbody.appendChild(tr);
     });
     table.appendChild(tbody);
-    host.appendChild(el('div', { 'class': 'table-wrap' }, table));
+    var wrap = el('div', { 'class': 'table-wrap' }, table);
+    host.appendChild(wrap);
 
     if (pages > 1 || o.showTotal) {
       var pager = el('div', { 'class': 'pager' }, el('span', null, '共 ' + rows.length + ' 条'));
@@ -950,6 +1015,9 @@
       }
       host.appendChild(pager);
     }
+    // Only once the pager is back: setting it earlier lays the page out without the pager,
+    // and a page scrolled to the bottom would jump up by the pager's height.
+    if (scrollLeft) wrap.scrollLeft = scrollLeft;
     restoreTableFocus(host, focus);
   };
 
@@ -1029,7 +1097,12 @@
     var hidden = S.ui.alertsExpanded ? 0 : Math.max(0, alerts.length - LIMIT);
     alerts.slice(0, alerts.length - hidden).forEach(function (a) {
       var action = null;
-      if (a.job) {
+      if (a.kind === 'gpu_idle') {
+        action = el('button', {
+          type: 'button', 'class': 'btn-link',
+          onclick: function () { setGpuFilters({ state: 'idle' }); goNodeTable(); }
+        }, '查看节点');
+      } else if (a.job) {
         action = el('button', { type: 'button', 'class': 'btn-link', onclick: function () { openJob(a.job); } }, '查看任务');
       } else if (a.kind === 'source_error') {
         action = el('button', { type: 'button', 'class': 'btn-link', onclick: function () { toggleStatusPop(true); } }, '查看数据源');
@@ -1066,27 +1139,38 @@
   function renderOverview() {
     var snap = S.snap;
     var alertsHost = $('ov-alerts');
+    var me = snap.config.user_name;
     if (snap.setup_required) {
+      clear($('ov-scope'));
       setupCallout(alertsHost);
-      clear($('kpi-ws'));
-      clear($('kpi-mine'));
-      clear($('cluster-bars'));
-      clear($('trend-chart'));
-      clusterTable().update([]);
+      ['kpi-mine', 'mine-cluster-bars', 'mine-trend-chart', 'mine-trend-table', 'ov-nodes', 'ov-gpu'].forEach(function (id) { clear($(id)); });
+      $('mine-trend-note').textContent = '';
       return;
     }
+    var wsLink = el('a', { href: '#workspace' }, '全空间');
+    fill($('ov-scope'), me
+      ? ['只显示账号 ', el('span', { 'class': 'mono' }, me), ' 自己的使用情况；整个工作空间的数字在“', wsLink, '”页。']
+      : ['还没有设置账号名，这一页没有可显示的内容；整个工作空间的数字在“', wsLink, '”页。']);
     renderAlerts(alertsHost, snap.alerts);
     if (snap.sources.jobs_active.ok === null) {
       alertsHost.appendChild(el('div', { 'class': 'alert' }, stIcon('info'),
         el('div', null, el('div', { 'class': 'alert-title' }, '正在进行首次采集'),
           el('div', { 'class': 'alert-body' }, '第一次通常需要十几秒；历史任务会在后台继续回填。'))));
     }
-    renderKpis();
-    renderClusterBars();
-    clusterTable().update(snap.clusters || []);
-    setPartialNote($('cluster-partial'), partialText(6));
-    renderTrendScope();
-    renderTrend();
+    renderMineKpis();
+    if (!me) {
+      meHint($('mine-cluster-bars'), '你在各集群的卡数');
+      meHint($('mine-trend-chart'), '你自己的运行与排队趋势');
+      meHint($('ov-nodes'), '你的节点构成');
+      meHint($('ov-gpu'), '你的显卡利用率');
+      $('mine-trend-note').textContent = '';
+      clear($('mine-trend-table'));
+      return;
+    }
+    renderMineClusterBars();
+    renderMineTrend();
+    renderOvNodes();
+    renderOvGpu();
   }
 
   /* Whether a source has delivered data at least once. */
@@ -1108,9 +1192,9 @@
     return (S.snap.sources.cci || {}).ok === false ? 'CCI 获取失败' : 'CCI 还没取到';
   }
 
-  function renderKpis() {
+  function renderWsKpis() {
     var snap = S.snap;
-    var ws = snap.summary.ws, mine = snap.summary.mine, cci = snap.summary.cci;
+    var ws = snap.summary.ws, cci = snap.summary.cci;
     var have = fetched('jobs_active');
     var wait = have ? null : waitingText('jobs_active');
     function v(x) { return have ? fmtInt(x) : '—'; }
@@ -1134,12 +1218,24 @@
         sub: [cciSummaryText(cci)]
       })
     );
+  }
 
+  /* Shown in place of my own figures while no account name is set. */
+  function meHint(host, what) {
+    fill(host, el('div', { 'class': 'kpi kpi-hint' },
+      el('div', null, '在设置里填写你的账号名后，这里会显示' + (what || '你自己的使用情况') + '。 ',
+        el('button', { type: 'button', 'class': 'btn-link', onclick: function () { goTab('settings'); } }, '去设置'))));
+  }
+
+  function renderMineKpis() {
+    var snap = S.snap;
+    var mine = snap.summary.mine;
+    var have = fetched('jobs_active');
+    var wait = have ? null : waitingText('jobs_active');
+    function v(x) { return have ? fmtInt(x) : '—'; }
     var host = $('kpi-mine');
     if (!snap.config.user_name) {
-      fill(host, el('div', { 'class': 'kpi kpi-hint' },
-        el('div', null, '在设置里填写你的账号名后，这里会显示你自己的运行、排队和标准卡占用。 ',
-          el('button', { type: 'button', 'class': 'btn-link', onclick: function () { goTab('settings'); } }, '去设置'))));
+      meHint(host, '你自己的运行、排队和标准卡占用；全空间的数字在“全空间”页');
       return;
     }
     mine = mine || {};
@@ -1282,63 +1378,117 @@
     return _clusterTable;
   }
 
+  function renderMineClusterBars() {
+    var by = {}, order = [];
+    (S.snap.jobs || []).forEach(function (j) {
+      if (!j.mine || (j.phase !== 'running' && j.phase !== 'queued')) return;
+      var k = j.cluster || '?';
+      if (!by[k]) { by[k] = { display: j.cluster_display, v: [0, 0, 0, 0], rj: 0, qj: 0 }; order.push(k); }
+      var r = by[k], g = j.gpus || 0, res = j.quota === 'RESERVED';
+      if (j.phase === 'running') { r.v[res ? 1 : 0] += g; r.rj++; } else { r.v[res ? 3 : 2] += g; r.qj++; }
+    });
+    var known = clusterOrder();
+    order.sort(function (a, b) {
+      var ia = known.indexOf(a), ib = known.indexOf(b);
+      return (ia < 0 ? 999 : ia) - (ib < 0 ? 999 : ib) || (a < b ? -1 : a > b ? 1 : 0);
+    });
+    Charts.hbars($('mine-cluster-bars'), {
+      series: QUOTA_SERIES,
+      rows: order.map(function (k) {
+        var r = by[k];
+        return {
+          key: k, label: clusterLabel(k, r.display), sub: clusterKind(k) === 'debug' ? '调试集群' : '计算集群',
+          values: r.v,
+          tip: [{ label: '我在运行的任务', value: fmtJob(r.rj) }, { label: '我在排队的任务', value: fmtJob(r.qj) }]
+        };
+      }),
+      fmt: function (v) { return fmtGpu(v); },
+      totalFmt: function (t) { return fmtGpu(t); },
+      ariaLabel: '我在各集群运行与排队的卡数，按闲时和标准资源拆分',
+      emptyTitle: fetched('jobs_active') ? '你现在没有运行或排队的任务' : waitingText('jobs_active'),
+      onClick: function (r) { setJobFilters({ mine: true, cluster: r.key }); goTab('jobs'); }
+    });
+  }
+
   function renderTrendScope() {
     var snap = S.snap;
     var opts = [['ws', '全空间']];
-    if (snap.config.user_name) opts.push(['mine', '我的']);
     (snap.clusters || []).forEach(function (c) { opts.push(['c:' + c.name, '集群 ' + clusterLabel(c.name, c.display_name)]); });
     // Ask for the saved scope each time: a cluster that is missing now may come back.
     S.ui.trendScope = syncSelect($('trend-scope'), opts, S.ui.trendScopeWanted);
   }
 
+  /* The workspace page's trend: the whole workspace or one cluster. */
   function renderTrend() {
-    var host = $('trend-chart');
-    var hist = S.history;
-    host.classList.toggle('is-refreshing', !!S.historyLoading && !!hist);
+    var scope = S.ui.trendScope;
+    var sel = $('trend-scope');
+    drawTrend({
+      host: $('trend-chart'), note: $('trend-note'), table: $('trend-table'),
+      hours: +S.ui.trendRange || 24, metric: S.ui.trendMetric,
+      scopeName: sel.selectedOptions && sel.selectedOptions[0] ? sel.selectedOptions[0].textContent : '',
+      pick: function (p) {
+        if (scope === 'ws') return p.ws || {};
+        return (p.c && p.c[scope.slice(2)]) || {};
+      },
+      extra: function (p, g, val) {
+        if (scope.indexOf('c:') !== 0 || !g) return [];
+        return [
+          { label: '闲时运行', value: fmtGpu(val(p.spot_rg)) },
+          { label: '标准运行', value: fmtGpu(val(p.res_rg)) },
+          { label: '闲时排队', value: fmtGpu(val(p.spot_qg)) },
+          { label: '标准排队', value: fmtGpu(val(p.res_qg)) }
+        ];
+      }
+    });
+  }
+
+  /* The overview's trend: my own jobs only. */
+  function renderMineTrend() {
+    drawTrend({
+      host: $('mine-trend-chart'), note: $('mine-trend-note'), table: $('mine-trend-table'),
+      hours: +S.ui.mineRange || 24, metric: S.ui.mineMetric, scopeName: '我的',
+      pick: function (p) { return p.mine || {}; },
+      extra: function (p, g, val) { return g ? [{ label: '标准运行', value: fmtGpu(val(p.res_g)) }] : []; }
+    });
+  }
+
+  function drawTrend(o) {
+    var host = o.host;
+    var entry = histEntry(o.hours);
+    var hist = entry.data;
+    host.classList.toggle('is-refreshing', !!entry.loading && !!hist);
     if (!hist) {
-      fill(host, el('div', { 'class': 'loading' }, S.historyError ? '历史数据获取失败：' + S.historyError : '正在加载历史数据…'));
+      fill(host, el('div', { 'class': 'loading' }, entry.error ? '历史数据获取失败：' + entry.error : '正在加载历史数据…'));
+      o.note.textContent = '';
+      clear(o.table);
       return;
     }
-    var scope = S.ui.trendScope, g = S.ui.trendMetric === 'g';
+    var g = o.metric === 'g';
     var hours = hist.hours;
     var pts = hist.points || [];
-    function pick(p) {
-      if (scope === 'ws') return p.ws || {};
-      if (scope === 'mine') return p.mine || {};
-      return (p.c && p.c[scope.slice(2)]) || {};
-    }
     function val(x) { return isNum(x) ? x : 0; }
     var times = pts.map(function (p) { return p.t; });
     var rk = g ? 'rg' : 'rj', qk = g ? 'qg' : 'qj';
     var unit = g ? ' 卡' : ' 个';
     var fmtV = function (v) { return fmtNum(v, v % 1 ? 1 : 0) + unit; };
     var t1 = nowSec(), t0 = t1 - hours * 3600;
-    var scopeName = $('trend-scope').selectedOptions && $('trend-scope').selectedOptions[0] ? $('trend-scope').selectedOptions[0].textContent : '';
     Charts.line(host, {
       times: times,
       domain: [t0, t1],
       height: 230,
       integer: true,
       series: [
-        { label: '运行中', color: 'var(--c-run)', area: true, values: pts.map(function (p) { return val(pick(p)[rk]); }) },
-        { label: '排队中', color: 'var(--c-queue)', area: true, values: pts.map(function (p) { return val(pick(p)[qk]); }) }
+        { label: '运行中', color: 'var(--c-run)', area: true, values: pts.map(function (p) { return val(o.pick(p)[rk]); }) },
+        { label: '排队中', color: 'var(--c-queue)', area: true, values: pts.map(function (p) { return val(o.pick(p)[qk]); }) }
       ],
       yFmt: fmtV,
       yAxisFmt: function (v) { return fmtNum(v); },
       emptyTitle: '这个时间范围内还没有历史数据',
       emptyText: '面板运行一段时间后这里会出现曲线。',
-      ariaLabel: scopeName + (g ? '运行与排队卡数' : '运行与排队任务数') + '趋势',
+      ariaLabel: o.scopeName + (g ? '运行与排队卡数' : '运行与排队任务数') + '趋势',
       extra: function (i) {
-        var p = pick(pts[i]);
-        var out = [];
-        if (scope.indexOf('c:') === 0 && g) {
-          out.push({ label: '闲时运行', value: fmtGpu(val(p.spot_rg)) });
-          out.push({ label: '标准运行', value: fmtGpu(val(p.res_rg)) });
-          out.push({ label: '闲时排队', value: fmtGpu(val(p.spot_qg)) });
-          out.push({ label: '标准排队', value: fmtGpu(val(p.res_qg)) });
-        } else if (scope === 'mine' && g) {
-          out.push({ label: '标准运行', value: fmtGpu(val(p.res_g)) });
-        }
+        var p = o.pick(pts[i]);
+        var out = o.extra(p, g, val);
         if (g) {
           out.push({ label: '运行任务', value: fmtJob(val(p.rj)) });
           out.push({ label: '排队任务', value: fmtJob(val(p.qj)) });
@@ -1354,15 +1504,667 @@
       note = '本机从 ' + fmtTime(times[0]) + ' 开始记录历史，之前没有数据。';
     }
     if (hours > 24 && times.length) note += (note ? ' ' : '') + '较长的时间范围按时间段取平均值。';
-    $('trend-note').textContent = note;
+    o.note.textContent = note;
     // table view (newest first, at most 60 rows)
     var step = Math.max(1, Math.ceil(pts.length / 60));
     var rows = [];
     for (var i = pts.length - 1; i >= 0; i -= step) {
-      var p = pick(pts[i]);
+      var p = o.pick(pts[i]);
       rows.push([fmtTime(pts[i].t), fmtV(val(p[rk])), fmtV(val(p[qk]))]);
     }
-    fill($('trend-table'), Charts.dataTable([{ label: '时间' }, { label: '运行中', num: true }, { label: '排队中', num: true }], rows));
+    fill(o.table, Charts.dataTable([{ label: '时间' }, { label: '运行中', num: true }, { label: '排队中', num: true }], rows));
+  }
+
+  // ============================================================ workspace
+
+  function renderWorkspace() {
+    var snap = S.snap;
+    if (snap.setup_required) {
+      setupCallout($('kpi-ws'));
+      clear($('cluster-bars'));
+      clear($('trend-chart'));
+      clear($('trend-table'));
+      $('trend-note').textContent = '';
+      clusterTable().update([]);
+      setPartialNote($('cluster-partial'), null);
+      return;
+    }
+    renderWsKpis();
+    renderClusterBars();
+    clusterTable().update(snap.clusters || []);
+    setPartialNote($('cluster-partial'), partialText(6));
+    renderTrendScope();
+    renderTrend();
+  }
+
+  // ================================================================ nodes
+
+  var GPU_ERRORS = {
+    timeout: '超时', auth: '认证失败', login: '登录容器失败', no_nvidia_smi: '容器里没有 nvidia-smi',
+    smi_error: 'nvidia-smi 出错', parse: '输出无法解析', not_found: '任务或节点已不存在', rate_limited: '请求过于频繁',
+    not_installed: '找不到 sco', unsupported: '本平台不支持', workers: '取 worker 列表失败', server: '其他错误'
+  };
+
+  function fmtPct(v, digits) { return isNum(v) ? fmtNum(v, digits === undefined ? (v < 10 && v % 1 ? 1 : 0) : digits) + '%' : '—'; }
+
+  function workerLabel(w) {
+    w = w || '';
+    var i = w.lastIndexOf('-worker-');
+    return i >= 0 ? w.slice(i + 1) : w;
+  }
+
+  /* The sampler's status: whichever of /api/gpu's answer and the snapshot's copy is newer
+   * (both come from the same function on the server; the snapshot is newer right after the
+   * settings, the account or a round changed). */
+  function gpuStatus() {
+    var fromSnap = S.snap ? S.snap.gpu || null : null;
+    if (S.gpu && S.gpu.status && (!fromSnap || S.gpuAt / 1000 >= (S.snap.generated_at || 0))) return S.gpu.status;
+    return fromSnap || (S.gpu && S.gpu.status) || null;
+  }
+
+  function gpuErrorText(errors) {
+    return Object.keys(errors || {}).sort(function (a, b) { return errors[b] - errors[a]; }).map(function (k) {
+      return (GPU_ERRORS[k] || k) + ' ' + errors[k];
+    }).join(' · ');
+  }
+
+  function mixRow(mix, gpus) {
+    var rows = (mix && mix.by_gpus) || [];
+    for (var i = 0; i < rows.length; i++) if (rows[i].gpus === gpus) return rows[i];
+    return { gpus: gpus, nodes: 0, gpu_total: 0, jobs: 0, models: [] };
+  }
+
+  function modelText(models) {
+    return (models || []).map(function (m) { return m.name; }).filter(Boolean).slice(0, 2).join('、');
+  }
+
+  /* Tiles for 1-, 2-, 4- and 8-GPU workers, plus one for any other size. */
+  function mixTiles(mix, compact) {
+    var box = el('div', { 'class': 'mix-grid' + (compact ? ' is-compact' : '') });
+    [1, 2, 4, 8].forEach(function (g) {
+      var r = mixRow(mix, g);
+      box.appendChild(el('div', { 'class': 'mix-tile' + (r.nodes ? '' : ' is-zero') },
+        el('div', { 'class': 'kpi-label' }, g + ' 卡节点'),
+        el('div', { 'class': 'mix-value' }, fmtInt(r.nodes), el('span', { 'class': 'kpi-unit' }, '个')),
+        el('div', { 'class': 'kpi-sub' }, r.nodes ? joinSep([fmtGpu(r.gpu_total), fmtJob(r.jobs) + '任务']) : '没有'),
+        !compact && r.nodes && modelText(r.models) ? el('div', { 'class': 'kpi-sub' }, modelText(r.models)) : null));
+    });
+    var other = ((mix && mix.by_gpus) || []).filter(function (r) { return !r.standard && r.nodes; });
+    if (other.length) {
+      box.appendChild(el('div', { 'class': 'mix-tile' },
+        el('div', { 'class': 'kpi-label' }, '其它卡数'),
+        el('div', { 'class': 'mix-value' }, fmtInt(other.reduce(function (a, r) { return a + r.nodes; }, 0)),
+          el('span', { 'class': 'kpi-unit' }, '个')),
+        el('div', { 'class': 'kpi-sub' }, other.map(function (r) {
+          return (r.gpus ? r.gpus + ' 卡' : '0 卡（CPU 或 MIG）') + ' ×' + r.nodes;
+        }).join('，'))));
+    }
+    return box;
+  }
+
+  function modelsLine(run) {
+    var models = (run && run.models) || [];
+    if (!models.length) return null;
+    return el('p', { 'class': 'note' }, '显卡：', joinSep(models.map(function (m) {
+      return m.name + '（' + fmtGpu(m.gpus) + (m.source === 'spec' ? '，按规格描述' : '') + '）';
+    })));
+  }
+
+  function renderOvNodes() {
+    var host = $('ov-nodes');
+    var mix = S.snap.node_mix || {};
+    if (!fetched('jobs_active')) { fill(host, el('div', { 'class': 'loading' }, waitingText('jobs_active'))); return; }
+    var run = mix.running || {}, q = mix.queued || {};
+    fill(host,
+      el('div', { 'class': 'mix-total' }, '在跑 ', el('b', null, fmtInt(run.nodes || 0) + ' 个节点'), '，共 ',
+        el('b', null, fmtGpu(run.gpus || 0)),
+        q.nodes ? '；排队中 ' + fmtInt(q.nodes) + ' 个节点、' + fmtGpu(q.gpus) : ''),
+      mixTiles(run, true),
+      modelsLine(run));
+  }
+
+  function meterRow(label, pct) {
+    return el('div', { 'class': 'meter-row' },
+      el('span', { 'class': 'meter-label' }, label),
+      Charts.meter({ value: isNum(pct) ? pct : 0, max: 100, ariaLabel: label, valueText: fmtPct(pct), level: '' }),
+      el('b', { 'class': 'num' }, fmtPct(pct)));
+  }
+
+  /* Why there are no GPU figures; null when sampling is on and has data. */
+  function gpuBlocker(g) {
+    if (!g) return null;
+    if (g.reason === 'unsupported') return { text: g.reason_text || '本平台暂不支持显卡采样', settings: false };
+    if (g.reason === 'disabled') return { text: '显卡采样已在设置里关闭。', settings: true };
+    return null;
+  }
+
+  var NO_NODES_TEXT = '你现在没有在跑的节点，不需要采样';
+
+  /* True once the active jobs have been read and none of my jobs has a running node. */
+  function noRunningNodes() {
+    return fetched('jobs_active') && !(((S.snap && S.snap.node_mix) || {}).running || {}).nodes;
+  }
+
+  /* Title and detail line for "no GPU figures yet" (sampling is on). */
+  function gpuEmptyText(g) {
+    var r = g.round;
+    var why = r && r.errors && Object.keys(r.errors).length ? '失败原因：' + gpuErrorText(r.errors) : null;
+    if (noRunningNodes()) return [NO_NODES_TEXT, '有在跑的任务时，每 ' + fmtSec(g.interval_seconds || 300) + '采一轮。'];
+    if (g.running || g.elsewhere) return ['正在采样…', why];
+    if (r) {
+      return ['上一轮 ' + fmtClock(r.started_at) + ' 没有采到数据',
+        why || (isNum(g.next_round_at) ? '下一轮约 ' + fmtClock(g.next_round_at) + '。' : null)];
+    }
+    return ['还没有采样数据', '第一轮在任务数据取到后开始，之后每 ' + fmtSec(g.interval_seconds || 300) + '一轮。'];
+  }
+
+  function renderOvGpu() {
+    var host = $('ov-gpu');
+    var g = S.snap.gpu || {};
+    var block = gpuBlocker(g);
+    clear(host);
+    if (block) {
+      Charts.empty(host, block.text, '节点构成不需要 exec，照常显示。');
+      if (block.settings) {
+        host.appendChild(el('div', { style: { 'text-align': 'center' } },
+          el('button', { type: 'button', 'class': 'btn', onclick: function () { goTab('settings'); } }, '去设置')));
+      }
+      return;
+    }
+    var sm = g.summary || {};
+    if (!sm.gpus) {
+      var empty = gpuEmptyText(g);
+      Charts.empty(host, empty[0], empty[1]);
+      return;
+    }
+    host.appendChild(el('div', { 'class': 'gpu-sum' },
+      meterRow('平均 GPU 利用率', sm.avg_util),
+      meterRow('平均显存占用', sm.avg_mem_pct)));
+    host.appendChild(el('p', { 'class': 'note' }, joinSep([
+      '采样 ' + sm.gpus + ' 张卡 / ' + sm.nodes + ' 个节点',
+      '低利用率 ' + sm.low_gpus + ' 张',
+      sm.idle_gpus ? el('span', { 'class': 'st' }, stIcon('warn', '警告'), '可能空闲 ' + sm.idle_gpus + ' 张') : null,
+      '更新于 ' + fmtAgo(sm.newest_at)
+    ])));
+  }
+
+  function renderNodes() {
+    var snap = S.snap;
+    var me = snap.config.user_name;
+    var scope = $('nodes-scope');
+    if (snap.setup_required) {
+      clear(scope);
+      setupCallout($('gpu-status'));
+      ['mix-running', 'mix-breakdown', 'mix-queued', 'gpu-kpis', 'gpu-trend', 'gpu-trend-table'].forEach(function (id) { clear($(id)); });
+      $('gpu-count').textContent = '';
+      clearGpuTable('完成设置后显示你的节点');
+      return;
+    }
+    fill(scope, me
+      ? ['只看账号 ', el('span', { 'class': 'mono' }, me), ' 自己的在跑节点。显卡数据来自对这些节点执行的只读 exec：在容器里运行一条固定的 nvidia-smi 查询，不改动任何东西。']
+      : '还没有设置账号名，不知道哪些节点是你的。');
+    if (!me) {
+      meHint($('gpu-status'), '你的在跑节点和每张卡的利用率');
+      ['mix-running', 'mix-breakdown', 'mix-queued', 'gpu-kpis', 'gpu-trend', 'gpu-trend-table'].forEach(function (id) { clear($(id)); });
+      $('gpu-count').textContent = '';
+      clearGpuTable('填写账号名后显示你的节点');
+      return;
+    }
+    renderGpuStatus();
+    renderMix();
+    renderGpuKpis();
+    renderGpuTrend();
+    renderGpuTable();
+    keepScroll(null);
+  }
+
+  function sampleWait() {
+    var g = gpuStatus();
+    var ready = g && isNum(g.manual_ready_at) ? g.manual_ready_at : null;
+    if (isNum(S.gpuReadyLocal) && (!ready || S.gpuReadyLocal > ready)) ready = S.gpuReadyLocal;
+    return ready ? Math.max(0, Math.ceil(ready - nowSec())) : 0;
+  }
+
+  /* The button is never `disabled`: that would drop keyboard focus to the page when it is
+   * pressed. It is marked aria-disabled instead and sampleNow ignores presses meanwhile. */
+  function sampleBlocked() {
+    var g = gpuStatus() || {};
+    return S.gpuSampling || !!g.running || !!g.elsewhere || sampleWait() > 0;
+  }
+
+  function updateSampleButton() {
+    var btn = $('btn-gpu-sample');
+    if (!btn) return;
+    var g = gpuStatus() || {};
+    var wait = sampleWait();
+    var busy = S.gpuSampling || !!g.running || !!g.elsewhere;
+    btn.setAttribute('aria-disabled', busy || wait > 0 ? 'true' : 'false');
+    btn.textContent = busy ? '采样中…' : wait > 0 ? '立即采样（' + wait + ' 秒后可用）' : '立即采样';
+  }
+
+  function renderGpuStatus() {
+    var host = $('gpu-status');
+    var g = gpuStatus();
+    // The card is rebuilt every few seconds while a round runs; keep keyboard focus on the button.
+    var focused = document.activeElement && document.activeElement.id === 'btn-gpu-sample';
+    clear(host);
+    if (!g) return;
+    var block = gpuBlocker(g);
+    var head = el('div', { 'class': 'card-head' }, el('h3', null, '显卡采样'));
+    host.appendChild(head);
+    if (block) {
+      host.appendChild(el('div', { 'class': 'alert' }, stIcon('info', '提示'),
+        el('div', null, el('div', { 'class': 'alert-title' }, block.text),
+          el('div', { 'class': 'alert-body' }, '下面的节点构成按任务规格统计，不需要 exec，照常显示。')),
+        block.settings ? el('button', { type: 'button', 'class': 'btn-link', onclick: function () { goTab('settings'); } }, '去设置') : null));
+      return;
+    }
+    head.appendChild(el('button', { type: 'button', 'class': 'btn', id: 'btn-gpu-sample', 'aria-disabled': 'false', onclick: sampleNow }, '立即采样'));
+    var r = g.round;
+    var lines = [];
+    if (g.running) {
+      lines.push(el('div', { 'class': 'st' }, stIcon('info', '进行中'), '正在采样…'));
+    } else if (g.elsewhere) {
+      lines.push(el('div', { 'class': 'st' }, stIcon('info', '进行中'),
+        '同一个数据目录下的另一份面板正在采样，采完后这里显示它的结果。'));
+    }
+    if (r) {
+      var parts = ['上一轮 ' + fmtTime(r.started_at) + (r.manual ? '（手动）' : '') + '：采了 ' + fmtInt(r.planned) + ' 个节点',
+        '成功 ' + fmtInt(r.sampled), '失败 ' + fmtInt(r.failed)];
+      if (r.skipped) {
+        parts.push('跳过 ' + fmtInt(r.skipped) + ' 个（' + (r.aborted ? '本轮提前结束' : '每轮最多 ' + fmtInt(g.max_nodes) + ' 个') +
+          '，没轮到的下一轮先采）');
+      }
+      if (r.not_ready) parts.push(fmtInt(r.not_ready) + ' 个 worker 还没就绪');
+      if (isNum(r.duration_s)) parts.push('用时 ' + fmtSec(r.duration_s));
+      lines.push(el('div', null, joinSep(parts)));
+      if (r.errors && Object.keys(r.errors).length) {
+        lines.push(el('div', { 'class': 'st' }, stIcon('warn', '警告'), '失败原因：' + gpuErrorText(r.errors)));
+      }
+      if (r.aborted) {
+        lines.push(el('div', { 'class': 'st' }, stIcon('warn', '警告'), '遇到“' + (GPU_ERRORS[r.aborted] || r.aborted) +
+          '”，本轮提前结束：换一个节点也会一样失败。'));
+      }
+    } else if (!g.running && !g.elsewhere) {
+      lines.push(el('div', { 'class': 'muted' }, noRunningNodes() ? NO_NODES_TEXT + '。' : '还没有采样过。第一轮在任务数据取到后开始。'));
+    }
+    var next = isNum(g.next_round_at) && !g.running
+      ? (g.next_round_at <= nowSec() + 5 ? '下一轮马上开始' : '下一轮约 ' + fmtClock(g.next_round_at))
+      : null;
+    lines.push(el('div', { 'class': 'muted' }, joinSep([next,
+      '每 ' + fmtSec(g.interval_seconds) + ' 一轮', '同时最多 ' + g.concurrency + ' 个节点', '单个节点超时 ' + g.timeout_seconds + ' 秒'])));
+    lines.forEach(function (n) { host.appendChild(n); });
+    host.appendChild(el('p', { 'class': 'note' }, '“立即采样”至少隔 ' + (g.manual_min_interval || 60) +
+      ' 秒才能再按一次。采样间隔、并发数和每轮上限可以在设置里调整，也可以关闭显卡采样。'));
+    updateSampleButton();
+    if (focused) $('btn-gpu-sample').focus({ preventScroll: true });
+  }
+
+  function sampleNow() {
+    if (sampleBlocked()) return;
+    S.gpuSampling = true;
+    updateSampleButton();
+    api('/api/gpu/sample', { method: 'POST' }).then(function (d) {
+      toast(d.started ? '已开始采样，节点多时需要几分钟' : '已经在采样了');
+    }, function (e) {
+      if (e.data && isNum(e.data.retry_after)) S.gpuReadyLocal = nowSec() + e.data.retry_after;
+      toast('现在不能采样：' + e.message, true);
+    }).then(function () {
+      S.gpuSampling = false;
+      setTimeout(function () { loadGpu(true); }, 800);
+    });
+  }
+
+  function renderMix() {
+    var snap = S.snap;
+    var mix = snap.node_mix || {};
+    var run = mix.running || {}, q = mix.queued || {};
+    var have = fetched('jobs_active');
+    if (!have) {
+      fill($('mix-running'), el('div', { 'class': 'loading' }, waitingText('jobs_active')));
+      clear($('mix-breakdown'));
+      clear($('mix-queued'));
+      return;
+    }
+    fill($('mix-running'),
+      el('div', { 'class': 'mix-total' }, '在跑 ', el('b', null, fmtInt(run.nodes || 0) + ' 个节点'), '，共 ',
+        el('b', null, fmtGpu(run.gpus || 0)), '，来自 ' + fmtJob(run.jobs || 0) + '任务'),
+      mixTiles(run, false),
+      modelsLine(run));
+
+    var sizes = [1, 2, 4, 8];
+    function cells(m) {
+      var other = ((m && m.by_gpus) || []).filter(function (r) { return !r.standard; })
+        .reduce(function (a, r) { return a + r.nodes; }, 0);
+      return sizes.map(function (g) { var n = mixRow(m, g).nodes; return n ? String(n) : '—'; })
+        .concat([other ? String(other) : '—', fmtInt(m ? m.nodes : 0), fmtGpu(m ? m.gpus : 0)]);
+    }
+    var rows = [];
+    ['SPOT', 'RESERVED'].forEach(function (k) {
+      var m = run.by_quota ? run.by_quota[k] : null;
+      if (m && m.nodes) rows.push([quotaText(k) + '资源'].concat(cells(m)));
+    });
+    (run.by_cluster || []).forEach(function (c) {
+      ['SPOT', 'RESERVED'].forEach(function (k) {
+        var m = c.by_quota ? c.by_quota[k] : null;
+        if (m && m.nodes) rows.push([clusterLabel(c.name, c.display_name) + ' · ' + quotaText(k)].concat(cells(m)));
+      });
+    });
+    var cols = [{ label: '范围' }].concat(sizes.map(function (g) { return { label: g + ' 卡', num: true }; }))
+      .concat([{ label: '其它', num: true }, { label: '节点', num: true }, { label: '卡数', num: true }]);
+    var bd = $('mix-breakdown');
+    if (rows.length) fill(bd, Charts.dataTable(cols, rows), el('p', { 'class': 'note' }, '表里是节点个数。'));
+    else { clear(bd); Charts.empty(bd, '你现在没有在跑的节点'); }
+
+    var qh = $('mix-queued');
+    if (!q.nodes) { clear(qh); Charts.empty(qh, '你现在没有排队中的任务'); return; }
+    var qrows = [];
+    ['SPOT', 'RESERVED'].forEach(function (k) {
+      var m = q.by_quota ? q.by_quota[k] : null;
+      if (m && m.nodes) qrows.push([quotaText(k) + '资源'].concat(cells(m)));
+    });
+    fill(qh,
+      el('div', { 'class': 'mix-total' }, '排队中 ', el('b', null, fmtInt(q.nodes) + ' 个节点'), '，共 ',
+        el('b', null, fmtGpu(q.gpus)), '，来自 ' + fmtJob(q.jobs) + '任务'),
+      mixTiles(q, true),
+      Charts.dataTable(cols, qrows));
+  }
+
+  function renderGpuKpis() {
+    var g = gpuStatus() || {};
+    var host = $('gpu-kpis');
+    if (gpuBlocker(g)) { clear(host); return; }
+    var sm = g.summary || {};
+    var run = (S.snap.node_mix || {}).running || {};
+    var th = g.thresholds || { low_util_pct: 5, idle_mem_pct: 10 };
+    var have = !!sm.gpus;
+    fill(host,
+      kpiTile({
+        label: '采样到的卡', value: have ? fmtInt(sm.gpus) : '—', unit: '张',
+        sub: [have ? fmtInt(sm.nodes) + ' 个节点，在跑 ' + fmtInt(run.nodes || 0) + ' 个' : gpuEmptyText(g)[0],
+          have && sm.models && sm.models.length ? sm.models.map(function (m) { return m.name; }).join('、') : null]
+      }),
+      kpiTile({
+        label: '平均 GPU 利用率', key: 'var(--c-run)', value: have ? fmtNum(sm.avg_util, 0) : '—', unit: '%',
+        sub: [have ? '每张卡在一次采样里读几次取平均' : null],
+        ring: have && isNum(sm.avg_util) ? { value: sm.avg_util, max: 100, size: 46, stroke: 6, color: 'var(--c-run)', ariaLabel: '平均 GPU 利用率 ' + fmtPct(sm.avg_util) } : null
+      }),
+      kpiTile({
+        label: '平均显存占用', key: 'var(--s3)', value: have ? fmtNum(sm.avg_mem_pct, 0) : '—', unit: '%',
+        sub: [have && isNum(sm.avg_mem_util) ? '显存读写繁忙度 ' + fmtPct(sm.avg_mem_util) + '（utilization.memory）' : null],
+        ring: have && isNum(sm.avg_mem_pct) ? { value: sm.avg_mem_pct, max: 100, size: 46, stroke: 6, color: 'var(--s3)', ariaLabel: '平均显存占用 ' + fmtPct(sm.avg_mem_pct) } : null
+      }),
+      kpiTile({
+        label: '低利用率的卡', value: have ? fmtInt(sm.low_gpus) : '—', unit: '张',
+        sub: [have ? '利用率低于 ' + th.low_util_pct + '%' : null,
+          have && sm.idle_gpus ? el('span', { 'class': 'st' }, stIcon('warn', '警告'), '其中 ' + sm.idle_gpus + ' 张可能空闲') : null],
+        title: '可能空闲：连续两次采样利用率都低于 ' + th.low_util_pct + '%，并且显存占用低于 ' + th.idle_mem_pct + '%'
+      })
+    );
+  }
+
+  function renderGpuTrend() {
+    var host = $('gpu-trend');
+    var h = S.gpuHist;
+    var g = gpuStatus() || {};
+    if (gpuBlocker(g) && !(h && h.points && h.points.length)) {
+      clear(host);
+      Charts.empty(host, gpuBlocker(g).text);
+      $('gpu-trend-note').textContent = '';
+      clear($('gpu-trend-table'));
+      return;
+    }
+    host.classList.toggle('is-refreshing', !!S.gpuHistLoading && !!h);
+    if (!h) { fill(host, el('div', { 'class': 'loading' }, '正在加载…')); return; }
+    var pts = h.points || [];
+    var t1 = nowSec(), t0 = t1 - h.hours * 3600;
+    Charts.line(host, {
+      times: pts.map(function (p) { return p.t; }),
+      domain: [t0, t1],
+      height: 210,
+      yMax: 100,
+      series: [
+        { label: '平均 GPU 利用率', color: 'var(--c-run)', values: pts.map(function (p) { return isNum(p.util) ? p.util : null; }) },
+        { label: '平均显存占用', color: 'var(--s3)', values: pts.map(function (p) { return isNum(p.mem_pct) ? p.mem_pct : null; }) }
+      ],
+      yFmt: function (v) { return fmtPct(v, 0); },
+      yAxisFmt: function (v) { return fmtNum(v) + '%'; },
+      // One point per round; rounds start a period apart (an interval, more when they run long).
+      gapSeconds: Math.max(3 * (g.period_seconds || g.interval_seconds || 300), 1200),
+      extra: function (i) {
+        var p = pts[i];
+        return [{ label: '采样到的卡', value: fmtInt(p.gpus) + ' 张' }, { label: '低利用率', value: fmtInt(p.low) + ' 张' }];
+      },
+      emptyTitle: '这个时间范围内还没有采样数据',
+      emptyText: '每轮采样后记一个点。',
+      ariaLabel: '我的平均 GPU 利用率和显存占用趋势（%）'
+    });
+    $('gpu-trend-note').textContent = h.hours > 24 && pts.length ? '较长的时间范围按时间段取平均值。' : '';
+    var step = Math.max(1, Math.ceil(pts.length / 60));
+    var rows = [];
+    for (var i = pts.length - 1; i >= 0; i -= step) {
+      rows.push([fmtTime(pts[i].t), fmtPct(pts[i].util, 0), fmtPct(pts[i].mem_pct, 0), fmtInt(pts[i].gpus) + ' 张']);
+    }
+    fill($('gpu-trend-table'), Charts.dataTable([{ label: '时间' }, { label: 'GPU 利用率', num: true },
+      { label: '显存占用', num: true }, { label: '卡数', num: true }], rows));
+  }
+
+  function nodeAvg(r, field) {
+    var vals = (r.gpus || []).map(function (g) { return g[field]; }).filter(isNum);
+    return vals.length ? vals.reduce(function (a, b) { return a + b; }, 0) / vals.length : null;
+  }
+
+  /* Every reading of one GPU in a line, e.g. "GPU 0：利用率 79%，显存 72.2 / 79.6 GiB（读写繁忙 36%），67°C，
+   * 501 / 700 W，3 个进程". The same text is the tooltip of both of its bars. */
+  function gpuReadings(g) {
+    var parts = ['利用率 ' + (isNum(g.util) ? fmtPct(g.util, 0) : '无数据')];
+    var mem = isNum(g.mem_used_mib) && isNum(g.mem_total_mib)
+      ? '显存 ' + fmtNum(g.mem_used_mib / 1024, 1) + ' / ' + fmtNum(g.mem_total_mib / 1024, 1) + ' GiB'
+      : '显存 ' + (isNum(g.mem_pct) ? fmtPct(g.mem_pct, 0) : '无数据');
+    if (isNum(g.mem_util)) mem += '（读写繁忙 ' + fmtPct(g.mem_util, 0) + '）';
+    parts.push(mem);
+    if (isNum(g.temp_c)) parts.push(fmtInt(g.temp_c) + '°C');
+    if (isNum(g.power_w)) parts.push(fmtInt(g.power_w) + (isNum(g.power_limit_w) ? ' / ' + fmtInt(g.power_limit_w) : '') + ' W');
+    if (isNum(g.procs)) parts.push(fmtInt(g.procs) + ' 个进程');
+    if (g.maybe_idle) parts.push('可能空闲');
+    else if (g.low) parts.push('利用率低');
+    return 'GPU ' + g.index + '：' + parts.join('，');
+  }
+
+  function gpuBars(r, field) {
+    var gpus = r.gpus || [];
+    if (!gpus.length) return null;
+    var label = field === 'util' ? 'GPU 利用率' : '显存占用';
+    var box = el('span', {
+      'class': 'gbars' + (field === 'util' ? '' : ' gbars-mem'), role: 'img',
+      'aria-label': label + '。' + gpus.map(gpuReadings).join('；')
+    });
+    gpus.forEach(function (g) {
+      var v = g[field];
+      var cls = 'gbar';
+      if (field === 'util' && g.maybe_idle) cls += ' is-idle';
+      else if (field === 'util' && g.low) cls += ' is-low';
+      if (!isNum(v)) cls += ' is-na';
+      var bar = el('span', { 'class': cls, title: gpuReadings(g) });
+      bar.appendChild(el('span', { 'class': 'gbar-fill', style: { height: (isNum(v) ? Math.max(0, Math.min(100, v)) : 0) + '%' } }));
+      box.appendChild(bar);
+    });
+    return el('span', { 'class': 'gcell' }, box, el('span', { 'class': 'gbar-avg num' }, fmtPct(nodeAvg(r, field), 0)));
+  }
+
+  var _gpuTable = null;
+  function gpuTable() {
+    if (_gpuTable) return _gpuTable;
+    function maxOf(r, f) {
+      var v = (r.gpus || []).map(function (g) { return g[f]; }).filter(isNum);
+      return v.length ? Math.max.apply(null, v) : null;
+    }
+    function sumOf(r, f) {
+      var v = (r.gpus || []).map(function (g) { return g[f]; }).filter(isNum);
+      return v.length ? v.reduce(function (a, b) { return a + b; }, 0) : null;
+    }
+    _gpuTable = new DataTable($('gpu-table'), {
+      pageSize: 30, sortKey: 'util', sortDir: 'asc', rowKey: function (r) { return r.key; },
+      onRow: function (r) { openJob(r.job); },
+      emptyTitle: '没有符合条件的节点',
+      columns: [
+        {
+          key: 'job', label: '任务', sort: function (r) { return r.display_name || r.job; },
+          render: function (r) { return cellName(r.display_name || r.job, r.job + ' · ' + workerLabel(r.worker)); }
+        },
+        { key: 'cluster', label: '集群', render: function (r) { return clusterLabel(r.cluster, r.cluster_display); } },
+        { key: 'quota', label: '资源', render: function (r) { return quotaText(r.quota); } },
+        {
+          key: 'node_gpus', label: '卡数', num: true,
+          render: function (r) {
+            var name = r.gpus && r.gpus.length ? r.gpus[0].name : r.spec_desc;
+            return [r.node_gpus + ' 卡', name ? el('span', { 'class': 'cell-sub' }, name) : null];
+          }
+        },
+        {
+          key: 'util', label: 'GPU 利用率', firstDir: 'asc', sort: function (r) { return nodeAvg(r, 'util'); },
+          render: function (r) { return gpuBars(r, 'util'); }
+        },
+        {
+          key: 'mem', label: '显存', sort: function (r) { return nodeAvg(r, 'mem_pct'); },
+          render: function (r) {
+            var used = sumOf(r, 'mem_used_mib'), total = sumOf(r, 'mem_total_mib');
+            var bars = gpuBars(r, 'mem_pct');
+            return bars ? [bars, isNum(used) && isNum(total) ? el('span', { 'class': 'cell-sub' },
+              fmtNum(used / 1024, 0) + ' / ' + fmtNum(total / 1024, 0) + ' GiB') : null] : null;
+          }
+        },
+        {
+          key: 'temp', label: '温度', num: true, sort: function (r) { return maxOf(r, 'temp_c'); },
+          render: function (r) { var t = maxOf(r, 'temp_c'); return isNum(t) ? '最高 ' + fmtInt(t) + '°C' : null; }
+        },
+        {
+          key: 'power', label: '功耗', num: true, sort: function (r) { return sumOf(r, 'power_w'); },
+          render: function (r) {
+            var p = sumOf(r, 'power_w'), lim = sumOf(r, 'power_limit_w');
+            return isNum(p) ? fmtInt(p) + (isNum(lim) ? ' / ' + fmtInt(lim) : '') + ' W' : null;
+          }
+        },
+        {
+          key: 'procs', label: '进程', num: true, sort: function (r) { return (r.procs || []).length; },
+          render: function (r) { return r.gpus && r.gpus.length ? fmtInt((r.procs || []).length) : null; }
+        },
+        {
+          key: 't', label: '采样于', num: true, sort: function (r) { return r.sampled_at || r.t; },
+          render: function (r) {
+            if (r.state === 'pending') return el('span', { 'class': 'muted' }, '还没采样');
+            var out = [];
+            // tick() keeps the relative time current in place (data-ago), without rebuilding the table.
+            if (isNum(r.sampled_at)) {
+              out.push(el('span', { title: fmtTimeFull(r.sampled_at), 'data-ago': String(r.sampled_at), 'data-ago-suffix': r.stale ? '（较旧）' : '' },
+                fmtAgo(r.sampled_at) + (r.stale ? '（较旧）' : '')));
+            }
+            if (r.state === 'error') {
+              out.push(el('span', { 'class': 'tag tag-warn', title: r.error || '' }, (out.length ? '最近一次' : '') + (GPU_ERRORS[r.error_kind] || '失败')));
+            }
+            return out;
+          }
+        }
+      ]
+    });
+    return _gpuTable;
+  }
+
+  function gpuMatches(r) {
+    var f = S.gf;
+    if (f.cluster && r.cluster !== f.cluster) return false;
+    if (f.quota && r.quota !== f.quota) return false;
+    var gpus = r.gpus || [];
+    if (f.state === 'low' && !gpus.some(function (g) { return g.low; })) return false;
+    if (f.state === 'idle' && !gpus.some(function (g) { return g.maybe_idle; })) return false;
+    if (f.state === 'busy' && (!gpus.length || gpus.some(function (g) { return g.low; }))) return false;
+    if (f.state === 'error' && r.state !== 'error') return false;
+    if (f.state === 'pending' && r.state !== 'pending') return false;
+    var q = f.q.trim().toLowerCase();
+    if (q) {
+      var hay = [r.job, r.display_name, r.worker, r.cluster, r.cluster_display].join(' ').toLowerCase();
+      var words = q.split(/\s+/);
+      for (var i = 0; i < words.length; i++) if (hay.indexOf(words[i]) < 0) return false;
+    }
+    return true;
+  }
+
+  function setGpuFilters(patch) {
+    S.gf = { cluster: '', quota: '', state: '', q: '' };
+    Object.keys(patch || {}).forEach(function (k) { S.gf[k] = patch[k]; });
+    $('gf-quota').value = S.gf.quota;
+    $('gf-state').value = S.gf.state;
+    $('gf-q').value = S.gf.q;
+    if (_gpuTable) _gpuTable.page = 0;
+  }
+
+  function clearGpuTable(title) {
+    var t = gpuTable();
+    t.o.emptyTitle = title;
+    S.gpuTableSig = null;
+    t.update([]);
+  }
+
+  /* What the node table shows; a refresh that changes none of it does not rebuild the table.
+   * The "sampled" column's relative time is kept current in place by tick() (refreshAgo). */
+  function gpuTableSig(rows, t) {
+    return JSON.stringify([t.o.emptyTitle, rows.map(function (r) {
+      return [r.key, r.state, r.t, r.sampled_at, r.stale, r.error_kind, r.node_gpus, (r.gpus || []).length];
+    })]);
+  }
+
+  /* ``background``: a periodic refresh (polling during a round, or the snapshot timer). It leaves
+   * the table alone while the pointer is over it, so the reading under the pointer (a bar's
+   * tooltip) stays put and the rows do not move under a click; the table catches up when the
+   * pointer leaves, or after GPU_TABLE_HOLD_MS if the pointer stays. Text selected in the table
+   * holds it until the selection is gone (see the selectionchange handler). */
+  var GPU_TABLE_HOLD_MS = 60000;
+
+  function renderGpuTable(background) {
+    var rows = S.gpu ? S.gpu.nodes || [] : [];
+    var clusters = [['', '全部']], seen = {};
+    rows.forEach(function (r) {
+      if (r.cluster && !seen[r.cluster]) { seen[r.cluster] = 1; clusters.push([r.cluster, clusterLabel(r.cluster, r.cluster_display)]); }
+    });
+    if (S.gf.cluster && !seen[S.gf.cluster]) clusters.push([S.gf.cluster, S.gf.cluster]);
+    S.gf.cluster = syncSelect($('gf-cluster'), clusters, S.gf.cluster);
+    $('gf-quota').value = S.gf.quota;
+    $('gf-state').value = S.gf.state;
+    var shown = rows.filter(gpuMatches);
+    $('gpu-count').textContent = !S.gpu ? '' : shown.length === rows.length ? String(rows.length) : shown.length + ' / ' + rows.length;
+    var t = gpuTable();
+    if (!S.gpu) t.o.emptyTitle = S.gpuError ? '获取失败：' + S.gpuError : '正在加载…';
+    else if (!rows.length) {
+      t.o.emptyTitle = gpuBlocker(gpuStatus()) ? '没有显卡明细'
+        : noRunningNodes() ? NO_NODES_TEXT
+        : (gpuStatus() || {}).round ? '还没有可以采样的节点（原因见上方“显卡采样”）' : '还没有你的节点信息（第一轮采样后出现）';
+    }
+    else t.o.emptyTitle = '没有符合条件的节点';
+    var sig = gpuTableSig(shown, t);
+    t.rows = shown;
+    if (background || backgroundRender) {
+      if (sig === S.gpuTableSig) return;
+      // Rows on screen stay while the pointer is on them or text in them is selected; a
+      // "loading" or empty state is replaced at once.
+      var host = $('gpu-table');
+      var selecting = selectionInside(host);
+      if (shown.length && host.querySelector('tbody tr') && (selecting || host.matches(':hover'))) {
+        if (!S.gpuTablePending) S.gpuTableHeldAt = Date.now();
+        S.gpuTablePending = true;
+        if (selecting) return;
+        var left = GPU_TABLE_HOLD_MS - (Date.now() - S.gpuTableHeldAt);
+        if (left > 0) {
+          // Catch up when the hold runs out, not at the next refresh after it.
+          clearTimeout(S.gpuTableTimer);
+          S.gpuTableTimer = setTimeout(function () { if (S.gpuTablePending && S.tab === 'nodes') renderGpuTable(true); }, left + 50);
+          return;
+        }
+      }
+    }
+    clearTimeout(S.gpuTableTimer);
+    S.gpuTableSig = sig;
+    S.gpuTablePending = false;
+    t.render();
   }
 
   // ================================================================= jobs
@@ -2230,26 +3032,6 @@
     return ids.length ? Math.max.apply(null, ids) : 0;
   }
 
-  function markSeen(id) {
-    S.lastSeenEvent = id;
-    setPref('last_seen_event', id);
-  }
-
-  function renderUnread() {
-    var max = maxEventId();
-    // Wait for the saved preferences before taking "everything so far" as read.
-    if (S.snap && prefs.loaded) {
-      var reset = S.lastSeenEvent !== null && S.lastSeenEvent > max && (S.snap.events || []).length > 0;
-      if (S.lastSeenEvent === null || reset) markSeen(max);   // first run, or a new database
-      else if (S.tab === 'events' && max > S.lastSeenEvent) markSeen(max);
-    }
-    var seen = S.lastSeenEvent;
-    var n = seen === null ? 0 : Object.keys(S.events).filter(function (id) { return +id > seen; }).length;
-    var badge = $('nav-events');
-    badge.textContent = n ? (n > 99 ? '99+' : String(n)) : '';
-    badge.title = n ? n + ' 条未读事件' : '';
-  }
-
   function renderEvents() {
     var list = Object.keys(S.events).map(function (k) { return S.events[k]; });
     list.sort(function (a, b) { return b.id - a.id; });
@@ -2262,7 +3044,6 @@
     });
     var host = $('event-list');
     clear(host);
-    renderUnread();
     if (!shown.length) {
       var li = el('li');
       Charts.empty(li, list.length ? '没有符合条件的事件' : '还没有事件',
@@ -2324,6 +3105,17 @@
         { key: 'port', label: '端口', type: 'int', min: 0, max: 65535,
           help: '命令行 serve 的默认端口，下次启动时生效；macOS 应用每次使用随机端口，不受此项影响。' },
         { key: 'show_other_users', label: '显示其他成员', type: 'bool', help: '关闭后“成员”页只显示你自己。' }
+      ]
+    },
+    {
+      title: '显卡采样', items: [
+        { key: 'gpu.enabled', label: '启用显卡采样', type: 'bool',
+          help: '对你自己的在跑节点执行只读 exec（sco acp jobs exec），在容器里运行一条固定的 nvidia-smi 查询，得到每张卡的利用率、显存、温度和功耗。关闭后节点构成照常显示。' },
+        { key: 'gpu.interval_seconds', label: '显卡采样间隔', type: 'int', min: 120, max: 86400, unit: '秒', help: '两轮采样开始之间至少隔多久，最少 120 秒；一轮比半个间隔长时，下一轮在它结束半个间隔后才开始。' },
+        { key: 'gpu.concurrency', label: '显卡采样并发数', type: 'int', min: 1, max: 6, unit: '个', help: '同时进行的 exec 个数，最多 6 个。' },
+        { key: 'gpu.timeout_seconds', label: '显卡采样单次超时', type: 'int', min: 20, max: 300, unit: '秒', help: '一个节点的 exec 超过这个时间就放弃，记为超时。一次正常的采样约 12 秒，其中约 6 秒是登录。' },
+        { key: 'gpu.max_nodes', label: '每轮最多采样节点数', type: 'int', min: 1, max: 1000, unit: '个', help: '节点比这个多时，没轮到的留到下一轮，最久没采的先采。每轮调用 get-workers 的次数也不超过它。' },
+        { key: 'notify.gpu_idle', label: '显卡可能空闲时发系统通知', type: 'bool', help: '默认关闭：只在总览的告警和“节点与显卡”页里提示。' }
       ]
     },
     {
@@ -2635,7 +3427,7 @@
       ['Python', a.python || '—'],
       ['采集轮次', isNum(c.cycles) ? c.cycles + ' 轮' + (isNum(c.cycle_ms) ? '，上轮 ' + (c.cycle_ms / 1000).toFixed(1) + ' 秒' : '') : '—'],
       ['历史回填', bfText],
-      ['只读保证', '只调用 sco 的 list / describe / get-workers / dir-quota 等查询命令；不读取 AccessKey。']
+      ['只读保证', '只调用 sco 的 list / describe / get-workers / dir-quota 等查询命令；显卡采样对你自己的在跑节点执行只读 exec，在容器里运行一条固定的 nvidia-smi 查询。不读取 AccessKey。']
     ]));
   }
 
@@ -2658,7 +3450,7 @@
       if (S.tab === 'settings') renderSettings();
       return cfg;
     }, function (e) {
-      if (!prefs.loaded) { prefs.loaded = true; renderUnread(); }
+      if (!prefs.loaded) prefs.loaded = true;
       if (S.tab === 'settings') showFormMsg('读取配置失败：' + e.message, false);
     });
   }
@@ -2831,6 +3623,26 @@
       if (S.config && (detected || S.config.workspace !== snap.config.workspace || S.config.user_name !== snap.config.user_name)) {
         loadConfig(true);
       }
+      // A GPU round started or finished, the sampling settings changed, or the account or
+      // workspace changed: what /api/gpu returned before is out of date. Fetch it again on the
+      // nodes page; elsewhere drop it, so the nodes page fetches it when it is opened.
+      var g = snap.gpu || {};
+      var who = snap.config.workspace + '|' + snap.config.user_name;
+      if (S.gpuWho !== undefined && who !== S.gpuWho) {
+        // Another account or workspace: its nodes are not these. Show "loading" until its own
+        // figures come in instead of the previous account's rows and trend.
+        S.gpu = null;
+        S.gpuHist = null;
+        S.gpuError = null;
+      }
+      S.gpuWho = who;
+      var gpuMark = [g.running, g.elsewhere, g.round ? g.round.finished_at : null, g.reason, g.enabled, g.interval_seconds,
+        g.concurrency, g.timeout_seconds, g.max_nodes, who].join('|');
+      if (gpuMark !== S.gpuMark && S.gpuMark !== undefined) {
+        if (S.tab === 'nodes') { loadGpu(true); loadGpuHistory(true); }
+        else { S.gpuAt = 0; S.gpuHistAt = 0; }
+      }
+      S.gpuMark = gpuMark;
       renderHeader();
       if (changed || wasConnErr) {
         backgroundRender = !forceRender;
@@ -2843,24 +3655,96 @@
     }).then(scheduleSnapshot);
   }
 
+  function histEntry(hours) {
+    return S.hist[hours] || (S.hist[hours] = { data: null, at: 0, loading: false, error: null });
+  }
+
+  /* History for the trend on the current page (the overview's and the workspace page's
+   * charts each have their own time range). */
   function loadHistory(force) {
-    var hours = +S.ui.trendRange || 24;
-    var fresh = S.history && S.history.hours === hours && Date.now() - S.historyAt < 55000;
-    if (fresh && !force) { if (S.tab === 'overview' && S.snap) renderTrend(); return; }
-    if (S.historyLoading) return;
-    S.historyLoading = true;
-    if (S.history && S.history.hours !== hours) { /* keep the old frame dimmed */ }
-    if (S.tab === 'overview' && S.snap && !S.snap.setup_required) renderTrend();
+    if (S.tab === 'overview') loadHist(+S.ui.mineRange || 24, force);
+    else if (S.tab === 'workspace') loadHist(+S.ui.trendRange || 24, force);
+  }
+
+  function renderTrends() {
+    if (!S.snap || S.snap.setup_required) return;
+    if (S.tab === 'overview' && S.snap.config.user_name) renderMineTrend();
+    else if (S.tab === 'workspace') renderTrend();
+  }
+
+  function loadHist(hours, force) {
+    var e = histEntry(hours);
+    if (e.loading || (!force && e.data && Date.now() - e.at < 55000)) return;
+    e.loading = true;
+    renderTrends();
     api('/api/history?hours=' + hours).then(function (h) {
-      S.history = h;
-      S.historyAt = Date.now();
-      S.historyError = null;
-    }, function (e) {
-      S.historyError = e.message;
+      e.data = h;
+      e.at = Date.now();
+      e.error = null;
+    }, function (err) {
+      e.error = err.message;
     }).then(function () {
-      S.historyLoading = false;
-      if (+S.ui.trendRange !== hours) { loadHistory(true); return; }
-      if (S.tab === 'overview' && S.snap && !S.snap.setup_required) renderTrend();
+      e.loading = false;
+      renderTrends();
+    });
+  }
+
+  /* Whether an answer asked for while the account and workspace were ``who`` still applies. */
+  function sameGpuWho(who) {
+    return who === undefined || who === S.gpuWho;
+  }
+
+  /* Latest GPU figures of my nodes (the nodes page). Polled every few seconds while a round runs
+   * (here or in another copy of the panel). */
+  function loadGpu(force) {
+    if (S.gpuLoading || (!force && S.gpu && Date.now() - S.gpuAt < 20000)) return;
+    S.gpuLoading = true;
+    clearTimeout(S.gpuTimer);
+    var who = S.gpuWho;
+    api('/api/gpu').then(function (d) {
+      if (!sameGpuWho(who)) return;  // asked for the previous account or workspace
+      S.gpu = d;
+      S.gpuAt = Date.now();
+      S.gpuError = null;
+    }, function (e) {
+      S.gpuError = e.message;
+    }).then(function () {
+      S.gpuLoading = false;
+      if (!sameGpuWho(who)) { if (S.tab === 'nodes') loadGpu(true); return; }
+      if (S.tab !== 'nodes') return;
+      if (S.snap && !S.snap.setup_required && S.snap.config.user_name) {
+        renderGpuStatus();
+        renderGpuKpis();
+        renderGpuTable(true);
+      }
+      keepScroll('gpu');
+      var st = gpuStatus();
+      var busy = !!(st && (st.running || st.elsewhere));
+      // One node takes about 12 seconds, so the table changes every few seconds at most.
+      if (busy) S.gpuTimer = setTimeout(function () { loadGpu(true); }, 5000);
+      else if (S.gpuWasRunning) loadGpuHistory(true);
+      S.gpuWasRunning = busy;
+    });
+  }
+
+  function loadGpuHistory(force) {
+    var hours = +S.ui.gpuRange || 24;
+    var fresh = S.gpuHist && S.gpuHist.hours === hours && Date.now() - S.gpuHistAt < 55000;
+    if ((fresh && !force) || S.gpuHistLoading) return;
+    S.gpuHistLoading = true;
+    var who = S.gpuWho;
+    api('/api/gpu/history?hours=' + hours).then(function (h) {
+      if (!sameGpuWho(who)) return;
+      S.gpuHist = h;
+      S.gpuHistAt = Date.now();
+    }, function () { /* the chart keeps its last data */ }).then(function () {
+      S.gpuHistLoading = false;
+      if (+S.ui.gpuRange !== hours || !sameGpuWho(who)) {
+        if (S.tab === 'nodes') loadGpuHistory(true);
+        return;
+      }
+      if (S.tab === 'nodes' && S.snap && !S.snap.setup_required && S.snap.config.user_name) renderGpuTrend();
+      keepScroll('hist');
     });
   }
 
@@ -2869,7 +3753,10 @@
     api('/api/history?hours=6').then(function (h) {
       S.spark = h;
       S.sparkAt = Date.now();
-      if (S.tab === 'overview' && S.snap && !S.snap.setup_required) renderKpis();
+      if (S.snap && !S.snap.setup_required) {
+        if (S.tab === 'overview') renderMineKpis();
+        else if (S.tab === 'workspace') renderWsKpis();
+      }
     }, function () { /* sparklines are optional */ });
   }
 
@@ -2942,6 +3829,10 @@
       if (!document.hidden) { loadSnapshot(false); slowLoop(); }
     });
     window.addEventListener('scroll', Charts.hideTip, { passive: true });
+    // The user's own scrolling (or clicking, or typing) ends keepScroll's hold on a jump target.
+    ['wheel', 'touchstart', 'pointerdown', 'keydown'].forEach(function (type) {
+      window.addEventListener(type, releaseScroll, { passive: true, capture: true });
+    });
 
     // overview trend controls
     $('trend-scope').addEventListener('change', function () {
@@ -2952,7 +3843,40 @@
     setSeg($('trend-metric'), S.ui.trendMetric);
     bindSeg($('trend-metric'), function (v) { S.ui.trendMetric = v; setPref('trend_metric', v); renderTrend(); });
     setSeg($('trend-range'), S.ui.trendRange);
-    bindSeg($('trend-range'), function (v) { S.ui.trendRange = +v; setPref('trend_range', +v); loadHistory(true); });
+    bindSeg($('trend-range'), function (v) { S.ui.trendRange = +v; setPref('trend_range', +v); renderTrend(); loadHistory(false); });
+
+    // overview: my own trend
+    setSeg($('mine-trend-metric'), S.ui.mineMetric);
+    bindSeg($('mine-trend-metric'), function (v) { S.ui.mineMetric = v; setPref('mine_trend_metric', v); renderTrends(); });
+    setSeg($('mine-trend-range'), S.ui.mineRange);
+    bindSeg($('mine-trend-range'), function (v) { S.ui.mineRange = +v; setPref('mine_trend_range', +v); renderTrends(); loadHistory(false); });
+
+    // nodes and GPUs
+    setSeg($('gpu-range'), S.ui.gpuRange);
+    bindSeg($('gpu-range'), function (v) { S.ui.gpuRange = +v; setPref('gpu_range', +v); loadGpuHistory(true); });
+    $('gf-cluster').addEventListener('change', function () { S.gf.cluster = this.value; gpuTable().page = 0; renderGpuTable(); });
+    $('gf-quota').addEventListener('change', function () { S.gf.quota = this.value; gpuTable().page = 0; renderGpuTable(); });
+    $('gf-state').addEventListener('change', function () { S.gf.state = this.value; gpuTable().page = 0; renderGpuTable(); });
+    var gTimer = null;
+    $('gf-q').addEventListener('input', function () {
+      var v = this.value;
+      clearTimeout(gTimer);
+      gTimer = setTimeout(function () { S.gf.q = v; gpuTable().page = 0; renderGpuTable(); }, 150);
+    });
+    $('gf-clear').addEventListener('click', function () { setGpuFilters({}); renderGpuTable(); });
+    $('gpu-table').addEventListener('mouseleave', function () {
+      if (S.gpuTablePending && !selectionInside(this)) renderGpuTable();
+    });
+    // A rebuild held back by a selection in the node table happens once the selection is gone.
+    document.addEventListener('selectionchange', function () {
+      var host = $('gpu-table');
+      if (S.gpuTablePending && S.tab === 'nodes' && !selectionInside(host) && !host.matches(':hover')) renderGpuTable();
+    });
+    $('ov-gpu-link').addEventListener('click', function (e) {
+      if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+      e.preventDefault();
+      goNodeTable();
+    });
 
     // job filters
     $('jf-mine').addEventListener('change', function () { S.jf.mine = this.checked; resetJobPages(); renderJobs(); });

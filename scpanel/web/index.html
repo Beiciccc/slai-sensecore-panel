@@ -42,30 +42,75 @@
 <div class="layout">
   <nav class="sidenav" id="sidenav" aria-label="页面">
     <a href="#overview" data-tab="overview">总览</a>
+    <a href="#workspace" data-tab="workspace">全空间</a>
+    <a href="#nodes" data-tab="nodes">节点与显卡<span class="nav-count" id="nav-nodes"></span></a>
     <a href="#jobs" data-tab="jobs">任务<span class="nav-count" id="nav-jobs"></span></a>
     <a href="#queue" data-tab="queue">排队分析</a>
     <a href="#users" data-tab="users">成员<span class="nav-count" id="nav-users"></span></a>
     <a href="#cci" data-tab="cci">CCI<span class="nav-count" id="nav-cci"></span></a>
     <a href="#storage" data-tab="storage">存储<span class="nav-count" id="nav-storage"></span></a>
-    <a href="#events" data-tab="events">事件<span class="nav-count nav-unread" id="nav-events"></span></a>
+    <a href="#events" data-tab="events">事件</a>
     <a href="#settings" data-tab="settings">设置</a>
   </nav>
 
   <main class="main" id="main">
     <div class="banner" id="banner" hidden></div>
 
-    <!-- 总览 -->
+    <!-- 总览：只看本账号 -->
     <section class="tab" id="tab-overview" aria-labelledby="h-overview">
       <h1 class="page-title" id="h-overview">总览</h1>
+      <p class="note scope-note" id="ov-scope"></p>
       <div class="alerts" id="ov-alerts"></div>
-      <div class="kpi-block">
-        <h2 class="block-title">全空间</h2>
-        <div class="kpis" id="kpi-ws"></div>
+      <div class="kpis" id="kpi-mine"></div>
+      <div class="row-2">
+        <div class="card card-wide">
+          <div class="card-head">
+            <h3>我的运行与排队趋势</h3>
+            <div class="controls">
+              <div class="seg seg-sm" id="mine-trend-metric" role="radiogroup" aria-label="指标">
+                <button type="button" role="radio" data-value="g">卡数</button>
+                <button type="button" role="radio" data-value="j">任务数</button>
+              </div>
+              <div class="seg seg-sm" id="mine-trend-range" role="radiogroup" aria-label="时间范围">
+                <button type="button" role="radio" data-value="1">1 小时</button>
+                <button type="button" role="radio" data-value="6">6 小时</button>
+                <button type="button" role="radio" data-value="24">24 小时</button>
+                <button type="button" role="radio" data-value="168">7 天</button>
+              </div>
+            </div>
+          </div>
+          <div class="chart" id="mine-trend-chart"></div>
+          <p class="note" id="mine-trend-note"></p>
+          <details class="tableview"><summary>查看数据表</summary><div id="mine-trend-table"></div></details>
+        </div>
+        <div class="card">
+          <div class="card-head"><h3>我在各集群的卡数</h3></div>
+          <div class="chart" id="mine-cluster-bars"></div>
+          <p class="note">点击一行查看我在该集群的任务。</p>
+        </div>
       </div>
-      <div class="kpi-block">
-        <h2 class="block-title">我的</h2>
-        <div class="kpis" id="kpi-mine"></div>
+      <div class="row-2 row-even">
+        <div class="card">
+          <div class="card-head">
+            <h3>我的节点构成</h3>
+            <a class="card-link" href="#nodes">节点与显卡</a>
+          </div>
+          <div id="ov-nodes"></div>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <h3>我的显卡利用率</h3>
+            <a class="card-link" href="#nodes" id="ov-gpu-link">按节点查看</a>
+          </div>
+          <div id="ov-gpu"></div>
+        </div>
       </div>
+    </section>
+
+    <!-- 全空间 -->
+    <section class="tab" id="tab-workspace" aria-labelledby="h-workspace" hidden>
+      <h1 class="page-title" id="h-workspace">全空间</h1>
+      <div class="kpis" id="kpi-ws"></div>
       <div class="row-2">
         <div class="card card-wide">
           <div class="card-head">
@@ -101,6 +146,72 @@
         </div>
         <p class="note partial-note" id="cluster-partial" hidden></p>
         <div id="cluster-table"></div>
+      </div>
+    </section>
+
+    <!-- 节点与显卡：只看本账号的在跑节点 -->
+    <section class="tab" id="tab-nodes" aria-labelledby="h-nodes" hidden>
+      <h1 class="page-title" id="h-nodes">节点与显卡</h1>
+      <p class="note scope-note" id="nodes-scope"></p>
+      <div class="card gpu-status" id="gpu-status"></div>
+      <div class="card">
+        <div class="card-head">
+          <h3>在跑节点构成</h3>
+          <span class="hint">按每个 worker 的卡数分组；显卡型号来自 nvidia-smi，没有采样时显示规格描述。</span>
+        </div>
+        <div id="mix-running"></div>
+      </div>
+      <div class="row-2 row-even">
+        <div class="card">
+          <div class="card-head"><h3>按资源类型和集群</h3></div>
+          <div id="mix-breakdown"></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h3>排队中的请求</h3><span class="hint">只按卡数统计，不采样</span></div>
+          <div id="mix-queued"></div>
+        </div>
+      </div>
+      <div class="kpis" id="gpu-kpis"></div>
+      <div class="card">
+        <div class="card-head">
+          <h3>我的显卡利用率趋势</h3>
+          <div class="controls">
+            <div class="seg seg-sm" id="gpu-range" role="radiogroup" aria-label="时间范围">
+              <button type="button" role="radio" data-value="6">6 小时</button>
+              <button type="button" role="radio" data-value="24">24 小时</button>
+              <button type="button" role="radio" data-value="168">7 天</button>
+            </div>
+          </div>
+        </div>
+        <div class="chart" id="gpu-trend"></div>
+        <p class="note" id="gpu-trend-note"></p>
+        <details class="tableview"><summary>查看数据表</summary><div id="gpu-trend-table"></div></details>
+      </div>
+      <div class="filters" id="gpu-filters">
+        <label class="ctl">集群 <select id="gf-cluster" aria-label="按集群筛选"></select></label>
+        <label class="ctl">资源类型
+          <select id="gf-quota" aria-label="按资源类型筛选">
+            <option value="">全部</option>
+            <option value="SPOT">闲时</option>
+            <option value="RESERVED">标准</option>
+          </select>
+        </label>
+        <label class="ctl">状态
+          <select id="gf-state" aria-label="按利用率和采样状态筛选">
+            <option value="">全部</option>
+            <option value="low">有低利用率的卡</option>
+            <option value="idle">有可能空闲的卡</option>
+            <option value="busy">利用率都不低</option>
+            <option value="error">采样失败</option>
+            <option value="pending">还没采样</option>
+          </select>
+        </label>
+        <label class="ctl ctl-grow"><span class="sr-only">关键词</span><input type="search" id="gf-q" aria-label="搜索节点" placeholder="搜索任务名、显示名、worker" autocomplete="off"></label>
+        <button type="button" class="btn-link" id="gf-clear">清除筛选</button>
+      </div>
+      <div class="card">
+        <div class="card-head"><h3>按节点 <span class="count" id="gpu-count"></span></h3><span class="hint">每张卡一根竖条：“GPU 利用率”列是利用率，“显存”列是显存占用；黄色表示利用率低，红框表示可能空闲。悬停竖条查看这张卡的全部读数，点击一行查看任务详情。</span></div>
+        <div id="gpu-table"></div>
       </div>
     </section>
 
@@ -246,7 +357,7 @@
       <div class="row-2 row-even">
         <div class="card">
           <div class="card-head"><h3>环境自检</h3><button type="button" class="btn" id="btn-doctor">运行自检</button></div>
-          <p class="note">依次检查：找到 sco、sco 版本、能列出工作空间任务、能看到我的账号、CCI 与 AFS 可读、数据目录可写。只做只读调用。</p>
+          <p class="note">依次检查：找到 sco、sco 版本、能列出工作空间任务、能看到我的账号、CCI 与 AFS 可读、显卡采样能否使用、数据目录可写。只做只读调用。</p>
           <div id="doctor-result"></div>
         </div>
         <div class="card">
