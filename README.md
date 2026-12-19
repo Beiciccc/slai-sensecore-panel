@@ -1,7 +1,8 @@
 # SLAI 算力面板（slai-sensecore-panel）
 
 装在自己电脑上的实时算力看板，给在商汤大装置 SenseCore 上跑实验的深圳河套学院（SLAI）同学用。
-它通过你本机已经配置好的官方命令行 `sco`，**只读地**拉取工作空间里的任务、CCI 应用和 AFS 存储信息，
+它通过你本机已经配置好的官方命令行 `sco`，**只读地**拉取工作空间里的任务、CCI 应用和 AFS 存储信息
+（打开 AOSS 扫描后，还会用 S3 接口只读地统计你指定的对象存储桶），
 在本地网页、桌面应用窗口、菜单栏或系统托盘里实时显示：我自己的任务和标准卡用得怎么样，我在跑的节点是怎么构成的、
 每张卡的利用率和显存占用多少；整个工作空间有多少任务和卡在跑、在排队，按集群和资源类型怎么分布，排队大概要等多久，存储还剩多少。
 
@@ -36,7 +37,11 @@ Linux 有预编译包和源码安装脚本；装了 Python 3.9 的任何系统�
   点一行打开详情（基本信息、时间线、worker 列表）。
 - **成员**：每个成员当前占用的卡数、近 24 小时任务数和 GPU 时，自己那行高亮（可在设置里关掉其他成员）。
 - **CCI 应用**：应用列表（状态、集群、规格、副本就绪数、创建者），按状态和集群汇总。
-- **AFS 存储**：已用/配额/百分比、文件数、7 天用量趋势、按近期增速估计几天写满。
+- **存储**：
+  - AFS：已用/配额/百分比、文件数、7 天用量趋势、按近期增速估计几天写满。
+  - AOSS 对象存储（可选，默认关闭）：每个桶的总大小、对象数，按顶层文件夹（例如每个项目的文件夹）拆开的大小和对象数，
+    上次成功扫描的时间、用时和请求次数，7 天总量趋势和近期增速。列到每次扫描的页数上限还没列完时，数字标为“至少”。
+    出错时写明原因和处理办法，例如没有凭据、租户禁止公网读、连不上地址、签名不对或本机时间不准。见下文“AOSS 对象存储”。
 - **事件与提醒**：我的任务开跑、完成、失败（闲时任务会注明“可能被回收”）、停止，排队过久，标准卡空着，
   AFS 快满，数据源连续出错。事件页始终记录，系统通知可以按类型关闭。侧栏的事件入口不显示未读数。
 - **菜单栏和托盘**：macOS 应用常驻菜单栏，显示我的运行中/排队中任务数（没填账号名时显示全空间的，菜单里会注明），有告警时带警告符号（显卡“可能空闲”不算）；菜单里能看到全空间的数字，可立即刷新、在浏览器中打开、开机自动启动。
@@ -77,7 +82,8 @@ Linux 有预编译包和源码安装脚本；装了 Python 3.9 的任何系统�
      没加之前，在终端里请用完整路径运行 sco。面板不依赖 `PATH`，会自己找到它。
    - 请**自己**在终端运行 `sco init`（或 `~/.sco/bin/sco init`），按提示填入你在大装置控制台创建的 AccessKey。
      Windows 上用完整路径：PowerShell 里是 `& "$env:USERPROFILE\.sco\bin\sco.exe" init`，
-     命令提示符（cmd）里是 `"%USERPROFILE%\.sco\bin\sco.exe" init`。本工具不会替你初始化，也不会读取或保存任何凭据。
+     命令提示符（cmd）里是 `"%USERPROFILE%\.sco\bin\sco.exe" init`。本工具不会替你初始化，也不会读取或保存 sco 的凭据。
+     （可选的 AOSS 扫描用的是另一份 AccessKey，由你自己用 `aoss-key` 命令写进数据目录，见下文“AOSS 对象存储”。）
    - 用 `sco version` 和 `sco acp jobs list --workspace-name=<你的工作空间> --page-size=1` 确认能用。
      Windows 上同样把 `sco` 换成上面的完整路径。
 3. 知道你的**工作空间名称**（控制台里的 workspace name）和**账号名**（子账号用户名，用来区分“我的”任务）。
@@ -235,6 +241,7 @@ python3 -m scpanel            # 等同于 python3 -m scpanel serve
 | `python3 -m scpanel doctor` | 环境自检，打印中文结果；有必需项未通过时退出码为 1（新账号还没有任务之类的提示项不算） |
 | `python3 -m scpanel top [--demo]` | 终端实时摘要（画面每 2 秒重绘，数据按轮询间隔更新，Ctrl-C 退出） |
 | `python3 -m scpanel snapshot [--json] [--demo]` | 采集一轮并打印（文字摘要或完整 JSON 快照） |
+| `python3 -m scpanel aoss-key [--profile NAME] [--file PATH] [--data-dir DIR]` | 写入 AOSS 的 AccessKey（输入时不显示，见下文“AOSS 对象存储”） |
 | `python3 -m scpanel version` | 打印版本 |
 
 `--port 0` 表示随机端口。用 `--port N` 指定的端口被占用时不会换端口，面板会提示“端口 N 已被占用”并以退出码 1 结束
@@ -282,6 +289,49 @@ Windows 和 Linux 应用加 `--demo` 启动演示副本。Windows 上在 PowerSh
 如果这个端口在远程已经被占用（例如别人也在同一台服务器上用 8765），面板会报错退出而不会悄悄换端口，请两边一起换一个端口号。
 多人共用的服务器上，其他用户也能连到这台机器的 `127.0.0.1`，令牌是唯一的保护，不要把带令牌的链接发给别人。
 
+## AOSS 对象存储
+
+AOSS 是大装置的对象存储，兼容 S3 接口。`sco` 没有查看 AOSS 用量的命令，所以面板直接用 S3 的 ListObjectsV2 接口逐页列出桶里的对象
+（每页 1000 个，请求用 AWS Signature V4 签名），把大小按桶和顶层文件夹加起来。它只读：只发 GET 列举请求，不上传、不删除、不改任何东西。
+这项功能默认关闭，不打开时面板和以前完全一样，也不会发出任何 AOSS 请求。
+
+**打开步骤**
+
+1. 在终端运行下面的命令，按提示输入 AOSS 的 AccessKey ID 和 Secret（输入时屏幕上不显示）。从源码运行时要先进入仓库根目录：
+
+   ```bash
+   python3 -m scpanel aoss-key            # 可加 --profile <名字>、--file <路径>、--data-dir <目录>
+   ```
+
+   Windows 上从源码运行时把 `python3` 换成 `py`；Windows 安装版用 `& "$env:LOCALAPPDATA\Programs\SLAI Panel\scpanel.exe" aoss-key`，
+   便携版在解压目录里运行 `.\scpanel.exe aoss-key`；Linux 安装版用 `slai-panel aoss-key`；macOS 应用的用户在仓库根目录运行上面的命令即可。
+   打开 AOSS 后，“存储”页会直接显示这台电脑上该用的完整命令（面板用的不是默认数据目录时，命令里会带上 `--data-dir`）。
+   命令把这两个值写进数据目录里的 `aoss_credentials`（AWS 凭据文件格式，`[default]` 一节；macOS 和 Linux 上文件权限是 0600，
+   Windows 上靠用户目录的默认权限保护），只打印写到了哪里。已有的文件里别的 profile、注释和换行符都原样保留，符号链接也保留。
+   它必须在能隐藏输入的终端里运行：在 IDE 的运行窗口里、或者标准输入被重定向时，它什么都不读就退出。
+   你也可以自己写这个文件（保存为 UTF-8，带不带 BOM 都可以），或者在设置里改用别的凭据文件（例如 `~/.aws/credentials` 里专门的一节）。
+   用 `--file` 写到别的文件、或用 `--profile` 写到别的一节时，命令会提醒你在设置里改成这个文件和这一节，否则面板读不到。
+2. 在面板的“设置 → AOSS 对象存储”里打开“启用 AOSS 扫描”，填写存储桶。多个桶用逗号分开，最多 8 个；
+   写成 `桶名/文件夹` 时只扫描这个文件夹，并按它下面的子文件夹统计，文件夹名里可以有空格。地址默认是公网地址
+   `https://aoss.cn-sh-01b.sensecoreapi-oss.cn`；`https://aoss-internal.cn-sh-01b.sensecoreapi-oss.cn` 是内网地址，只能在平台内使用。
+3. 保存后面板在 10 秒内开始第一次扫描，结果显示在“存储”页的 AOSS 部分。之后用 `aoss-key` 写入新的凭据：上次没读到凭据的桶
+   在 10 秒内用它扫描；上次被服务器拒绝的桶（被拒绝、签名不对、AccessKey 无效、桶不存在）换了 AccessKey 后自动重扫，但离上次扫描开始
+   至少 5 分钟；其余的桶照常按扫描间隔扫描。想马上看结果可以按“立即扫描”。
+
+**请求次数**：每列一页（最多 1000 个对象）就是一次请求，计入租户每月的请求额度。所以默认每 30 分钟才扫描一次（最少 5 分钟），
+每个桶每次最多列 20 页（2 万个对象），“立即扫描”至少隔 60 秒才能再按一次；面板重启后不会提前重扫，
+同一个数据目录下的另一份面板（例如桌面应用旁边的 `top`）也直接用已有的结果。扫描到一半退出或被强行结束的面板，重启后不会把那次没扫完的扫描
+当作“另一份面板正在扫描”。列到上限还没列完的桶，总量和各文件夹的数字都是下限，
+页面上写成“至少”，也不据此估计增速。“存储”页显示本月本机已经发出的请求次数（按北京时间的自然月）。
+
+**常见的错误**：从你的电脑（公网）列举时，如果租户设置了“禁止公网读，允许公网写”，AOSS 会返回 AccessDenied，
+页面会写明这种可能，此时只有在平台内用内网地址才能看到，或者请租户管理员放开公网读。签名不对多半是 Secret 填错了或本机时间不准；
+连不上多半是网络问题，或者在自己的电脑上填了内网地址；证书校验失败时可以试试打开“用路径方式访问桶”。见 [docs/faq.md](docs/faq.md)。
+
+**凭据的处理**：AccessKey 只从凭据文件读取，每次扫描读一次，文件被改写后也重读一次（只在内存里留加盐的摘要，用来判断 AccessKey 换没换），不写进 `config.json`、数据库、日志、快照或任何接口，也不出现在错误提示里；
+页面只显示凭据文件在不在、能不能读、权限是否过宽，不显示内容。为了防止令牌泄露后被人把签名请求发往别处，
+设置页只接受 `sensecoreapi-oss.cn` 下的 https 地址；确实要用别的地址时，请退出面板后直接编辑 `config.json`。
+
 ## 配置
 
 第一次运行会生成 `config.json`。可以在面板的“设置”页修改（会校验并立即生效），也可以直接编辑文件。
@@ -322,6 +372,15 @@ Windows 和 Linux 应用加 `--demo` 启动演示副本。Windows 上在 PowerSh
 | `gpu.concurrency` | `3` | 1–6 | 同时进行的 exec 个数 |
 | `gpu.timeout_seconds` | `45` | 20–300 | 单个节点一次 exec 的超时（秒），超时记为失败，不影响别的节点 |
 | `gpu.max_nodes` | `64` | 1–1000 | 每轮最多采样的节点数，也是每轮最多调用 `get-workers` 的次数。节点更多时，没轮到的留到下一轮，最久没采的先采 |
+| `aoss.enabled` | `false` | | 是否扫描 AOSS 存储桶（见上文“AOSS 对象存储”） |
+| `aoss.buckets` | `[]` | 最多 8 个 | 要扫描的桶：`桶名`，或 `桶名/文件夹`（只扫描这个文件夹，文件夹名里可以有空格）。桶名是 3–63 个小写字母、数字、点或短横线。设置页里多个桶用逗号分开 |
+| `aoss.endpoint` | `"https://aoss.cn-sh-01b.sensecoreapi-oss.cn"` | https 地址，不带路径 | AOSS 的 S3 接口地址。设置页只接受 `sensecoreapi-oss.cn` 下的地址，其他地址请直接编辑 `config.json` |
+| `aoss.region` | `"cn-sh-01b"` | 小写字母、数字和 `-` | 签名用的区域名，AOSS 接受任意值 |
+| `aoss.path_style` | `false` | | 用 `https://<地址>/<桶名>` 访问（默认是 `https://<桶名>.<地址>`）。桶名里有点时总是用路径方式 |
+| `aoss.credentials_file` | `""` | 路径 | AWS 凭据文件；留空时用数据目录里的 `aoss_credentials`。通过设置页修改时必须是绝对路径 |
+| `aoss.profile` | `"default"` | 字母、数字和 `. _ -` | 用凭据文件里的哪一节（也接受 `[profile <名字>]` 的写法） |
+| `aoss.poll_seconds` | `1800` | 300–86400 | 两次扫描开始之间的间隔（秒）。每页一次请求，计入租户每月的请求额度 |
+| `aoss.max_pages` | `20` | 1–1000 | 每个桶每次最多列多少页（每页 1000 个对象）；到了上限还没列完时总量显示为“至少” |
 
 ### 数据目录与环境变量
 
@@ -331,7 +390,8 @@ Windows 和 Linux 应用加 `--demo` 启动演示副本。Windows 上在 PowerSh
 | Linux | `${XDG_DATA_HOME:-~/.local/share}/scpanel` |
 | Windows | `%LOCALAPPDATA%\SCPanel`（0.1.0 版是 `%APPDATA%\SCPanel`，不会自动迁移） |
 
-目录里有 `config.json`（配置）、`panel.db`（SQLite，含 `-wal`/`-shm` 文件）和 `panel.log`（日志，1 MB 轮转 3 份）。
+目录里有 `config.json`（配置）、`panel.db`（SQLite，含 `-wal`/`-shm` 文件）和 `panel.log`（日志，1 MB 轮转 3 份）；
+用 `aoss-key` 写过 AOSS 凭据时还有 `aoss_credentials`（0600）。
 Windows 和 Linux 桌面应用还会用到 `desktop.lock`（只允许运行一份）、`desktop.json`（运行中那份的本机控制端口和密钥，退出时删除）
 和 `webview/`（面板窗口专用的浏览器配置）。
 在 macOS 和 Linux 上，每次启动都会把这个目录的权限设为 0700（已有的目录也会收紧），配置、数据库和日志文件的权限为 0600，
@@ -371,6 +431,10 @@ macOS 应用还认识以下变量（从终端直接运行 `SLAI Panel.app/Conten
 | `sco afs dir-quota list -i <卷 ID> -d <目录>` | 你的 AFS 目录配额 | 每 `afs_poll_seconds` 一次 |
 | `sco version` | 自检 | 自检时 |
 
+打开 AOSS 扫描后，面板还会直接向设置里的 AOSS 地址发 HTTPS 请求（不经过 `sco`）：`GET /?list-type=2&max-keys=1000&encoding-type=url[&prefix=…][&continuation-token=…]`，
+即 S3 的 ListObjectsV2，每个桶每 `aoss.poll_seconds` 秒一次，每次最多 `aoss.max_pages` 页；自检时每个桶另发一次 `max-keys=1` 的请求。
+不跟随重定向，每个请求 30 秒超时。没有凭据文件时一个请求也不发。
+
 显卡采样在容器的 shell 里输入的命令是固定的：两条 nvidia-smi 查询（`--query-gpu=index,name,uuid,utilization.gpu,utilization.memory,memory.used,memory.total,temperature.gpu,power.draw,power.limit`
 和 `--query-compute-apps=gpu_uuid,pid,used_memory`，CSV 格式），前者在 3 秒内读几次（容器里没有 `timeout` 时改为循环 4 次），
 后者用 `timeout 5` 限时，前后各打印一个标记，然后 `exit`。这一行以空格和 `unset HISTFILE` 开头，一般不会写进容器用户的 shell 历史记录；
@@ -391,7 +455,10 @@ Windows 上调用 `sco` 时不弹出命令行窗口，结束调用时连同 `sco
   程序在 `model.normalize_job` 里按白名单只取需要的字段（任务名、成员、集群、规格、卡数、状态和时间等），其余字段当场丢弃，
   不会写进数据库、快照、日志或导出文件。日志里也不记录 `sco` 的原始输出。
 - **只在本机**：服务只绑定 `127.0.0.1`，并且只接受 Host 头为 `127.0.0.1:<端口>` 或 `localhost:<端口>` 的请求。
-  页面不加载任何外部资源，程序除了调用你本机的 `sco` 外不发任何网络请求，没有统计或上报。
+  页面不加载任何外部资源，程序除了调用你本机的 `sco`、以及打开 AOSS 扫描后向你设置的 AOSS 地址发出只读的列举请求外，
+  不发任何网络请求，没有统计或上报。
+- **AOSS 的 AccessKey**：只从凭据文件读取，不写进配置、数据库、日志、快照、接口和错误提示；`aoss-key` 用不回显的方式读入（终端没法隐藏输入时拒绝运行），只打印文件路径。
+  错误提示只用面板自己写的说明和 S3 的错误代码，不转述服务器返回的内容（签名错误的回复里会带着 AccessKey ID 和被签名的字符串）。
 - **本地令牌**：每次启动生成一个随机令牌，在这次运行结束之前一直有效。macOS 应用的“重启后端”会换新令牌；
   Windows、Linux 桌面应用的“重启后端”在端口不变时沿用原来的令牌，换了端口时令牌和下面说的 cookie 都换新。
   打开带 `?t=<令牌>` 的链接后，页面把令牌存进浏览器的本地存储（只对这个地址和端口可见），并把它从地址栏去掉。
@@ -426,6 +493,8 @@ Windows 上调用 `sco` 时不弹出命令行窗口，结束调用时连同 `sco
   不等于集群缺多少卡；其他工作空间的任务也看不到。
 - **排队预计来自近期历史**。“1 卡闲时预计”是近 6 小时在该集群开跑的 1 卡闲时任务排队时长的中位数，样本少于 3 个时不估计。
   它无法预测之后别人的提交和闲时资源的回收，只能参考。
+- **AOSS 用量靠逐页列举得到**：大桶要很多次请求，每次扫描默认最多 20 页（2 万个对象），超出时只显示下限；
+  请求次数计入租户每月的额度，请按需要调整扫描间隔和页数上限。租户禁止公网读时，在自己的电脑上看不到 AOSS 用量。
 - **AFS 用量精度只有 0.1 TB**（`sco` 就是这样显示的）。增速用最近 7 天的样本做线性拟合，至少要有 6 小时的数据；
   用量增长很慢时，“几天写满”的估计误差很大。
 - **Windows 上没有显卡采样**：`sco acp jobs exec` 需要终端，Windows 版暂未实现，页面和环境自检会注明；节点构成照常显示。
@@ -537,6 +606,10 @@ installers: <https://sco.sensecore.cn/registry/install.sh> for macOS and Linux, 
 and shows, in real time: running, starting and queued jobs and GPUs
 for the whole workspace and for you, split by cluster and by quota type (RESERVED / SPOT); queue-time statistics and a
 "how long would a 1-GPU spot job wait now" estimate; per-member usage; CCI apps; AFS quota usage; and events with desktop notifications.
+Optionally (off by default) it also sums up AOSS object storage buckets (S3 compatible) per top-level folder, listing them read-only
+with ListObjectsV2 signed with SigV4; scans are rare and capped because every request counts against the tenant's monthly budget.
+The AOSS AccessKey is entered with `python3 -m scpanel aoss-key` (hidden input, stored in a 0600 credentials file in the data directory)
+and is never written to the config, the log or anything the web page receives.
 The overview shows your own usage only; workspace-wide figures have their own page. A "Nodes and GPUs" page shows how your running
 nodes are made up (1-, 2-, 4- and 8-GPU workers) and, from a read-only `nvidia-smi` query, per-GPU utilisation and memory,
 with temperature and power per node (every reading of a GPU on hover).

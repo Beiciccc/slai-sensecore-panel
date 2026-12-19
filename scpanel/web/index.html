@@ -314,13 +314,21 @@
 
     <!-- 存储 -->
     <section class="tab" id="tab-storage" aria-labelledby="h-storage" hidden>
-      <h1 class="page-title" id="h-storage">AFS 存储</h1>
-      <div class="card" id="afs-main"></div>
-      <div class="card">
-        <div class="card-head"><h3>用量趋势（近 7 天）</h3><span class="hint">sco 返回的用量精度约 0.1 TB，曲线呈台阶状属正常</span></div>
-        <div class="chart" id="afs-trend"></div>
-        <p class="note" id="afs-note"></p>
-        <details class="tableview"><summary>查看数据表</summary><div id="afs-table"></div></details>
+      <h1 class="page-title" id="h-storage">存储</h1>
+      <div id="afs-section" aria-labelledby="h-afs">
+        <h2 class="section-title" id="h-afs">AFS 文件存储</h2>
+        <div class="card" id="afs-main"></div>
+        <div class="card">
+          <div class="card-head"><h3>用量趋势（近 7 天）</h3><span class="hint">sco 返回的用量精度约 0.1 TB，曲线呈台阶状属正常</span></div>
+          <div class="chart" id="afs-trend"></div>
+          <p class="note" id="afs-note"></p>
+          <details class="tableview"><summary>查看数据表</summary><div id="afs-table"></div></details>
+        </div>
+      </div>
+      <div id="aoss-section" aria-labelledby="h-aoss">
+        <h2 class="section-title" id="h-aoss">AOSS 对象存储</h2>
+        <div class="card" id="aoss-status"></div>
+        <div id="aoss-buckets"></div>
       </div>
     </section>
 

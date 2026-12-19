@@ -463,8 +463,8 @@ def waits_report(jobs, now, hours):
     return {"hours": hours, "clusters": clusters, "trend": trend_rows}
 
 
-def afs_growth(samples, min_span=6 * HOUR):
-    """Least-squares growth in bytes/day from (t, used_bytes) samples; None if too little data."""
+def growth_per_day(samples, min_span=6 * HOUR):
+    """Least-squares growth in bytes/day from (t, bytes) samples; None if too little data."""
     pts = [(t, b) for t, b in samples if b is not None]
     if len(pts) < 2 or pts[-1][0] - pts[0][0] < min_span:
         return None
@@ -476,6 +476,11 @@ def afs_growth(samples, min_span=6 * HOUR):
         return None
     slope = sum((t - mt) * (b - mb) for t, b in pts) / var
     return slope * DAY
+
+
+def afs_growth(samples, min_span=6 * HOUR):
+    """Growth of the AFS usage in bytes/day (see growth_per_day)."""
+    return growth_per_day(samples, min_span)
 
 
 def afs_block(row, volume_id, afs_dir, samples):

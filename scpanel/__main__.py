@@ -1,7 +1,8 @@
-"""Command line: python3 -m scpanel [serve|app|doctor|top|snapshot|version]."""
+"""Command line: python3 -m scpanel [serve|app|doctor|top|snapshot|aoss-key|version]."""
 
 import argparse
 import errno
+import getpass
 import json
 import logging
 import os
@@ -11,15 +12,18 @@ import sys
 import threading
 import time
 import unicodedata
+import warnings
 import webbrowser
 
 from . import __version__
+from . import aoss as aoss_mod
+from . import config as config_mod
 from . import paths
 from .collector import SOURCE_LABELS, doctor_checks
 from .runtime import PrivateRotatingFileHandler, build, setup_logging  # noqa: F401 (re-exported)
 from .server import PanelApp, make_server
 
-COMMANDS = ("serve", "app", "doctor", "top", "snapshot", "version")
+COMMANDS = ("serve", "app", "doctor", "top", "snapshot", "aoss-key", "version")
 PHASE_CN = {"queued": "排队", "starting": "启动中", "running": "运行", "recovering": "恢复中",
             "stopping": "停止中", "succeeded": "完成", "failed": "失败", "stopped": "已停止",
             "deleted": "已删除", "unknown": "未知"}
@@ -120,6 +124,40 @@ def _dur(seconds):
     return "%d分" % m if m < 60 else "%d时%02d分" % (m // 60, m % 60)
 
 
+def _bytes(b):
+    """1024-based size as on the web page: "1.3 TB"."""
+    if b is None:
+        return "—"
+    units = ("B", "KB", "MB", "GB", "TB", "PB")
+    v, i = float(b), 0
+    while abs(v) >= 1024 and i < len(units) - 1:
+        v /= 1024
+        i += 1
+    return "%s %s" % (("%.1f" % v).rstrip("0").rstrip(".") if i else "%d" % v, units[i])
+
+
+def aoss_lines(snap, now):
+    """One line per AOSS bucket: totals of the last good scan, and the last error if any."""
+    a = snap.get("aoss") or {}
+    if not a.get("enabled"):
+        return []
+    out = []
+    for b in a.get("buckets") or []:
+        scan = b.get("scan")
+        if scan:
+            text = "%s  %s%s / %s 个对象（%s）" % (
+                b["spec"], "至少 " if scan.get("truncated") else "", _bytes(scan.get("total_bytes")),
+                "{:,}".format(scan.get("objects") or 0), _ago(scan.get("finished_at"), now))
+        else:
+            text = "%s  %s" % (b["spec"], "扫描中" if b.get("state") == "running" else "还没有扫描结果")
+        if b.get("error"):
+            text += "  ✗ %s" % b["error"].get("label", b["error"].get("kind"))
+        out.append(("AOSS    " if not out else "        ") + text)
+    if not out:
+        out.append("AOSS    已启用，但还没有填写存储桶")
+    return out
+
+
 def _mix_text(mix):
     parts = ["%d卡×%d" % (r["gpus"], r["nodes"]) for r in mix.get("by_gpus") or [] if r["nodes"]]
     return "  ".join(parts) if parts else "无"
@@ -188,6 +226,7 @@ def render_text(snap, width=100, now=None):
     if afs:
         lines.append("AFS     %s 已用 %s / %s（%s%%）" % (afs["dir"], afs["used_text"], afs["quota_text"],
                                                     _num(afs["used_pct"])))
+    lines.extend(aoss_lines(snap, now))
     lines.append("")
     # Cards and jobs side by side: a queue of MIG or CPU jobs holds no whole cards.
     cols = [("集群", 22), ("运行卡/任务", 12), ("排队卡/任务", 12), ("闲时 运/排", 11), ("标准 运/排", 11),
@@ -367,7 +406,7 @@ def cmd_app(args):
 
 def cmd_doctor(args):
     base, cfg_store, store, sco, notifier, collector = build(args)
-    checks = doctor_checks(cfg_store.get(), sco, base)
+    checks = doctor_checks(cfg_store.get(), sco, base, aoss=collector.aoss)
     for c in checks:
         mark = "✓" if c["ok"] else ("!" if c.get("warn") else "✗")
         print("%s %s：%s" % (mark, c["name"], c["detail"]))
@@ -389,6 +428,7 @@ def cmd_snapshot(args):
         # Against the real workspace the latest saved samples are shown instead of running
         # a round of exec from a one-off command.
         collector.gpu.run_round()
+        collector.aoss.run_scan()
         collector.rebuild_snapshot()
         snap = collector.snapshot()
     if args.json:
@@ -396,6 +436,111 @@ def cmd_snapshot(args):
     else:
         sys.stdout.write(render_text(snap, shutil.get_terminal_size((100, 40)).columns))
     collector.stop()
+    return 0
+
+
+def _config_on_disk(base):
+    """The settings in ``base``, read without writing anything (no config.json is created)."""
+    try:
+        with open(paths.config_path(base), "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        data = None
+    return config_mod.from_file_data(data)
+
+
+def _same_file(a, b):
+    """Whether two paths name the same file (after following links), as far as can be told."""
+    if not a or not b:
+        return False
+    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+
+
+CREDENTIALS_REFUSALS = {
+    "too_large": "已有的文件 %%s 超过 %d KB，没有改动它。请用 --file 写到另一个文件。" % (aoss_mod.MAX_CREDENTIALS_FILE // 1024),
+    "unreadable": "已有的文件 %s 读不了，或者不是 UTF-8 文本，没有改动它。",
+    "not_ini": "已有的文件 %s 不是 AWS 凭据文件的格式，没有改动它。请先把它改名或删掉，再运行一次。",
+    "unsafe": "已有的文件 %s 的格式没法在保留原有内容的前提下改写，没有改动它。请用 --file 写到另一个文件。",
+}
+
+
+def cmd_aoss_key(args):
+    """Ask for an AOSS AccessKey without echoing it and store it in the credentials file.
+
+    Prints only where the key went: the values never appear on screen, in the log or in
+    config.json. Refuses to read the key where the input would show (a terminal whose echo
+    cannot be turned off, such as an IDE's run console)."""
+    base = paths.data_dir(args.data_dir)
+    cfg = _config_on_disk(base)
+    profile = (args.profile or cfg["aoss"]["profile"]).strip()
+    if not aoss_mod.valid_profile(profile):
+        sys.stderr.write("profile 名只能包含字母、数字和 . _ -（不能以符号开头）。\n")
+        return 2
+    panel_path = aoss_mod.credentials_path(cfg, base)
+    path = os.path.abspath(os.path.expanduser(args.file)) if args.file else panel_path
+    folder = os.path.dirname(os.path.realpath(path))
+    if os.path.normcase(folder) == os.path.normcase(os.path.realpath(base)):
+        paths.ensure_dir(base)
+    elif not os.path.isdir(folder):
+        sys.stderr.write("目录 %s 不存在，什么都没有写。\n" % folder)
+        return 1
+    # Checked before asking for anything: an existing file is edited in place, which needs
+    # it to be readable and to parse.
+    reason = aoss_mod.check_credentials_file(path)
+    if reason:
+        sys.stderr.write(CREDENTIALS_REFUSALS[reason] % path + "\n")
+        return 1
+    print("AOSS 的 AccessKey 会写入 %s（profile %s，文件权限 0600%s）。"
+          % (path, profile, "；文件里原有的其他内容，包括注释，保留不变" if os.path.lexists(path) else ""))
+    print("输入的内容不会显示在屏幕上，也不会写进日志和 config.json。按 Ctrl-C 取消。")
+    sys.stdout.flush()
+    try:
+        with warnings.catch_warnings():
+            # getpass falls back to reading a visible line when it cannot turn echo off.
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            key_id = getpass.getpass("AccessKey ID：").strip()
+            if not key_id:
+                sys.stderr.write("没有输入 AccessKey ID，什么都没有写。\n")
+                return 1
+            secret = getpass.getpass("AccessKey Secret：").strip()
+    except getpass.GetPassWarning:
+        sys.stderr.write("\n这里无法隐藏输入的内容（例如 IDE 的运行窗口，或者标准输入被重定向了），什么都没有读，"
+                         "什么都没有写。请在系统的终端里运行这个命令（macOS、Linux 的“终端”，Windows 的 PowerShell）。\n")
+        return 1
+    except (KeyboardInterrupt, EOFError):
+        sys.stderr.write("\n已取消，什么都没有写。\n")
+        return 1
+    if not secret:
+        sys.stderr.write("没有输入 AccessKey Secret，什么都没有写。\n")
+        return 1
+    if not (aoss_mod.valid_key(key_id) and aoss_mod.valid_key(secret)):
+        sys.stderr.write("AccessKey 只能由可见的 ASCII 字符组成（不能有空格或中文），什么都没有写。\n")
+        return 1
+    try:
+        aoss_mod.write_credentials(path, profile, key_id, secret)
+    except aoss_mod.CredentialsFileError as e:
+        sys.stderr.write(CREDENTIALS_REFUSALS[e.reason] % path + "\n")
+        return 1
+    except OSError as e:
+        sys.stderr.write("写入 %s 失败：%s\n" % (path, e.strerror or type(e).__name__))
+        return 1
+    print("已写入 %s（profile %s）。" % (path, profile))
+    a = cfg["aoss"]
+    same_file = _same_file(path, panel_path)
+    if not same_file:
+        print("注意：面板读取的凭据文件是 %s，不是这个文件；要让面板用刚写入的文件，请在设置里把“AOSS 凭据文件”改成 %s。"
+              % (panel_path, path))
+    if profile != a["profile"]:
+        print("注意：设置里的“AOSS profile 名”是 %s，面板读取的是那一节；要用刚写入的这一节，请在设置里改成 %s。"
+              % (a["profile"], profile))
+    if not a["enabled"] or not a["buckets"]:
+        print("下一步：在面板的“设置 → AOSS 对象存储”里打开扫描并填写存储桶。")
+    elif same_file and profile == a["profile"]:
+        print("正在运行的面板会在 10 秒内发现新的凭据，重新扫描上次因为凭据或权限出错（没有凭据、被拒绝、签名不对等）的桶："
+              "上次没读到凭据的桶马上扫描，上次被服务器拒绝的桶离上次扫描开始满 5 分钟后扫描；"
+              "其余的桶照常按扫描间隔扫描，想马上看可以在存储页按“立即扫描”。")
+    if _WINDOWS:
+        print("Windows 上不用文件权限位，文件靠你的用户目录的默认权限保护。")
     return 0
 
 
@@ -471,6 +616,10 @@ def parse_args(argv):
     sub.add_parser("top", parents=[common], help="终端实时摘要")
     p = sub.add_parser("snapshot", parents=[common], help="采集一次并打印")
     p.add_argument("--json", action="store_true", help="输出完整 JSON 快照")
+    p = sub.add_parser("aoss-key", help="写入 AOSS 的 AccessKey（输入时不显示）")
+    p.add_argument("--data-dir", help="数据目录（默认按系统惯例，或环境变量 SCPANEL_HOME）")
+    p.add_argument("--profile", help="写到凭据文件的哪一节（默认取设置里的 aoss.profile，即 default）")
+    p.add_argument("--file", help="凭据文件（默认取设置里的 aoss.credentials_file，留空时是数据目录里的 aoss_credentials）")
     sub.add_parser("version", parents=[common], help="打印版本")
     return parser.parse_args(argv)
 
@@ -482,7 +631,7 @@ def main(argv=None):
         print("scpanel %s" % __version__)
         return 0
     handler = {"serve": cmd_serve, "app": cmd_app, "doctor": cmd_doctor, "top": cmd_top,
-               "snapshot": cmd_snapshot}[args.cmd]
+               "snapshot": cmd_snapshot, "aoss-key": cmd_aoss_key}[args.cmd]
     return handler(args)
 
 

@@ -19,6 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import __version__
+from . import aoss as aoss_mod
 from . import config as config_mod
 from . import gpu as gpu_mod
 from . import metrics, model, paths
@@ -591,6 +592,13 @@ class Handler(BaseHTTPRequestHandler):
         points = gpu_mod.downsample(self.app.store.gpu_history_since(now - hours * 3600), 600)
         self._json(200, {"hours": hours, "points": points})
 
+    def api_aoss_history(self, q):
+        """Totals of each configured bucket after every good scan (for the growth figure)."""
+        cfg = self.app.cfg_store.get()
+        hours = _int_arg(q, "hours", 168, 1, cfg["retention_days"] * 24)
+        now = self.app.clock()
+        self._json(200, {"hours": hours, "buckets": self.app.collector.aoss.history(cfg, now - hours * 3600)})
+
     def api_events(self, q):
         after = _int_arg(q, "after", 0, 0, 2 ** 62)
         limit = _int_arg(q, "limit", 100, 1, 500)
@@ -617,7 +625,8 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, to_csv(rows, fields).encode("utf-8"), "text/csv; charset=utf-8", headers)
 
     def api_doctor(self, q):
-        checks = doctor_checks(self.app.cfg_store.get(), self.app.sco, self.app.data_dir)
+        checks = doctor_checks(self.app.cfg_store.get(), self.app.sco, self.app.data_dir,
+                               aoss=self.app.collector.aoss)
         self._json(200, {"checks": checks})
 
     def api_config_post(self, body):
@@ -648,6 +657,18 @@ class Handler(BaseHTTPRequestHandler):
         text = gpu_mod.REASON_TEXT.get(reason, "现在不能采样")
         self._json(409, dict(result, error=text))
 
+    def api_aoss_scan(self, body):
+        """The page's "scan now" button for AOSS; refused within 60 seconds of the previous press."""
+        result = self.app.collector.aoss.request_scan()
+        if result.get("ok"):
+            return self._json(200, result)
+        if result.get("reason") == "rate_limited":
+            wait = int(result.get("retry_after") or aoss_mod.MANUAL_MIN_INTERVAL)
+            return self._json(429, dict(result, error="请 %d 秒后再试" % wait), {"Retry-After": str(wait)})
+        text = {"disabled": "AOSS 扫描没有打开", "no_buckets": "还没有填写要扫描的存储桶"}.get(
+            result.get("reason"), "现在不能扫描")
+        self._json(409, dict(result, error=text))
+
     def api_notify_test(self, body):
         notifier = self.app.notifier
         sent = notifier.send("测试通知", "这是一条测试通知，通知功能正常。") if notifier else False
@@ -668,6 +689,7 @@ GET_ROUTES = {
     "/api/events": Handler.api_events,
     "/api/gpu": Handler.api_gpu,
     "/api/gpu/history": Handler.api_gpu_history,
+    "/api/aoss/history": Handler.api_aoss_history,
     "/api/config": Handler.api_config_get,
     "/api/export": Handler.api_export,
     "/api/doctor": Handler.api_doctor,
@@ -678,6 +700,7 @@ POST_ROUTES = {
     "/api/refresh": Handler.api_refresh,
     "/api/notify-test": Handler.api_notify_test,
     "/api/gpu/sample": Handler.api_gpu_sample,
+    "/api/aoss/scan": Handler.api_aoss_scan,
 }
 
 

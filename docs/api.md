@@ -1,6 +1,6 @@
 # HTTP 接口与快照格式
 
-本文描述 `scpanel/server.py` 实际提供的接口，版本 0.3.0。前端页面、macOS 外壳和你自己的脚本都通过这些接口取数据。
+本文描述 `scpanel/server.py` 实际提供的接口，版本 0.4.0。前端页面、macOS 外壳和你自己的脚本都通过这些接口取数据。
 所有接口都只在本机 `127.0.0.1` 上提供，返回 UTF-8 JSON（导出接口除外）。
 
 ## 启动与发现
@@ -86,7 +86,7 @@ Cache-Control: no-store
 
 | 方法和路径 | 说明 |
 |---|---|
-| `GET /api/health` | `{"ok": true, "version": "0.3.0"}`，不需要令牌 |
+| `GET /api/health` | `{"ok": true, "version": "0.4.0"}`，不需要令牌 |
 | `GET /api/about` | `{"version", "demo", "data_dir", "python"}` |
 | `GET /api/snapshot` | 完整快照，见下文 |
 | `GET /api/summary` | 菜单栏用的小摘要 |
@@ -98,6 +98,8 @@ Cache-Control: no-store
 | `GET /api/gpu` | 我的在跑节点最近一次的显卡明细和采样状态 |
 | `GET /api/gpu/history?hours=24` | 我的平均显卡利用率和显存占用的趋势 |
 | `POST /api/gpu/sample` | 立即采样一轮（至少隔 60 秒） |
+| `GET /api/aoss/history?hours=168` | AOSS 各桶每次成功扫描的总量 |
+| `POST /api/aoss/scan` | 立即扫描一次 AOSS（至少隔 60 秒） |
 | `GET /api/config` | 当前完整配置 |
 | `POST /api/config` | 部分更新配置 |
 | `POST /api/refresh` | 立即采集一轮 |
@@ -238,6 +240,25 @@ Windows、Linux 桌面应用不轮询这个接口：它和后端在同一个进�
 `429 {"ok": false, "reason": "rate_limited", "retry_after": 37, "error": "请 37 秒后再试"}`，并带 `Retry-After` 头。
 采样不可用时返回 `409`，`reason` 是 `unsupported`（Windows）、`disabled`（设置里关了）、`no_workspace` 或 `no_user`。
 
+### GET /api/aoss/history?hours=168
+
+`hours` 取 1 到 `retention_days × 24`，默认 168。设置里每个桶（`aoss.buckets` 的每一项）一列，每次成功扫描记一个点，
+超过 600 个点时按时间分桶平均（`truncated` 取桶内任一点）。
+
+```json
+{"hours": 168, "buckets": {"demo-bucket": [{"t": 1796679208.6, "bytes": 1455325123412, "objects": 12107, "truncated": false}],
+                           "demo-archive": [{"t": 1796679210.1, "bytes": 14399912345678, "objects": 20000, "truncated": true}]}}
+```
+
+`truncated` 为 `true` 的点来自列到页数上限还没列完的扫描，`bytes` 和 `objects` 是下限。
+
+### POST /api/aoss/scan
+
+页面上 AOSS 部分的“立即扫描”。成功时唤醒扫描线程，返回 `{"ok": true, "started": true, "running": false}`；
+正在扫描时返回 `{"ok": true, "started": false, "running": true}`。距上次按下不到 60 秒时返回
+`429 {"ok": false, "reason": "rate_limited", "retry_after": 37, "error": "请 37 秒后再试"}`，并带 `Retry-After` 头。
+没打开 AOSS 扫描时返回 `409`，`reason` 是 `disabled`；没填存储桶时是 `no_buckets`。手动扫描会把设置里的每个桶都扫一遍。
+
 ### GET /api/config 与 POST /api/config
 
 `GET` 返回完整配置（字段见 README 的配置表），包括 `ui`。`POST` 接受部分更新，例如：
@@ -246,7 +267,7 @@ Windows、Linux 桌面应用不轮询这个接口：它和后端在同一个进�
 {"poll_seconds": 45, "notify": {"queue_long_minutes": 60}}
 ```
 
-`notify` 和 `gpu` 里的键合并进现有设置，不会覆盖未提到的键；`ui` 则整个替换。未知键、类型不对或超出范围时返回 400 和中文说明，配置不变；
+`notify`、`gpu` 和 `aoss` 里的键合并进现有设置，不会覆盖未提到的键（`aoss.buckets` 本身作为整体替换）；`ui` 则整个替换。未知键、类型不对或超出范围时返回 400 和中文说明，配置不变；
 成功时返回新的完整配置，并唤醒采集线程按新配置立即跑一轮。只改 `ui` 时不唤醒采集线程、不重新同步，也不产生事件。
 如果面板运行期间 `config.json` 被手动改过（按修改时间、大小和 inode 判断），保存前先读回文件内容，再在它上面应用这次更新，
 所以手动修改不会被覆盖。读回的文件不是合法的 JSON 对象时返回 400，文件和配置都保持不变。
@@ -262,6 +283,13 @@ Windows、Linux 桌面应用不轮询这个接口：它和后端在同一个进�
   值没有变化时不检查。手动编辑 `config.json` 和环境变量 `SCO_PATH` 不受这个限制。
   这样即使令牌泄露，也不能借面板运行任意程序。Windows 上这一点依赖系统的默认权限：用户目录只有你自己、系统和管理员能写，
   Program Files 普通用户不能写。`profile` 仍按原来的字符规则校验。
+- `aoss.endpoint`：必须是 `https://主机[:端口]`，不带路径，保存时去掉末尾的 `/` 并把主机名转成小写。通过这个接口修改时，主机还必须是
+  `sensecoreapi-oss.cn` 或它的子域名，否则返回 400，说明以“AOSS 地址”开头，并提示退出面板后直接编辑 `config.json`。
+  请求用你的 AccessKey 签名，这样令牌泄露后也不能把签名请求发往别的服务器。值没有变化时不检查。
+- `aoss.buckets`：列表，也接受用逗号（包括全角逗号）或换行分隔的字符串；空格不分隔，它可以是文件夹名的一部分。每项是桶名
+  （3–63 个小写字母、数字、点或短横线）或 `桶名/文件夹`；每项首尾的空白去掉，文件夹部分去掉多余的 `/` 后以一个 `/` 结尾
+  （`demo-bucket/a//b` 存成 `demo-bucket/a/b/`），重复的去掉，最多 8 项。桶名部分有空白时，说明里提示“多个桶请用逗号分开”。
+- `aoss.credentials_file`：通过这个接口修改时必须是绝对路径（可以用 `~`）或空字符串。凭据文件的内容从不经过这个接口。
 - `ui`：页面的显示偏好，一个扁平对象，默认 `{}`。最多 24 项；键名必须匹配 `^[a-z][a-z0-9_]{0,31}$`；
   值只能是布尔值、有限的数字，或不超过 64 个字符、不含控制字符的字符串，否则返回 400。
   页面用到的键有 `theme`（`auto`、`light` 或 `dark`）、`trend_scope`、`trend_metric`、`trend_range`（全空间页的趋势）、
@@ -307,6 +335,8 @@ Windows、Linux 桌面应用不轮询这个接口：它和后端在同一个进�
 ```
 
 依次检查：找到 sco、sco 版本、工作空间可列任务、能看到我的账号、CCI 应用可读、AFS 可读、显卡采样、数据目录可写。
+打开 AOSS 扫描时，在显卡采样之后再加“AOSS 凭据”和每个桶一项“AOSS 存储桶 <桶>”：每个桶发一次 `max-keys=1` 的列举请求（计入请求次数），
+失败时带 `warn`，说明里是错误的中文说明。
 “显卡采样”只看这台电脑能不能用、设置里开没开，不执行 exec；Windows 上它是带 `warn` 的项（暂不支持，节点构成照常显示）。
 带 `"warn": true` 的项是新账号也可能出现的情况，不算硬性失败（`python3 -m scpanel doctor` 的退出码也不把它们算进去）。
 找不到 sco 时只返回第一项；没有伪终端的平台（Windows）上还会接着返回“显卡采样”这一项。
@@ -332,6 +362,7 @@ Windows、Linux 桌面应用不轮询这个接口：它和后端在同一个进�
 | `afs` | AFS 配额块，没有数据时为 `null` |
 | `node_mix` | 我的在跑节点和排队请求按每个 worker 卡数的构成，见下文 |
 | `gpu` | 显卡采样的状态和我的显卡汇总，见下文 |
+| `aoss` | AOSS 扫描的状态和各桶最近一次的结果，见下文；不含任何凭据 |
 | `alerts` | 当前仍成立的告警 |
 | `events` | 最近 50 条事件（新的在前） |
 | `collector` | 采集统计：`cycles`、`cycle_ms`、`last_cycle_at`、`described`、`deleted`、`describe_failed`、`vanished_pending` |
@@ -520,6 +551,58 @@ Windows、Linux 桌面应用不轮询这个接口：它和后端在同一个进�
 容量按 1024 进位换算，`used_text`/`quota_text` 保留 sco 原样的文字。`files_quota` 为 `null` 表示不限（sco 显示 0）。
 `growth_bytes_per_day` 是最近 7 天样本的最小二乘斜率，样本跨度不足 6 小时时为 `null`；只有增速为正时才给 `days_to_full`。
 
+### aoss
+
+AOSS 扫描在自己的线程里进行，不属于 `sources`，出错时不产生告警和事件，也不影响 `/api/summary` 的 `status`。
+扫描结束后快照会立即重新拼一次。
+
+```json
+{"enabled": true, "demo": false, "endpoint": "https://aoss.cn-sh-01b.sensecoreapi-oss.cn", "internal": false,
+ "region": "cn-sh-01b", "path_style": false, "poll_seconds": 1800, "max_pages": 20, "page_keys": 1000,
+ "manual_min_interval": 60, "manual_ready_at": null, "running": false, "next_scan_at": 1796681008.6,
+ "credentials": {"path": "/Users/me/Library/Application Support/SCPanel/aoss_credentials", "profile": "default",
+                 "exists": true, "readable": true, "private": true, "demo": false,
+                 "key_command": "cd /Users/me/slai-sensecore-panel && python3 -m scpanel aoss-key"},
+ "requests_month": {"month": "2026-12", "requests": 345},
+ "buckets": [
+   {"spec": "demo-bucket", "bucket": "demo-bucket", "prefix": "", "state": "ok", "scanning": false, "elsewhere": false,
+    "stale": false, "last_attempt_at": 1796679208.6, "last_requests": 13, "error": null,
+    "scan": {"started_at": 1796679208.6, "finished_at": 1796679210.1, "duration_s": 1.5, "requests": 13, "pages": 13,
+             "total_bytes": 1455325123412, "objects": 12107, "truncated": false, "max_pages": 20,
+             "endpoint": "https://aoss.cn-sh-01b.sensecoreapi-oss.cn", "growth_bytes_per_day": 15642637340,
+             "folders": [{"name": "project-a/", "bytes": 1094758342677, "objects": 4289}, {"name": "", "bytes": 1468006, "objects": 13}],
+             "folders_total": 6, "other": null}},
+   {"spec": "demo-locked", "bucket": "demo-locked", "prefix": "", "state": "error", "scan": null,
+    "error": {"kind": "denied", "label": "被拒绝", "status": 403, "code": "AccessDenied", "at": 1796679210.3,
+              "hint": "AOSS 拒绝了列举请求（AccessDenied）。常见原因是租户设置了“禁止公网读，允许公网写”……"}, "...": "..."}]}
+```
+
+- `credentials`：凭据文件的路径和状态，从不包含文件内容。`exists`、`readable` 是文件在不在、能不能读；`private` 是同组和其他用户都不能读写
+  （只在 macOS 和 Linux 上判断，Windows 上为 `null`）。演示模式下 `demo` 为 `true`，不读凭据文件。
+  `key_command` 是在这台电脑的终端里写入 AccessKey 要运行的整条命令：从仓库运行时是 `cd <目录> && python3 -m scpanel aoss-key`
+  （Windows 上是 `cd '<目录>'; py -m scpanel aoss-key`），Windows 安装版和便携版是 `& '<程序目录>\scpanel.exe' aoss-key`，
+  Linux 预编译包是 `<程序路径> aoss-key`；面板用的不是默认数据目录时末尾加 `--data-dir <目录>`。错误说明（`hint`）里提到的命令也是它。
+- `next_scan_at`：最早到期的桶下一次扫描的时间。一个桶在上次尝试开始 `poll_seconds` 秒后到期；从没扫过、地址、区域、路径方式、
+  凭据文件或 profile 改过时马上到期；上次没读到凭据（`no_credentials`、`bad_credentials`，没有发出请求）、而凭据文件之后被改写过，
+  也马上到期；上次被服务器拒绝（`invalid_key`、`signature`、`denied`、`no_bucket`）、而凭据文件里这一节的 AccessKey 之后换了时，
+  在那次尝试开始 5 分钟后到期（只改了文件里别的内容不算，那次尝试是同一个数据目录下的另一份面板做的也一样）；
+  上次尝试的开始时间比现在晚 5 分钟以上（本机时钟之后被往回调过）时同样马上到期。状态存在数据库里，重启后照常按间隔，不会提前重扫。
+  只有一种情况例外：上次被服务器拒绝，而这份面板是在那次尝试之后才启动的、启动前凭据文件又被改写过，
+  这时它不知道那次用的是哪个 AccessKey，就按换了算，在那次尝试开始 5 分钟后到期，每个桶通常最多因此多扫一次。
+- `manual_ready_at`：“立即扫描”下一次可以按的时间，可以马上按时为 `null`。60 秒的间隔按单调时钟计，往回调系统时钟不会延长它。
+- `requests_month`：本机这个数据目录在本月（北京时间）发出的 AOSS 请求次数，包括失败的请求和自检时的请求。
+- 每个桶：`spec` 是设置里的那一项，`prefix` 是文件夹部分（没有时为空字符串）。`state` 是 `running`（正在扫描；`elsewhere` 为真时是
+  同一个数据目录下的另一份面板在扫描）、`error`（最近一次尝试失败）、`ok` 或 `pending`（还没扫过）。另一份面板的扫描最多算 30 分钟；
+  写下它的进程在本机已经结束时（面板在扫描中途退出或被强行结束）马上不算，`elsewhere` 为假。
+  `scan` 是最近一次**成功**扫描的结果，最近一次失败时它仍是上次成功的数字，`error` 给出这次失败的原因。
+  `stale` 表示上次成功的扫描早于“3 倍扫描间隔加 10 分钟”。`last_requests` 是最近一次尝试发出的请求数。
+- `scan.folders`：按顶层文件夹（扫描的是 `桶名/文件夹` 时，按它下面的子文件夹）汇总，按大小降序，最多 50 项；`name` 以 `/` 结尾，
+  空字符串表示直接放在这一层的文件。其余文件夹合计在 `other`（`{"folders", "bytes", "objects"}`），没有时为 `null`；`folders_total` 是文件夹总数。
+- `scan.truncated`：列到 `max_pages` 页还没列完。这时 `total_bytes`、`objects` 和各文件夹的数字都是下限。
+- `scan.growth_bytes_per_day`：最近 7 天没有截断的扫描的总量的最小二乘斜率，跨度不足 6 小时时为 `null`。
+- `error`：`kind` 见文末“AOSS 的错误类型”，`label` 是它的简短中文名，`hint` 是给用户看的中文说明，`status` 是 HTTP 状态码，
+  `code` 是 S3 错误代码（例如 `AccessDenied`），`at` 是出错的时间。服务器返回的错误信息本身不转述，因为签名错误的回复里会带着 AccessKey ID。
+
 ### alerts
 
 当前仍成立的告警，每轮重新计算：
@@ -587,3 +670,25 @@ Windows、Linux 桌面应用不轮询这个接口：它和后端在同一个进�
 | `not_found` | 任务或 worker 已不存在（之后会重新取 worker 列表） |
 | `workers` | 取这个任务的 worker 列表失败（只出现在 `round.errors` 里） |
 | `rate_limited`、`not_installed`、`server` | 与上表相同 |
+
+### AOSS 的错误类型
+
+出现在快照 `aoss.buckets[].error.kind` 和自检结果里。每种都有对应的中文说明（`hint`）。
+
+| `kind` | 含义 |
+|---|---|
+| `no_credentials` | 没有凭据文件、文件读不了，或者里面没有这个 profile 的 `aws_access_key_id`、`aws_secret_access_key`。这时不发请求 |
+| `bad_credentials` | 凭据文件不是 AWS 凭据文件的格式、不是 UTF-8 或 UTF-16 文本、超过 1 MB，或者 AccessKey 里有空格、换行、非 ASCII 字符 |
+| `denied` | 403 AccessDenied 等：常见原因是租户禁止公网读，也可能是 AccessKey 没有这个桶的读权限 |
+| `invalid_key` | InvalidAccessKeyId：AccessKey ID 不存在或已停用 |
+| `signature` | SignatureDoesNotMatch：Secret 不对，或者本机时间不准 |
+| `clock_skew` | RequestTimeTooSkewed：本机时间和服务器相差太多 |
+| `region` | AuthorizationHeaderMalformed：签名里的区域和服务器要求的不一致 |
+| `no_bucket` | 404 NoSuchBucket：桶不存在 |
+| `redirect` | 3xx：服务器要求改用别的地址（面板不跟随重定向，因为请求是按原来的主机签名的） |
+| `unreachable` | 连不上地址（域名解析失败、连接被拒绝、连接中断），例如在自己的电脑上填了内网地址。说明里写的是实际连接的主机，虚拟主机方式下是 `<桶>.<地址>`；这个域名解析失败时还建议打开“用路径方式访问桶” |
+| `timeout` | 一个请求超过 30 秒 |
+| `tls` | TLS 证书校验失败：证书可能不覆盖 `<桶>.<地址>` 这样的域名（说明里建议打开“用路径方式访问桶”再试；桶名里有点时本来就用路径方式），网络里的代理拦截了 HTTPS，或者本机 Python 没有可用的根证书 |
+| `rate_limited` | 503 SlowDown、429 |
+| `server` | 其他 HTTP 错误或内部错误 |
+| `parse` | 返回的内容不是 ListObjectsV2 的结果 |

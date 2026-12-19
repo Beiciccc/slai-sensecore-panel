@@ -14,9 +14,10 @@
    |
  collector.py ── 后台线程，每 poll_seconds 一轮 ──> store.py（SQLite）
    |    gpu.py ── 另一个线程，每 gpu.interval_seconds 一轮 ──┤
+   |    aoss.py ── 第三个线程，按 aoss.poll_seconds 扫描 AOSS 桶 ──┤   <── HTTPS ListObjectsV2（SigV4），不经过 sco
    |  metrics.py（纯函数：汇总、集群、成员、排队统计、节点构成）|
    v                                              v
- 快照（内存缓存）                     历史样本、事件、AFS 样本、显卡样本
+ 快照（内存缓存）                     历史样本、事件、AFS 样本、显卡样本、AOSS 样本
    |
  server.py ── 127.0.0.1，Host 校验，令牌，一次性启动码
    |
@@ -35,19 +36,20 @@ Windows 和 Linux 应用是 `scpanel/desktop/` 下的 Python 外壳（`python3 -
 
 | 文件 | 职责 |
 |---|---|
-| `scpanel/__main__.py` | 命令行入口：`serve`、`app`、`doctor`、`top`、`snapshot`、`version`；终端文字渲染；Windows 控制台的编码和 ANSI 转义处理 |
+| `scpanel/__main__.py` | 命令行入口：`serve`、`app`、`doctor`、`top`、`snapshot`、`aoss-key`、`version`；终端文字渲染；Windows 控制台的编码和 ANSI 转义处理 |
 | `scpanel/runtime.py` | 命令行和桌面外壳共用的组装：日志（0600 的轮转文件）和 `build()`（配置、数据库、sco、通知器、采集器） |
 | `scpanel/paths.py` | 数据目录、配置、数据库、日志文件的位置；桌面外壳的锁文件、状态文件和窗口配置目录 |
 | `scpanel/config.py` | 默认配置、逐项校验、原子写入（0600）、线程安全的 `ConfigStore`（保存前读回运行中的手动修改） |
 | `scpanel/sco.py` | 只读白名单、子进程执行、错误分类、分页与去重、JSON 和表格输出解析；显卡查询的专用 exec（伪终端、常量命令、标记解析） |
 | `scpanel/gpu.py` | nvidia-smi 输出解析、显卡采样的轮转调度（`GpuSampler`）、低利用率判断、汇总和趋势 |
+| `scpanel/aoss.py` | AOSS：SigV4 签名、凭据文件的读写、ListObjectsV2 请求与 XML 解析、按文件夹汇总、错误分类和中文说明、扫描线程（`AossScanner`） |
 | `scpanel/model.py` | 任务规范化（字段白名单，含每个 worker 的卡数）、阶段判定、AFS 卷识别 |
 | `scpanel/metrics.py` | 纯函数：全空间/我的汇总、集群行、成员行、排队统计、GPU 时、我的节点构成、历史样本与降采样、AFS 增速 |
-| `scpanel/store.py` | SQLite（WAL）：任务、历史样本、事件、AFS 样本、显卡趋势和按节点的显卡明细、键值状态 |
+| `scpanel/store.py` | SQLite（WAL）：任务、历史样本、事件、AFS 样本、显卡趋势和按节点的显卡明细、AOSS 样本、键值状态 |
 | `scpanel/collector.py` | 后台采集线程、增量同步、回填、事件与告警、快照拼装、环境自检 |
 | `scpanel/notify.py` | 系统通知（macOS `osascript`，Linux `notify-send`，Windows 用 PowerShell 弹出 Toast） |
 | `scpanel/server.py` | HTTP 服务、访问控制、一次性启动码、接口、导出 |
-| `scpanel/demo.py` | 演示模式：模拟工作空间，输出与真实 sco 同格式的文本（包括 exec 里 nvidia-smi 的输出） |
+| `scpanel/demo.py` | 演示模式：模拟工作空间，输出与真实 sco 同格式的文本（包括 exec 里 nvidia-smi 的输出）；模拟的 AOSS 桶，以 ListObjectsV2 的 XML 回答 |
 | `scpanel/web/` | `index.html`、`app.js`（页面逻辑）、`charts.js`（手写 SVG 图表）、`style.css`、`favicon.svg`（内嵌 128 px 的学院标识） |
 | `scpanel/desktop/__init__.py`、`core.py` | `app` 子命令入口；`Shell` 控制器：状态文案、菜单模型、无托盘模式、启动与退出、单实例交接、自检 |
 | `scpanel/desktop/backend.py` | 进程内后端：在线程里运行 HTTP 服务和采集器，可以停止和重启 |
@@ -200,6 +202,93 @@ exec、get-workers、list、start、stop、stream-logs），所以用只读的 e
 所以菜单栏和托盘不会因此显示告警符号。默认不发系统通知，也不写事件（macOS 外壳会把 warn 级别的事件转成通知）；
 设置里打开 `notify.gpu_idle` 后才写 `gpu_idle` 事件并通知，同一节点同一段空闲（按开始的采样时间区分）只记一次。
 
+## AOSS 扫描
+
+AOSS 是兼容 S3 的对象存储，`sco` 没有对应的命令，所以 `aoss.AossScanner` 自己用 HTTPS 列举设置里的桶。它和显卡采样一样在自己的线程里运行，
+一次扫描再慢也不会拖住采集；采集的一轮从不发 AOSS 请求。扫描结束后调用 `Collector.rebuild_snapshot`，快照里的 `aoss` 块来自 `AossScanner.status`。
+
+**一次扫描**
+
+1. 每次扫描开始时读一次凭据文件（`aoss.load_credentials`）：`aoss.credentials_file`，留空时是数据目录里的 `aoss_credentials`，
+   AWS 共享凭据格式，取 `[aoss.profile]` 一节（也认 `[profile <名字>]`）的 `aws_access_key_id`、`aws_secret_access_key`。
+   读不到时这次扫描的每个桶都记为 `no_credentials` 或 `bad_credentials`，一个请求也不发。
+   启用 AOSS 后，扫描线程在两次扫描之间也会在文件的修改时间或大小变了时重读它，只算出这一节 AccessKey 的加盐摘要留在内存里（见下面“什么时候扫”）。
+2. 各桶依次扫描（不并发，请求次数和顺序都可预期）。每个桶逐页调用 ListObjectsV2：`GET /?list-type=2&max-keys=1000&encoding-type=url`，
+   有文件夹时加 `prefix`，翻页用上一页的 `NextContinuationToken`。默认用虚拟主机方式（`https://<桶>.<地址>/`）；`aoss.path_style` 为真、
+   或桶名里有点（通配证书只覆盖一级）时用路径方式（`https://<地址>/<桶>`）。
+3. 列到 `aoss.max_pages` 页还没列完，或者服务器说还有、却没给下一页的令牌（或给了同一个令牌）时停下，结果标为 `truncated`，数字都是下限。
+4. 每个对象的大小加到桶的总量和它所在的顶层文件夹上（扫描文件夹时按它下面的子文件夹），键本身不保存。只保留最大的 50 个文件夹，其余合计。
+5. 每个桶扫完就写库：`kv` 的 `aoss:state` 里这个桶的最近一次尝试（开始和结束时间、请求数、连接设置、凭据文件的修改时间和大小、错误）
+   和最近一次成功的结果；成功时在 `aoss_samples` 里加一个点，并用最近 7 天没截断的点算增速。请求次数累加到 `aoss:requests`（按北京时间的月份）。
+   失败的尝试不覆盖上次成功的结果。
+
+**什么时候扫**
+
+- 线程每 10 秒醒一次。一个桶在上次尝试开始 `aoss.poll_seconds` 秒后到期（默认 1800，最少 300）；从没扫过、或者地址、区域、路径方式、
+  凭据文件路径、profile 和上次尝试时不同，马上到期。上次因为凭据或权限出错、而凭据文件的修改时间或大小之后变了（用户运行了 `aoss-key`）时，
+  分两种情况。上次没读到凭据（没有凭据、凭据格式不对）时没有发出请求，马上到期。上次被服务器拒绝（AccessKey 无效、签名不对、被拒绝、桶不存在）时，
+  只有这一节的 AccessKey 和被拒绝的那个不同才提前到期，而且离那次尝试开始至少 `KEY_RETRY_MIN`（300 秒，和扫描间隔的下限相同）。
+  被拒绝的那个 AccessKey 只以加盐的摘要存在内存里（盐每个进程随机生成），不写库、不显示。
+  那次尝试是同一个数据目录下的另一份面板做的（或者是本进程重启前做的）时，本进程不知道它的摘要，就看自己读到的凭据文件：
+  扫描线程每 10 秒查一次文件的修改时间和大小，变了才重读，并记下这一节的 AccessKey 是从哪一版文件起一直没变的。
+  文件还是那次尝试读到的那一版，或者本进程从不晚于那一版的某一版起读到的一直是现在这个 AccessKey，就当作那次用的就是它，只改了别的内容不会提前重扫。
+  否则（面板在那次尝试之后才启动，启动前文件又被改写过）不知道那次用的是哪个 AccessKey，就当作换了，这时同样至少隔 300 秒，
+  每份面板启动后，每个桶通常最多因此多扫一次，之后它就知道自己那次用的 AccessKey。两次改写相隔不到 10 秒、中间那一版换过 AccessKey 时，
+  没做那次尝试的一份可能看漏，按间隔扫描，做了那次尝试的那一份仍按摘要判断。上次扫描成功、或者失败在别处（请求过于频繁、连不上、服务端错误）时，
+  换了凭据也按间隔扫描。所以凭据文件是 `~/.aws/credentials` 这类经常被别的工具改写的共享文件时，不会因此更频繁地发请求，
+  桌面应用和 `top` 同时开着也一样，只是刚启动的那一份可能多扫一次。
+- 同一个数据目录下的另一份面板正在扫描这个桶时（见下面的 `running`），换了凭据也不提前，等它扫完再按它的结果判断。
+- 上次尝试的开始时间比现在晚 5 分钟以上时，说明本机时钟之后被往回调过（例如按“本机时间不准”的提示校准了），这个时间不再用来算间隔，桶马上到期。
+- 状态在数据库里，所以重启后照常按间隔。同一个数据目录下的另一份面板每次醒来都重读 `aoss:state`，看到别人刚扫过就不重复扫描；
+  扫描开始时还会在这个桶的记录里写下 `running`（开始时间、进程号和主机名的摘要），另一份面板看到它在 30 分钟内就把这个桶显示为“另一份面板正在扫描”，
+  并把它的开始时间当作上次尝试，不会同时扫同一个桶。这个记录在下面几种情况下不算数：写下它的进程在本机已经不在了
+  （面板在一页请求的中途退出或被强行结束，`stop` 只等扫描线程 2 秒；macOS、Linux 上用 `os.kill(pid, 0)` 判断，Windows 上用 `OpenProcess`
+  和 `GetExitCodeProcess`）、它是本进程写的而本进程此刻没在扫这个桶、开始时间在 5 分钟以后。别的电脑写的记录（数据目录在共享盘上）没法查进程，照旧算 30 分钟。
+- “立即扫描”（`POST /api/aoss/scan`）至少隔 60 秒，扫描设置里的所有桶；正在扫描时不另起一轮。这 60 秒按单调时钟计，往回调系统时钟不会把按钮锁住。
+  设置变了（`Collector.wake`）只让线程马上重新判断到期，不会强制扫描。
+- 面板退出时，正在进行的扫描在下一页之前停下（`cancelled`），这次尝试不记录。
+
+**请求和错误**
+
+- `AossClient.list_page` 用 `urllib` 发请求，默认的 opener 校验 HTTPS 证书、使用环境变量里的代理，但不跟随重定向（请求是按原主机签名的，
+  重定向当作错误报告）。每个请求 30 秒超时，回复最多读 16 MB。
+- 证书用 Python 自己的默认位置（含环境变量 `SSL_CERT_FILE`、`SSL_CERT_DIR`）。在 macOS 和 Linux 上，默认位置里一个证书都没有时
+  （python.org 的 Python 没运行 Install Certificates.command；Linux 预编译包是在 Debian 上打的，它的 OpenSSL 找的是 `/usr/lib/ssl`，Fedora、RHEL、Arch 上没有），
+  `aoss.tls_context` 再加载系统的 CA 包：依次找 `/etc/ssl/certs/ca-certificates.crt`、`/etc/pki/tls/certs/ca-bundle.crt`、
+  `/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`、`/etc/ssl/ca-bundle.pem`、`/etc/ssl/cert.pem`，用第一个存在的。Windows 上用系统的证书库，不找这些路径。
+- 错误提示里写的是实际连接的主机：虚拟主机方式下是 `<桶>.<地址>`。这个域名解析失败、或证书校验失败时，提示里建议打开“用路径方式访问桶”。
+- 签名（`aoss.authorization`）按 SigV4：规范请求（方法、路径、按名字排序并按 RFC 3986 编码的查询串、小写并去掉多余空格的头、
+  签名的头名、负载的 SHA-256）、待签字符串、由 `AWS4<Secret>` 依次对日期、区域、服务名和 `aws4_request` 做 HMAC 得到的签名密钥。
+  签的头是 `host`、`x-amz-content-sha256`（空负载的 SHA-256）和 `x-amz-date`；URL 里的查询串和签名时用的是同一个串。
+  区域取 `aoss.region`，AOSS 接受任意值。
+- XML 用 `xml.etree` 解析，标签名去掉命名空间后比较；回复里有 `<!DOCTYPE` 或 `<!ENTITY` 时直接当作无法解析（S3 的回复从不带 DTD）。
+  回复声明 `EncodingType` 为 url 时，键按表单编码解码（`+` 是空格）。
+- 错误分类见 api.md 的“AOSS 的错误类型”。只取 S3 错误回复里的 `<Code>`（检查它只由字母、数字和点组成），从不转述 `<Message>` 等内容：
+  SignatureDoesNotMatch 的回复里带着 AccessKey ID 和被签名的字符串。
+
+**凭据不外泄**
+
+- `aoss.Credentials` 的 `repr`、`str` 都不含 AccessKey ID 和 Secret；`AossError` 的文本只是错误类型，`hint` 是面板自己写的中文说明，
+  可能含凭据文件路径和地址，但不含凭据和服务器的原话。
+- 凭据文件解析失败、HTTP 库报错时（`http.client` 拒绝某个头时会把整个头的值写进异常），都用 `raise ... from None` 换成 `AossError`，
+  原异常不会出现在 traceback 里。扫描线程遇到意外的异常只记“类型 at 文件:行号”，不记异常文本。
+- AccessKey 里只能有可见的 ASCII 字符（不能有空格、换行），否则当作 `bad_credentials`，所以它不可能把换行带进请求头。
+- `python3 -m scpanel aoss-key` 用 `getpass` 读入两个值（不回显）。`getpass` 关不掉回显时（IDE 的运行窗口、标准输入被重定向、没有控制终端）
+  会退回到明文读入，并先发出 `GetPassWarning`；命令把这个警告当作错误，什么都不读、不写就退出。
+- 值先写到同一目录里权限 0600 的临时文件（`tempfile.mkstemp`），`fsync` 后改名，所以文件从来不会有一刻对别人可读。
+  已有的文件按文本修改（`aoss.write_credentials`）：只替换这个 profile 里的 `aws_access_key_id`、`aws_secret_access_key` 两行（连同它们的续行，
+  新行沿用旧行的缩进，否则下面缩进的选项会被读成它的续行），
+  缺的加在这一节末尾，没有这一节就加在文件末尾；别的行（包括注释）、换行符和编码（UTF-8、带 BOM 的 UTF-8、UTF-16）都原样保留。
+  写之前再解析一遍新文本，确认除了这两个值以外每一节都和原来一样，不一样就拒绝，不改动文件。路径是符号链接时替换的是它指向的文件，链接本身保留。
+  已有文件读不了、超过 1 MB 或不是 INI 格式时，在提问之前就拒绝。
+- 它只打印写到了哪里，并说明面板会不会读到它：写的文件不是面板读取的凭据文件、或 profile 不是设置里的那个时，指出要改哪一项设置。
+  它不创建数据库和 `config.json`，只读取已有的 `config.json` 里的凭据文件和 profile 设置。
+- 页面和错误提示里给出的命令由 `aoss.key_command` 按安装方式生成：从仓库运行（包括 macOS 应用，它从应用包里的 `Resources/backend` 运行）时是
+  在这个目录里运行 `python3 -m scpanel aoss-key`（Windows 上是 `py`），Windows 安装版和便携版是程序目录里的 `scpanel.exe`（PowerShell 写法），
+  Linux 预编译包是 `slai-panel` 程序本身；面板用的不是默认数据目录时加上 `--data-dir`。
+- 通过 HTTP 接口修改 `aoss.endpoint` 时，主机必须在 `sensecoreapi-oss.cn` 下（`config.check_trusted_endpoint`），这样令牌泄露也不能把签名请求发往别处；
+  修改 `aoss.credentials_file` 时必须是绝对路径。手动编辑 `config.json` 不受限制。
+
 ## AFS 卷识别
 
 `afs_volume_id` 为空、并且设置了账号名时，采集器在**规范化之前**看一眼我自己任务原始记录的 `mount[]`，
@@ -255,12 +344,14 @@ exec、get-workers、list、start、stop、stream-logs），所以用只读的 e
 | `afs_samples` | `t`、`used_bytes`、`quota_bytes` |
 | `gpu_history` | `t` 和显卡趋势点 JSON（每轮采样一点：平均利用率、平均显存占用、卡数、低利用率和可能空闲的卡数） |
 | `gpu_nodes` | `t`、`node`（“任务名:uid\|worker 名”）和这个节点最近一次的显卡数据 JSON；只保留 6 小时，重启后读回最近的样本 |
-| `kv` | `workspace`、`ws:watermark`、`ws:synced_at`、`ws:backfill_done`、`ws:coverage_from`、`ws:afs_high_fired`、`ws:afs_target`、`ws:gpu_round_at`、`ws:gpu_round` |
+| `aoss_samples` | `t`、`bucket`（设置里的那一项，例如 `demo-bucket/a/`）、`bytes`、`objects`、`truncated`；每次成功扫描一点 |
+| `kv` | `workspace`、`ws:watermark`、`ws:synced_at`、`ws:backfill_done`、`ws:coverage_from`、`ws:afs_high_fired`、`ws:afs_target`、`ws:gpu_round_at`、`ws:gpu_round`、`aoss:state`、`aoss:requests` |
 
-库里只有规范化后的任务，没有原始记录。清理时删除结束（或创建）早于保留期的非活跃任务，以及更早的历史、事件、AFS 样本和显卡趋势；
+库里只有规范化后的任务，没有原始记录，也没有 AOSS 的对象键和任何凭据。清理时删除结束（或创建）早于保留期的非活跃任务，以及更早的历史、事件、AFS 样本、AOSS 样本和显卡趋势；
 按节点的显卡明细保留 6 小时。
 
-表结构版本记在 `PRAGMA user_version` 里，目前是 3。版本 3 只是新增了两张显卡表，打开版本 2 的库时直接建表。打开按任务名存储的旧库（版本 1）时，
+表结构版本记在 `PRAGMA user_version` 里，目前是 4。版本 3 新增了两张显卡表，版本 4 新增了 `aoss_samples`，打开旧版本的库时直接建表。
+AOSS 和工作空间无关，换工作空间时 `aoss_samples` 和 `aoss:*` 保留。打开按任务名存储的旧库（版本 1）时，
 会删掉 `jobs` 表和同步水位、回填标记，让采集器重新回填；历史样本、事件和 AFS 样本保留。
 
 ## 安全模型
@@ -295,7 +386,12 @@ exec、get-workers、list、start、stop、stream-logs），所以用只读的 e
 
 **凭据**
 
-- 程序不打开 `~/.sco`、`~/.config/sco`，不调用 `sco init`、`sco config`。凭据只由 `sco` 自己读取。
+- 程序不打开 `~/.sco`、`~/.config/sco`，不调用 `sco init`、`sco config`。sco 的凭据只由 `sco` 自己读取。
+- 唯一读取的凭据是打开 AOSS 扫描后的 AOSS 凭据文件，处理方式见上文“AOSS 扫描”的“凭据不外泄”。
+
+**直接发出的网络请求**
+
+- 除了 `sco` 自己的请求，程序只在打开 AOSS 扫描后向 `aoss.endpoint` 发 HTTPS GET（ListObjectsV2），见上文“AOSS 扫描”。没有凭据文件时一个也不发。
 
 **别人的私密字段**
 
@@ -360,6 +456,11 @@ exec、get-workers、list、start、stop、stream-logs），所以用只读的 e
 演示世界（`DemoWorld`）是固定种子和当前时间的纯函数：以 5 分钟为一格，按泊松过程生成任务，排队时长随一天中的时间和多日漂移起伏，
 任务排队、开跑、结束、失败、被回收或被取消；另有标准资源任务块、十几个 CCI 应用和缓慢增长的 AFS 用量。重启后状态连续。
 空的演示数据库会预先填入 24 小时的历史样本和 7 天的 AFS 样本，让趋势图一开始就有内容。
+
+AOSS 也一样：`demo.FakeAossOpener` 代替 HTTPS 的 opener，检查请求里的 Authorization 头，按 `DemoAoss` 的对象表以 ListObjectsV2 的 XML
+（命名空间、URL 编码的键、续页令牌）回答，所以签名、解析和翻页都走真实代码；它不读凭据文件，用一个明显是假的 AccessKey。
+`demo-bucket` 一次能列完（含中文和空格的文件夹名），`demo-archive` 超过默认的页数上限（显示“至少”），`demo-locked` 总是返回 AccessDenied，
+演示“禁止公网读”的提示。对象数随时间缓慢增长、到周期末清理一次；空的演示数据库会预先填入 7 天的 AOSS 样本。
 
 ## macOS 外壳
 
@@ -563,7 +664,10 @@ exec、get-workers、list、start、stop、stream-logs），所以用只读的 e
 
 ## 测试
 
-`python3 -m unittest discover -s tests` 覆盖：白名单与 `--debug` 拒绝（包括通用入口拒绝 exec、exec 参数形状和名字检查）、
+`python3 -m unittest discover -s tests` 覆盖：AOSS（`tests/test_aoss.py`：AWS 公布的 SigV4 测试向量和 S3 文档里的示例请求、查询串和路径编码、
+ListObjectsV2 解析（命名空间、URL 编码的键、没有编码时不解码、DTD 和坏数据）、翻页和页数上限、按文件夹汇总、每种错误类型的说明、
+用 127.0.0.1 上校验签名的 HTTP 服务器走一遍真实的 urllib、扫描的到期规则（重启后、改设置、写入新凭据、反复改写共享凭据文件）、立即扫描的限频、
+凭据文件的读写和权限，以及 AccessKey 不出现在异常、traceback、日志、快照、历史接口、数据库和 `config.json` 里；`aoss-key` 用打桩的 `getpass` 测试不回显、0600 和拒绝的情况）、白名单与 `--debug` 拒绝（包括通用入口拒绝 exec、exec 参数形状和名字检查）、
 nvidia-smi 解析（多卡、多次读数、缺字段、`[N/A]`、无进程、没有 `timeout` 时的循环输出）、常量命令行本身（用 `/bin/sh`、bash、zsh、dash 和替身 nvidia-smi
 跑有无 `timeout`、有无 nvidia-smi 几种情况）、伪终端执行（用 shell 脚本冒充 sco：需要终端、登录失败、超时时先发 Ctrl-C 和 `exit`、`kill_all`；
 再让真实的 bash、zsh、dash 当容器 shell：不写历史文件、登录慢时 dash 的提示符、打印完结束标记后 shell 自己退出）、

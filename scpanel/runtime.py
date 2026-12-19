@@ -61,15 +61,18 @@ def build(args, log_to_stderr=False, notifier=None):
     setup_logging(paths.log_path(base), log_to_stderr)
     cfg_store = config_mod.ConfigStore(paths.config_path(base), demo=args.demo)
     store = Store(paths.db_path(base))
+    aoss_opener = None
     if args.demo:
-        from .demo import FakeSco, seed_history
+        from .demo import FakeAossOpener, FakeSco, seed_aoss_history, seed_history
         sco = FakeSco(latency=0.2, exec_latency=0.3)
         cfg = cfg_store.get()
         seed_history(store, sco.world, cfg["user_name"], time.time())
+        seed_aoss_history(store, time.time(), cfg["aoss"]["max_pages"])
+        aoss_opener = FakeAossOpener(latency=0.05)
     else:
         cfg = cfg_store.get()
         sco = Sco(cfg["sco_path"], cfg["profile"])
     if notifier is None:
         notifier = Notifier()
-    collector = Collector(cfg_store, store, sco, notifier, demo=args.demo)
+    collector = Collector(cfg_store, store, sco, notifier, demo=args.demo, data_dir=base, aoss_opener=aoss_opener)
     return base, cfg_store, store, sco, notifier, collector

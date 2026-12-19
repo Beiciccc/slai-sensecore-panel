@@ -446,6 +446,7 @@
     gpuSampling: false,
     waits: null, waitsAt: 0, waitsLoading: false,
     afsHist: null, afsHistAt: 0,
+    aossHist: null, aossHistAt: 0, aossScanning: false, aossReadyLocal: 0, aossSig: null, aossOpen: {},
     events: {},
     eventsLoaded: false,
     refreshing: false,
@@ -596,7 +597,7 @@
     else if (t === 'workspace') { loadHistory(force); loadSpark(force); }
     else if (t === 'nodes') { loadGpu(force); loadGpuHistory(force); }
     else if (t === 'queue') loadWaits(force);
-    else if (t === 'storage') loadAfsHistory(force);
+    else if (t === 'storage') { loadAfsHistory(force); loadAossHistory(force); }
     else if (t === 'events') loadEvents();
     else if (t === 'settings') { loadConfig(true); loadAbout(); }
   }
@@ -721,6 +722,7 @@
 
   function tick() {
     if (S.tab === 'nodes') { updateSampleButton(); refreshAgo($('gpu-table')); }
+    if (S.tab === 'storage') { updateAossButton(); refreshAgo($('aoss-section')); }
     var u = $('updated');
     var snap = S.snap;
     if (!snap || snap.setup_required) { u.textContent = ''; u.removeAttribute('title'); return; }
@@ -2899,6 +2901,11 @@
   // =============================================================== storage
 
   function renderStorage() {
+    renderAfs();
+    renderAoss();
+  }
+
+  function renderAfs() {
     var snap = S.snap;
     var host = $('afs-main');
     var afs = snap.afs;
@@ -3014,6 +3021,233 @@
     fill($('afs-table'), Charts.dataTable([{ label: '时间' }, { label: '已用', num: true }], rows));
   }
 
+
+  // ------------------------------------------------------------------ AOSS
+
+  /* Relative times in the AOSS cards are kept current by tick() (refreshAgo), so the cards
+   * themselves are only rebuilt when their data changes: an open folder table stays open. */
+  function agoSpan(t, suffix) {
+    return el('span', { 'data-ago': String(t), 'data-ago-suffix': suffix || null, title: fmtTimeFull(t) },
+      fmtAgo(t) + (suffix || ''));
+  }
+
+  /* ``text`` as one POSIX shell word (the chmod hint is shown only on macOS and Linux). */
+  function shellQuote(text) {
+    return "'" + String(text).replace(/'/g, "'\\''") + "'";
+  }
+
+  function aossSig(a) {
+    // The history counts by its newest point only: refetching the same points rebuilds nothing.
+    var h = S.aossHist, hist = h ? {} : null;
+    if (h) Object.keys(h.buckets || {}).forEach(function (k) {
+      var pts = h.buckets[k] || [];
+      hist[k] = [pts.length, pts.length ? pts[pts.length - 1].t : null];
+    });
+    return JSON.stringify([a, hist, S.aossScanning]);
+  }
+
+  function renderAoss() {
+    var a = S.snap.aoss;
+    var host = $('aoss-status');
+    var list = $('aoss-buckets');
+    if (!a) { clear(host); clear(list); S.aossSig = null; return; }
+    var sig = aossSig(a);
+    if (sig === S.aossSig && host.firstChild) { updateAossButton(); return; }
+    S.aossSig = sig;
+    var focused = document.activeElement && document.activeElement.id === 'btn-aoss-scan';
+    clear(host);
+    clear(list);
+    var head = el('div', { 'class': 'card-head' }, el('h3', null, '扫描'));
+    host.appendChild(head);
+    var cred = a.credentials || {};
+    var keyCmd = cred.key_command || 'python3 -m scpanel aoss-key';
+    if (!a.enabled || !a.buckets.length) {
+      Charts.empty(host, a.enabled ? '还没有填写要扫描的存储桶' : 'AOSS 对象存储扫描没有打开',
+        '在设置里打开“启用 AOSS 扫描”、填写存储桶，再在终端运行 ' + keyCmd + ' 写入 AccessKey' +
+        '（输入时不显示）。面板只读地列举桶里的对象，按顶层文件夹统计大小和对象数。');
+      host.appendChild(el('div', { style: { 'text-align': 'center' } },
+        el('button', { type: 'button', 'class': 'btn', onclick: function () { goTab('settings'); } }, '去设置')));
+      return;
+    }
+    head.appendChild(el('button', { type: 'button', 'class': 'btn', id: 'btn-aoss-scan', 'aria-disabled': 'false', onclick: aossScanNow }, '立即扫描'));
+    var lines = [];
+    if (a.running || S.aossScanning) {
+      lines.push(el('div', { 'class': 'st' }, stIcon('info', '进行中'), '正在扫描…桶里的对象多时需要一两分钟。'));
+    }
+    var next = isNum(a.next_scan_at) && !a.running
+      ? (a.next_scan_at <= nowSec() + 5 ? '下一次马上开始' : '下一次约 ' + fmtClock(a.next_scan_at))
+      : null;
+    lines.push(el('div', { 'class': 'muted' }, joinSep([next, '每 ' + fmtSec(a.poll_seconds) + ' 扫描一次',
+      '每个桶最多 ' + fmtInt(a.max_pages) + ' 页（' + fmtInt(a.max_pages * a.page_keys) + ' 个对象）',
+      '本月本机已发出 ' + fmtInt(a.requests_month.requests) + ' 次请求'])));
+    host.appendChild(el('div', { 'class': 'aoss-lines' }, lines));
+    var credText;
+    if (cred.demo) credText = '演示模式，不需要凭据';
+    else if (!cred.exists) credText = el('span', null, stIcon('warn', '警告'), '没有找到 ', el('span', { 'class': 'mono' }, cred.path || '—'),
+      '。请在终端运行 ', el('span', { 'class': 'code' }, keyCmd), ' 写入 AccessKey。');
+    else if (!cred.readable) credText = el('span', null, stIcon('error', '错误'), el('span', { 'class': 'mono' }, cred.path), ' 无法读取（权限不够？）');
+    else credText = el('span', null, el('span', { 'class': 'mono' }, cred.path), '（profile ' + cred.profile + '，只读取、不显示内容）');
+    host.appendChild(kvList([
+      ['地址', el('span', null, el('span', { 'class': 'mono' }, a.endpoint), a.internal ? '（内网地址，只能在平台内使用）' : '',
+        a.path_style ? '（路径方式）' : '')],
+      ['凭据文件', credText]
+    ]));
+    if (cred.exists && cred.private === false) {
+      host.appendChild(el('div', { 'class': 'alert aoss-bound' }, stIcon('warn', '警告'), el('div', null,
+        '同组或其他用户也能读这个凭据文件，建议运行 ', el('span', { 'class': 'code' }, 'chmod 600 ' + shellQuote(cred.path)), ' 收紧权限。')));
+    }
+    host.appendChild(el('p', { 'class': 'note' }, '每次扫描都要逐页列出桶里的对象（每页 1000 个），请求次数计入租户每月的请求额度，' +
+      '所以默认 30 分钟才扫描一次；“立即扫描”至少隔 ' + (a.manual_min_interval || 60) + ' 秒才能再按一次。'));
+    a.buckets.forEach(function (b, i) { list.appendChild(aossBucketCard(b, a, i)); });
+    updateAossButton();
+    if (focused) $('btn-aoss-scan').focus({ preventScroll: true });
+  }
+
+  function aossStateTag(b) {
+    if (b.state === 'running') return el('span', { 'class': 'tag' }, b.elsewhere ? '另一份面板正在扫描' : '扫描中');
+    if (b.state === 'error') return el('span', { 'class': 'tag tag-warn' }, '最近一次失败');
+    if (b.state === 'ok' && b.stale) return el('span', { 'class': 'tag tag-warn' }, '数据较旧');
+    if (b.state === 'ok' && b.scan && b.scan.truncated) return el('span', { 'class': 'tag tag-warn' }, '没列完（下限）');
+    if (b.state === 'ok') return el('span', { 'class': 'tag' }, '正常');
+    return el('span', { 'class': 'tag' }, '等待扫描');
+  }
+
+  function folderLabel(name) { return name ? name : '（直接放在这一层的文件）'; }
+
+  function aossBucketCard(b, a, i) {
+    var card = el('div', { 'class': 'card aoss-bucket', 'data-spec': b.spec });
+    card.appendChild(el('div', { 'class': 'card-head' }, el('h3', null, el('span', { 'class': 'mono' }, b.spec)), aossStateTag(b)));
+    var s = b.scan;
+    if (b.error) {
+      var e = b.error;
+      card.appendChild(el('div', { 'class': 'alert' + (s ? '' : ' lv-error') }, stIcon(s ? 'warn' : 'error', '错误'),
+        el('div', null,
+          el('div', { 'class': 'alert-title' }, (s ? '最近一次扫描失败：' : '扫描失败：') + (e.label || e.kind) +
+            (e.code ? '（' + e.code + '）' : e.status ? '（HTTP ' + e.status + '）' : ''),
+            isNum(e.at) ? el('span', { 'class': 'muted small' }, ' · ', agoSpan(e.at)) : null),
+          el('div', { 'class': 'alert-body' }, e.hint || ''),
+          s ? el('div', { 'class': 'alert-body muted' }, '下面是 ' + fmtTime(s.finished_at) + ' 那次成功扫描的结果。') : null)));
+    }
+    if (!s) {
+      if (b.state === 'running') card.appendChild(el('div', { 'class': 'loading' }, '正在扫描…'));
+      else if (!b.error) card.appendChild(el('div', { 'class': 'muted' }, '还没有扫描过，马上开始。'));
+      return card;
+    }
+    var left = el('div');
+    left.appendChild(el('div', { 'class': 'kpi-label' }, s.truncated ? '总量（下限）' : '总量'));
+    left.appendChild(el('div', { 'class': 'afs-big' }, (s.truncated ? '至少 ' : '') + fmtBytes(s.total_bytes),
+      el('span', { 'class': 'kpi-unit' }, ' · ' + (s.truncated ? '至少 ' : '') + fmtInt(s.objects) + ' 个对象')));
+    if (s.truncated) {
+      left.appendChild(el('div', { 'class': 'alert aoss-bound' }, stIcon('warn', '提示'), el('div', null,
+        '列到每次扫描的上限（' + fmtInt(s.max_pages) + ' 页，' + fmtInt(s.max_pages * a.page_keys) + ' 个对象）还没列完，' +
+        '总量和各文件夹的数字都只是下限。可以在设置里调大“AOSS 每次最多页数”，每次扫描的请求次数也会跟着增加。')));
+    }
+    var growth = s.growth_bytes_per_day;
+    var growthText = isNum(growth) ? (growth >= 0 ? '+' : '−') + fmtBytes(Math.abs(growth)) + ' / 天'
+      : s.truncated ? '扫描没列完时不估计' : '数据不足（需要 6 小时以上的完整扫描）';
+    left.appendChild(kvList([
+      b.prefix ? ['扫描范围', el('span', { 'class': 'mono' }, b.prefix)] : null,
+      ['上次成功扫描', el('span', null, fmtTime(s.finished_at) + '（', agoSpan(s.finished_at), '）')],
+      ['用时', isNum(s.duration_s) ? (s.duration_s < 60 ? fmtNum(s.duration_s, 1) + ' 秒' : fmtSec(s.duration_s)) : '—'],
+      ['请求', fmtInt(s.requests) + ' 次（' + fmtInt(s.pages) + ' 页）'],
+      ['文件夹', fmtInt(s.folders_total) + ' 个' + (s.folders_total > s.folders.length ? '，下面列出最大的 ' + s.folders.length + ' 个' : '')],
+      ['近期增速', growthText]
+    ]));
+    var right = el('div');
+    right.appendChild(el('div', { 'class': 'sub-title' }, '按文件夹'));
+    var bars = el('div', { 'class': 'chart' });
+    right.appendChild(bars);
+    card.appendChild(el('div', { 'class': 'afs-grid' }, left, right));
+    var total = s.total_bytes || 0;
+    function share(v) {
+      if (!(total > 0)) return '—';
+      var pct = 100 * v / total;
+      return pct > 0 && pct < 0.05 ? '<0.1%' : fmtNum(pct, 1) + '%';
+    }
+    var rows = s.folders.slice(0, 12).map(function (f) {
+      return { label: folderLabel(f.name), values: [f.bytes], tip: [{ label: '对象', value: fmtInt(f.objects) }, { label: '占比', value: share(f.bytes) }] };
+    });
+    var hidden = s.folders.slice(12).reduce(function (acc, f) { acc.bytes += f.bytes; acc.objects += f.objects; acc.n++; return acc; },
+      { bytes: s.other ? s.other.bytes : 0, objects: s.other ? s.other.objects : 0, n: s.other ? s.other.folders : 0 });
+    if (hidden.n) rows.push({ label: '其他 ' + fmtInt(hidden.n) + ' 个文件夹', values: [hidden.bytes], tip: [{ label: '对象', value: fmtInt(hidden.objects) }] });
+    Charts.hbars(bars, {
+      series: [{ label: '大小', color: 'var(--s1)' }], rows: rows, fmt: fmtBytes,
+      ariaLabel: b.spec + ' 各文件夹的大小', emptyTitle: '桶是空的', emptyText: '这次扫描没有列出任何对象。'
+    });
+    var tableRows = s.folders.map(function (f) { return [folderLabel(f.name), fmtBytes(f.bytes), fmtInt(f.objects), share(f.bytes)]; });
+    if (s.other) tableRows.push(['其他 ' + fmtInt(s.other.folders) + ' 个文件夹', fmtBytes(s.other.bytes), fmtInt(s.other.objects), share(s.other.bytes)]);
+    var det = el('details', { 'class': 'tableview', open: S.aossOpen[b.spec] ? true : null }, el('summary', null, '查看全部文件夹'),
+      Charts.dataTable([{ label: '文件夹' }, { label: '大小', num: true }, { label: '对象数', num: true }, { label: '占比', num: true }], tableRows));
+    det.addEventListener('toggle', function () { S.aossOpen[b.spec] = det.open; });
+    card.appendChild(det);
+    var trend = el('div', { 'class': 'chart', id: 'aoss-trend-' + i });
+    card.appendChild(el('div', { 'class': 'sub-title' }, '总量趋势（近 7 天）'));
+    card.appendChild(trend);
+    renderAossTrend(trend, b);
+    return card;
+  }
+
+  function renderAossTrend(host, b) {
+    var h = S.aossHist;
+    if (!h) { fill(host, el('div', { 'class': 'loading' }, '正在加载…')); return; }
+    var pts = (h.buckets && h.buckets[b.spec]) || [];
+    var t1 = nowSec(), t0 = t1 - h.hours * 3600;
+    if (pts.length && pts[0].t > t0 + 86400) t0 = Math.max(t0, pts[0].t - 1800);
+    var max = Math.max.apply(null, pts.map(function (p) { return p.bytes || 0; }).concat([0]));
+    var unit = max >= TB ? [TB, 'TB'] : [Math.pow(1024, 3), 'GB'];
+    var capped = pts.some(function (p) { return p.truncated; });
+    Charts.line(host, {
+      times: pts.map(function (p) { return p.t; }),
+      domain: [t0, t1],
+      height: 150,
+      series: [{ label: capped ? '总量（含下限）' : '总量', color: 'var(--s1)', area: true,
+        values: pts.map(function (p) { return p.bytes / unit[0]; }) }],
+      yFmt: function (v) { return fmtNum(v, 2) + ' ' + unit[1]; },
+      yAxisFmt: function (v) { return fmtNum(v, 1) + ' ' + unit[1]; },
+      emptyTitle: '还没有扫描历史',
+      emptyText: '每次成功扫描记一个点，运行一段时间后会出现曲线。',
+      ariaLabel: b.spec + ' 总量趋势（' + unit[1] + '）',
+      gapSeconds: Math.max(3 * 3600, 3 * ((S.snap.aoss && S.snap.aoss.poll_seconds) || 1800))
+    });
+  }
+
+  function aossWait() {
+    var a = S.snap && S.snap.aoss;
+    var ready = Math.max(S.aossReadyLocal || 0, a && isNum(a.manual_ready_at) ? a.manual_ready_at : 0);
+    return Math.max(0, Math.ceil(ready - nowSec()));
+  }
+
+  function aossBlocked() {
+    var a = (S.snap && S.snap.aoss) || {};
+    return S.aossScanning || !!a.running || aossWait() > 0;
+  }
+
+  function updateAossButton() {
+    var btn = $('btn-aoss-scan');
+    if (!btn) return;
+    var a = (S.snap && S.snap.aoss) || {};
+    var wait = aossWait();
+    var busy = S.aossScanning || !!a.running;
+    btn.setAttribute('aria-disabled', busy || wait > 0 ? 'true' : 'false');
+    btn.textContent = busy ? '扫描中…' : wait > 0 ? '立即扫描（' + wait + ' 秒后可用）' : '立即扫描';
+  }
+
+  function aossScanNow() {
+    if (aossBlocked()) return;
+    S.aossScanning = true;
+    updateAossButton();
+    api('/api/aoss/scan', { method: 'POST' }).then(function (d) {
+      toast(d.started ? '已开始扫描，桶里的对象多时需要一两分钟' : '已经在扫描了');
+      S.aossReadyLocal = nowSec() + ((S.snap.aoss && S.snap.aoss.manual_min_interval) || 60);
+    }, function (e) {
+      if (e.data && isNum(e.data.retry_after)) S.aossReadyLocal = nowSec() + e.data.retry_after;
+      toast('现在不能扫描：' + e.message, true);
+    }).then(function () {
+      S.aossScanning = false;
+      setTimeout(function () { loadSnapshot(true); loadAossHistory(true); }, 1500);
+    });
+  }
+
   // ================================================================ events
 
   /* Merge events by id; returns the ones not seen before. */
@@ -3071,6 +3305,11 @@
   var NAME_RE = /^[A-Za-z0-9._\/-]*$/;
   var UUID_RE = /^[0-9A-Fa-f-]*$/;
   var PROFILE_RE = /^(?:[A-Za-z0-9][A-Za-z0-9._-]*)?$/;
+  var AOSS_PROFILE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+  var REGION_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
+  var ENDPOINT_RE = /^https:\/\/[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+(?::\d{1,5})?\/?$/;
+  var BUCKET_RE = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
+  var CONTROL_RE = /[\x00-\x1f\x7f-\x9f]/;
 
   var FIELD_GROUPS = [
     {
@@ -3119,6 +3358,28 @@
       ]
     },
     {
+      title: 'AOSS 对象存储', items: [
+        { key: 'aoss.enabled', label: '启用 AOSS 扫描', type: 'bool',
+          help: '用 S3 接口（ListObjectsV2）只读地列出下面这些桶里的对象，按顶层文件夹统计大小和对象数。AccessKey 请在终端运行 aoss-key 命令写入（存储页会显示这台电脑上该用的完整命令），面板只读取、不显示。' },
+        { key: 'aoss.buckets', label: 'AOSS 存储桶', type: 'list', max: 8, placeholder: '例如 my-bucket, my-bucket/my-project',
+          help: '多个用逗号分开，最多 8 个。写成“桶名/文件夹”时只扫描这个文件夹，并按它下面的子文件夹统计；文件夹名里可以有空格。' },
+        { key: 'aoss.endpoint', label: 'AOSS 地址', type: 'text', re: ENDPOINT_RE, max: 300, required: true, placeholder: 'https://aoss.cn-sh-01b.sensecoreapi-oss.cn',
+          help: '公网地址是 https://aoss.cn-sh-01b.sensecoreapi-oss.cn；aoss-internal 开头的内网地址只能在平台内使用。这里只接受 sensecoreapi-oss.cn 下的 https 地址。' },
+        { key: 'aoss.region', label: 'AOSS 区域', type: 'text', re: REGION_RE, max: 32, required: true, placeholder: 'cn-sh-01b',
+          help: '签名里用的区域名。AOSS 接受任意值，一般填 cn-sh-01b。' },
+        { key: 'aoss.path_style', label: '用路径方式访问桶', type: 'bool',
+          help: '默认用 https://<桶名>.<地址> 访问；打开后改用 https://<地址>/<桶名>。桶名里有点（.）时总是用路径方式。' },
+        { key: 'aoss.credentials_file', label: 'AOSS 凭据文件', type: 'text', max: 1024, placeholder: '留空用数据目录里的 aoss_credentials',
+          help: 'AWS 凭据文件格式。留空时用数据目录里的 aoss_credentials，aoss-key 命令默认写到这里。' },
+        { key: 'aoss.profile', label: 'AOSS profile 名', type: 'text', re: AOSS_PROFILE_RE, max: 64, required: true, placeholder: 'default',
+          help: '用凭据文件里的哪一节，默认 default。' },
+        { key: 'aoss.poll_seconds', label: 'AOSS 扫描间隔', type: 'int', min: 300, max: 86400, unit: '秒',
+          help: '每次扫描都要逐页列出桶里的对象，请求次数计入租户每月的请求额度，所以默认 1800 秒（30 分钟），最少 300 秒。' },
+        { key: 'aoss.max_pages', label: 'AOSS 每次最多页数', type: 'int', min: 1, max: 1000, unit: '页',
+          help: '每页 1000 个对象，也就是一次请求。列到上限还没列完时，总量显示为“至少”。' }
+      ]
+    },
+    {
       title: '通知', items: [
         { key: 'notify.enabled', label: '启用系统通知', type: 'bool', help: '只针对你自己的任务和资源。事件页始终会记录。' },
         { key: 'notify.job_running', label: '任务开始运行时通知', type: 'bool' },
@@ -3142,8 +3403,47 @@
     return parts.length === 2 ? (cfg[parts[0]] || {})[parts[1]] : cfg[key];
   }
 
+  /* "bucket" or "bucket/folder/": the folder part always ends with one slash, as the backend
+   * stores it, so an unchanged list compares equal. Returns null when the name is not valid. */
+  function normalizeBucketSpec(text) {
+    var i = text.indexOf('/');
+    var bucket = i < 0 ? text : text.slice(0, i);
+    var rest = i < 0 ? '' : text.slice(i + 1);
+    if (!BUCKET_RE.test(bucket) || /\.\.|\.-|-\./.test(bucket)) return null;
+    if (rest.length > 512 || CONTROL_RE.test(rest) || rest.indexOf('\\') >= 0) return null;
+    var parts = rest.split('/').filter(function (p) { return p; });
+    if (parts.some(function (p) { return p === '.' || p === '..'; })) return null;
+    return bucket + (parts.length ? '/' + parts.join('/') + '/' : '');
+  }
+
+  /* Items of a list field: separated by commas (also full-width ones) or line breaks, never
+   * by spaces, which a folder name may contain. */
+  function listItems(raw) {
+    if (Array.isArray(raw)) return raw.slice();
+    return String(raw || '').split(/[,，\r\n]+/).map(function (v) { return v.trim(); }).filter(function (v) { return v; });
+  }
+
+  /* How a list setting is shown in its text field. */
+  function listText(v) {
+    return (v || []).join(', ');
+  }
+
   function validateField(f, raw) {
     if (f.type === 'bool') return { value: !!raw };
+    if (f.type === 'list') {
+      var out = [];
+      var items = listItems(raw);
+      for (var k = 0; k < items.length; k++) {
+        var spec = normalizeBucketSpec(items[k]);
+        if (spec === null) {
+          return { error: f.label + '“' + items[k].slice(0, 64) + '”不是合法的桶名：3 到 63 个小写字母、数字、点或短横线，以字母或数字开头和结尾' +
+            (/\s/.test(items[k].split('/')[0]) ? '；多个桶请用逗号分开' : '') };
+        }
+        if (out.indexOf(spec) < 0) out.push(spec);
+      }
+      if (out.length > f.max) return { error: f.label + '最多 ' + f.max + ' 个' };
+      return { value: out };
+    }
     if (f.type === 'int') {
       var s = String(raw).trim();
       if (!/^-?\d+$/.test(s)) return { error: f.label + '必须是整数' };
@@ -3154,11 +3454,17 @@
     var v = String(raw || '').trim();
     if (f.required && !v) return { error: '请填写' + f.label };
     if (f.max && v.length > f.max) return { error: f.label + '太长了（最多 ' + f.max + ' 个字符）' };
+    if (f.re === ENDPOINT_RE && !f.re.test(v)) {
+      return { error: f.label + '必须是 https:// 开头、不带路径的地址，例如 https://aoss.cn-sh-01b.sensecoreapi-oss.cn' };
+    }
     if (f.re && !f.re.test(v)) {
-      var what = f.re === UUID_RE ? '十六进制数字和短横线' : f.re === PROFILE_RE ? '字母、数字和 . _ -（不能以符号开头）' : '字母、数字和 . _ / -';
+      var what = f.re === UUID_RE ? '十六进制数字和短横线' : f.re === PROFILE_RE || f.re === AOSS_PROFILE_RE ? '字母、数字和 . _ -（不能以符号开头）'
+        : f.re === REGION_RE ? '小写字母、数字和短横线，例如 cn-sh-01b' : '字母、数字和 . _ / -';
       return { error: f.label + '只能包含' + what };
     }
     if (f.key === 'sco_path' && /[\r\n\0]/.test(v)) return { error: 'sco 路径含有非法字符' };
+    if (f.key === 'aoss.credentials_file' && CONTROL_RE.test(v)) return { error: 'AOSS 凭据文件含有非法字符' };
+    if (f.key === 'aoss.endpoint') v = v.replace(/\/$/, '').toLowerCase();
     return { value: v };
   }
 
@@ -3177,7 +3483,7 @@
     input = el('input', {
       type: f.type === 'int' ? 'number' : 'text', id: id, 'data-key': f.key,
       placeholder: f.placeholder || null, min: f.type === 'int' ? f.min : null, max: f.type === 'int' ? f.max : null,
-      step: f.type === 'int' ? 1 : null, inputmode: f.type === 'int' ? 'numeric' : null,
+      step: f.type === 'int' ? 1 : null, inputmode: f.type === 'int' ? 'numeric' : f.re === ENDPOINT_RE ? 'url' : null,
       spellcheck: 'false', autocomplete: 'off', 'aria-describedby': id + '-help ' + id + '-err',
       required: f.required ? true : null
     });
@@ -3192,7 +3498,14 @@
     var input = root.querySelector('[data-key="' + key + '"]');
     if (!input) return;
     if (input.type === 'checkbox') input.checked = !!v;
+    else if (Array.isArray(v)) input.value = listText(v);
     else input.value = v === null || v === undefined ? '' : String(v);
+  }
+
+  /* Whether two setting values are the same (lists compare item by item). */
+  function sameValue(a, b) {
+    if (Array.isArray(a) || Array.isArray(b)) return JSON.stringify(a || []) === JSON.stringify(b || []);
+    return a === b;
   }
 
   function readFieldValue(root, key) {
@@ -3219,10 +3532,14 @@
     var patch = {}, errors = [], changed = 0;
     keys.forEach(function (key) {
       var f = fieldDef(key);
-      var r = validateField(f, readFieldValue(root, key));
+      var raw = readFieldValue(root, key);
+      // A list shown as it is stored stays as it is: splitting the text again could change
+      // an item the settings page did not write (a folder with a comma in its name).
+      if (f.type === 'list' && String(raw) === listText(cfgGet(base, key))) { setFieldError(root, key, ''); return; }
+      var r = validateField(f, raw);
       setFieldError(root, key, r.error || '');
       if (r.error) { errors.push({ key: key, msg: r.error }); return; }
-      if (cfgGet(base, key) === r.value) return;
+      if (sameValue(cfgGet(base, key), r.value)) return;
       changed++;
       var parts = key.split('.');
       if (parts.length === 2) {
@@ -3298,6 +3615,11 @@
   /* Whether a form value shows the same setting as a config value. */
   function sameSetting(f, formValue, cfgValue) {
     if (f.type === 'bool') return !!formValue === !!cfgValue;
+    if (f.type === 'list') {
+      if (String(formValue) === listText(cfgValue)) return true;
+      var r = validateField(f, formValue);
+      return r.error ? false : sameValue(r.value, cfgValue || []);
+    }
     return String(formValue).trim() === String(cfgValue === null || cfgValue === undefined ? '' : cfgValue);
   }
 
@@ -3427,7 +3749,7 @@
       ['Python', a.python || '—'],
       ['采集轮次', isNum(c.cycles) ? c.cycles + ' 轮' + (isNum(c.cycle_ms) ? '，上轮 ' + (c.cycle_ms / 1000).toFixed(1) + ' 秒' : '') : '—'],
       ['历史回填', bfText],
-      ['只读保证', '只调用 sco 的 list / describe / get-workers / dir-quota 等查询命令；显卡采样对你自己的在跑节点执行只读 exec，在容器里运行一条固定的 nvidia-smi 查询。不读取 AccessKey。']
+      ['只读保证', '只调用 sco 的 list / describe / get-workers / dir-quota 等查询命令；显卡采样对你自己的在跑节点执行只读 exec，在容器里运行一条固定的 nvidia-smi 查询。不读取 sco 的 AccessKey。打开 AOSS 扫描后，只对设置里的桶发出列举请求（ListObjectsV2），所用的 AccessKey 只从 aoss_credentials 读取，不显示、不写进日志。']
     ]));
   }
 
@@ -3505,7 +3827,7 @@
 
     if (n === 1) {
       body.appendChild(el('p', null, '这个面板通过本机已经配置好的商汤大装置命令行工具 ', el('span', { 'class': 'code' }, 'sco'),
-        '，只读地查看工作空间里的任务、排队、CCI 应用和 AFS 存储。它不会创建、停止或删除任何任务，也不会读取你的 AccessKey。'));
+        '，只读地查看工作空间里的任务、排队、CCI 应用和 AFS 存储。它不会创建、停止或删除任何任务，也不会读取 sco 的 AccessKey。'));
       body.appendChild(el('p', null, '开始前请确认：已经按官方文档安装了 sco，并且在终端里完成了配置（凭据只保存在 sco 自己的配置里）。'));
       var check = el('div', { 'class': 'loading' }, '正在查找 sco…');
       body.appendChild(check);
@@ -3788,6 +4110,17 @@
       if (S.tab === 'storage' && S.snap && S.snap.afs) renderAfsTrend();
     }, function () {
       S.afsHist = { hours: 168, points: [] };
+    });
+  }
+
+  function loadAossHistory(force) {
+    if (!force && S.aossHist && Date.now() - S.aossHistAt < 55000) return;
+    api('/api/aoss/history?hours=168').then(function (h) {
+      S.aossHist = h;
+      S.aossHistAt = Date.now();
+      if (S.tab === 'storage' && S.snap) renderAoss();
+    }, function () {
+      S.aossHist = { hours: 168, buckets: {} };
     });
   }
 

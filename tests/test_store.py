@@ -185,9 +185,22 @@ class GpuStoreTests(unittest.TestCase):
         self.assertIsNone(self.store.kv_get("ws:gpu_round_at"))
         db = sqlite3.connect(self.store.path)
         try:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 4)
         finally:
             db.close()
+
+    def test_aoss_samples(self):
+        self.store.add_aoss_sample(NOW - 3600, "demo-bucket", 100, 2, False)
+        self.store.add_aoss_sample(NOW, "demo-bucket", 120, 3, True)
+        self.store.add_aoss_sample(NOW, "demo-bucket/a/", 5, 1, False)
+        rows = self.store.aoss_samples_since(0, "demo-bucket")
+        self.assertEqual([(r["bytes"], r["objects"], r["truncated"]) for r in rows], [(100, 2, False), (120, 3, True)])
+        self.assertEqual(len(self.store.aoss_samples_since(NOW - 10)), 2)
+        self.store.prune(NOW - 60)
+        self.assertEqual(len(self.store.aoss_samples_since(0)), 2)
+        # Not tied to a workspace: switching workspaces keeps the bucket history.
+        self.store.reset_workspace_data()
+        self.assertEqual(len(self.store.aoss_samples_since(0)), 2)
 
     def test_reset_gpu_data_keeps_everything_else(self):
         self.store.add_gpu_point({"t": NOW, "util": 1.0})

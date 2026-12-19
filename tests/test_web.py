@@ -1,7 +1,11 @@
-"""Static checks of the page structure (there is no JavaScript runtime in the test suite)."""
+"""Static checks of the page structure. The suite needs no JavaScript runtime: the few tests
+that run functions of app.js with Node.js are skipped when it is not installed."""
 
+import json
 import os
 import re
+import shutil
+import subprocess
 import unittest
 from html.parser import HTMLParser
 
@@ -296,6 +300,128 @@ class NodesPageTests(unittest.TestCase):
         app = read("app.js")
         self.assertNotIn("innerHTML", app)
         self.assertNotIn("insertAdjacentHTML", app)
+
+
+class StoragePageTests(unittest.TestCase):
+    def test_storage_page_has_afs_and_aoss(self):
+        p = parsed()
+        storage = p.sections["storage"]
+        for wanted in ("afs-section", "afs-main", "afs-trend", "afs-table", "aoss-section", "aoss-status",
+                       "aoss-buckets", "h-afs", "h-aoss"):
+            self.assertIn(wanted, storage)
+        html = read("index.html")
+        self.assertIn('<h1 class="page-title" id="h-storage">存储</h1>', html)
+        app = read("app.js")
+        render = js_function(app, "renderStorage")
+        self.assertIn("renderAfs()", render)
+        self.assertIn("renderAoss()", render)
+        for endpoint in ("/api/aoss/history?hours=168", "/api/aoss/scan"):
+            self.assertIn(endpoint, app)
+        self.assertIn("loadAossHistory(force)", js_function(app, "loadForTab"))
+
+    def test_aoss_cards_show_bounds_errors_and_keep_state(self):
+        app = read("app.js")
+        card = js_function(app, "aossBucketCard")
+        for part in ("s.truncated", "'至少 '", "e.hint", "s.folders", "s.other", "growth_bytes_per_day",
+                     "s.duration_s", "s.requests", "s.finished_at", "S.aossOpen[b.spec]"):
+            self.assertIn(part, card)
+        status = js_function(app, "renderAoss")
+        for part in ("cred.exists", "cred.readable", "cred.private", "a.next_scan_at", "requests_month",
+                     "cred.key_command || 'python3 -m scpanel aoss-key'", "a.internal"):
+            self.assertIn(part, status)
+        # The command that writes the key comes from the backend (it differs per installation),
+        # and the chmod hint quotes the path (the macOS data directory has a space in it).
+        self.assertEqual(status.count("python3 -m scpanel aoss-key"), 1)
+        self.assertIn("'chmod 600 ' + shellQuote(cred.path)", status)
+        self.assertNotIn("python3 -m scpanel", js_function(app, "aossBucketCard"))
+        # Rebuilt only when the data changes; relative times are refreshed in place.
+        self.assertIn("if (sig === S.aossSig && host.firstChild)", status)
+        self.assertIn("refreshAgo($('aoss-section'))", js_function(app, "tick"))
+        # The button keeps keyboard focus, like the GPU one.
+        self.assertNotIn(".disabled", js_function(app, "updateAossButton"))
+        self.assertIn("aria-disabled", js_function(app, "updateAossButton"))
+        self.assertTrue(js_function(app, "aossScanNow").split("{", 1)[1].strip().startswith("if (aossBlocked()) return;"))
+
+    def test_settings_have_the_aoss_fields(self):
+        app = read("app.js")
+        for key in ("aoss.enabled", "aoss.buckets", "aoss.endpoint", "aoss.region", "aoss.path_style",
+                    "aoss.credentials_file", "aoss.profile", "aoss.poll_seconds", "aoss.max_pages"):
+            self.assertIn("key: '%s'" % key, app)
+        self.assertIn("min: 300, max: 86400", app)
+        self.assertIn("type: 'list'", app)
+        self.assertIn("sameValue(cfgGet(base, key), r.value)", js_function(app, "collectForm"))
+        # Labels match the start of the backend's messages, so errors land on the right field.
+        from scpanel import config
+        for label in ("AOSS 扫描间隔", "AOSS 每次最多页数"):
+            self.assertIn(label, config._LABELS.values())
+            self.assertIn("label: '%s'" % label, app)
+        for label in ("AOSS 存储桶", "AOSS 地址", "AOSS 区域", "AOSS 凭据文件", "AOSS profile 名"):
+            self.assertIn("label: '%s'" % label, app)
+        labels = re.findall(r"label: '(AOSS [^']+)'", app)
+        for a in labels:
+            self.assertFalse(any(b != a and b.startswith(a) for b in labels), a)
+        # List items are split at commas and line breaks only, like the backend does.
+        self.assertIn("split(/[,，\\r\\n]+/)", js_function(app, "listItems"))
+        from scpanel import config
+        self.assertEqual(config._LIST_SPLIT_RE.pattern, "[,，\\r\\n]+")
+        self.assertIn("listText(cfgGet(base, key))", js_function(app, "collectForm"))
+        self.assertIn("listText(cfgValue)", js_function(app, "sameSetting"))
+
+
+@unittest.skipUnless(shutil.which("node"), "Node.js is not installed")
+class ListFieldTests(unittest.TestCase):
+    """The bucket list survives the settings form: shown, read back and saved unchanged."""
+
+    def run_js(self, body):
+        app = read("app.js")
+        consts = re.search(r"\n  var NAME_RE = .*?\n  var CONTROL_RE = [^\n]*\n", app, re.S).group(0)
+        funcs = "\n".join(js_function(app, name) for name in (
+            "cfgGet", "normalizeBucketSpec", "listItems", "listText", "validateField", "sameValue", "sameSetting",
+            "collectForm"))
+        stubs = """
+var F = { key: 'aoss.buckets', label: 'AOSS 存储桶', type: 'list', max: 8 };
+function fieldDef() { return F; }
+function readFieldValue(root, key) { return root[key]; }
+function setFieldError() {}
+function form(cfg) { return { 'aoss.buckets': listText(cfgGet(cfg, 'aoss.buckets')) }; }  // populateSettings
+"""
+        out = subprocess.run(["node"], input=(consts + funcs + stubs + body).encode("utf-8"),
+                             capture_output=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr.decode("utf-8", "replace"))
+        return json.loads(out.stdout.decode("utf-8"))
+
+    def test_round_trip(self):
+        r = self.run_js("""
+var out = {};
+[['demo-bucket/my project/'], ['demo-bucket/中文 资料/', 'demo-archive'], ['demo-bucket/a,b/']].forEach(function (list, i) {
+  var cfg = { aoss: { buckets: list } };
+  var root = form(cfg);
+  out['same' + i] = sameSetting(F, root['aoss.buckets'], list);
+  out['save' + i] = collectForm(root, ['aoss.buckets'], cfg);
+});
+var cfg = { aoss: { buckets: ['demo-bucket/my project/'] } };
+out.edited = collectForm({ 'aoss.buckets': 'demo-bucket/my project/, demo-bucket/x  y，demo-archive' }, ['aoss.buckets'], cfg);
+out.spaces = validateField(F, 'demo-bucket other-bucket');
+out.newlines = validateField(F, 'demo-bucket\\ndemo-archive/runs');
+process.stdout.write(JSON.stringify(out));
+""")
+        for i in range(3):
+            self.assertTrue(r["same%d" % i], i)
+            self.assertEqual((r["save%d" % i]["changed"], r["save%d" % i]["patch"]), (0, {}), i)
+        self.assertEqual(r["edited"]["patch"], {"aoss": {"buckets": ["demo-bucket/my project/", "demo-bucket/x  y/",
+                                                                     "demo-archive"]}})
+        self.assertIn("多个桶请用逗号分开", r["spaces"]["error"])
+        self.assertEqual(r["newlines"]["value"], ["demo-bucket", "demo-archive/runs/"])
+
+    def test_shell_quote(self):
+        app = read("app.js")
+        r = subprocess.run(["node"], input=(js_function(app, "shellQuote") + """
+process.stdout.write(JSON.stringify([shellQuote('/Users/me/Library/Application Support/SCPanel/aoss_credentials'),
+                                     shellQuote("/tmp/it's")]));
+""").encode("utf-8"), capture_output=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout.decode("utf-8")),
+                         ["'/Users/me/Library/Application Support/SCPanel/aoss_credentials'", "'/tmp/it'\\''s'"])
 
 
 if __name__ == "__main__":

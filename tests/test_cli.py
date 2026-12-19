@@ -41,13 +41,15 @@ class ArgTests(unittest.TestCase):
         self.assertEqual((a.cmd, a.demo), ("snapshot", True))
         self.assertEqual(cli.parse_args(["top", "--demo"]).cmd, "top")
         self.assertEqual(cli.parse_args(["doctor", "--data-dir", "/tmp/x"]).data_dir, "/tmp/x")
+        a = cli.parse_args(["aoss-key", "--data-dir", "/tmp/x", "--profile", "work"])
+        self.assertEqual((a.cmd, a.data_dir, a.profile, a.file), ("aoss-key", "/tmp/x", "work", None))
 
     def test_version(self):
         buf = io.StringIO()
         with redirect_stdout(buf):
             self.assertEqual(cli.main(["version"]), 0)
         self.assertEqual(buf.getvalue().strip(), "scpanel %s" % __version__)
-        self.assertEqual(__version__, "0.3.0")
+        self.assertEqual(__version__, "0.4.0")
 
     def test_app_command(self):
         a = cli.parse_args(["app"])
@@ -120,6 +122,21 @@ class RenderTests(unittest.TestCase):
         self.assertIn("本平台暂不支持显卡采样", cli.render_text(snap, 140, now=NOW))
         snap["config"]["user_name"] = ""
         self.assertNotIn("节点    在跑", cli.render_text(snap, 140, now=NOW))
+
+    def test_aoss_lines(self):
+        snap = self.demo_snapshot()
+        self.assertTrue(snap["aoss"]["enabled"])
+        snap["aoss"]["buckets"][0]["scan"] = {"total_bytes": 3 * 1024 ** 4, "objects": 12345, "truncated": True,
+                                              "finished_at": NOW - 120}
+        snap["aoss"]["buckets"][1]["error"] = {"kind": "denied", "label": "被拒绝"}
+        lines = [line for line in cli.render_text(snap, 140, now=NOW).splitlines()
+                 if line.startswith("AOSS") or line.startswith("        demo-")]
+        self.assertEqual(lines[0], "AOSS    demo-bucket  至少 3 TB / 12,345 个对象（2 分钟前）")
+        self.assertIn("✗ 被拒绝", lines[1])
+        snap["aoss"]["enabled"] = False
+        self.assertNotIn("AOSS", cli.render_text(snap, 140, now=NOW))
+        self.assertEqual(cli._bytes(1536), "1.5 KB")
+        self.assertEqual(cli._bytes(0), "0 B")
 
     def test_mig_jobs_and_cluster_job_counts(self):
         snap = self.demo_snapshot()
@@ -335,6 +352,152 @@ def _env(home):
     return env
 
 
+AKID = "AKIDEXAMPLE"
+SECRET = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"
+
+
+class AossKeyTests(unittest.TestCase):
+    """``aoss-key`` asks with getpass (no echo), writes a 0600 file and prints only its path."""
+
+    def run_cli(self, argv, answers):
+        out, err = io.StringIO(), io.StringIO()
+        side = answers if isinstance(answers, BaseException) or callable(answers) else list(answers)
+        with mock.patch("getpass.getpass", side_effect=side) as gp, \
+                mock.patch("builtins.input", side_effect=AssertionError("input() echoes")), \
+                redirect_stdout(out), redirect_stderr(err):
+            code = cli.main(argv)
+        return code, out.getvalue(), err.getvalue(), gp
+
+    def test_writes_a_private_file_without_echo(self):
+        from scpanel import aoss
+        with tempfile.TemporaryDirectory() as d:
+            code, out, err, gp = self.run_cli(["aoss-key", "--data-dir", d], [" %s " % AKID, SECRET])
+            self.assertEqual(code, 0, err)
+            path = os.path.join(d, "aoss_credentials")
+            self.assertIn(path, out)
+            self.assertEqual(gp.call_count, 2)
+            for text in (out, err):
+                self.assertNotIn(AKID, text)
+                self.assertNotIn(SECRET, text)
+            creds = aoss.load_credentials(path)
+            self.assertEqual((creds.key_id, creds.secret), (AKID, SECRET))
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(os.stat(d).st_mode), 0o700)
+            self.assertIn("设置 → AOSS 对象存储", out)  # AOSS is still off in this data directory
+            self.assertFalse(os.path.exists(os.path.join(d, "config.json")))  # nothing else written
+            # A second profile keeps the first; a profile other than the configured one is pointed out.
+            code, out, _, _ = self.run_cli(["aoss-key", "--data-dir", d, "--profile", "work"], ["AKIDWORK", "s2"])
+            self.assertEqual(code, 0)
+            self.assertIn("profile 名”是 default", out)
+            self.assertEqual(aoss.load_credentials(path).secret, SECRET)
+            self.assertEqual(aoss.load_credentials(path, "work").secret, "s2")
+
+    def test_uses_the_configured_file_and_profile(self):
+        from scpanel import aoss
+        with tempfile.TemporaryDirectory() as d:
+            target = os.path.join(d, "keys", "aoss.ini")
+            os.makedirs(os.path.dirname(target))
+            with open(os.path.join(d, "config.json"), "w", encoding="utf-8") as f:
+                json.dump({"aoss": {"enabled": True, "buckets": ["demo-bucket"], "credentials_file": target,
+                                    "profile": "lab"}}, f)
+            code, out, err, _ = self.run_cli(["aoss-key", "--data-dir", d], [AKID, SECRET])
+            self.assertEqual(code, 0, err)
+            self.assertEqual(aoss.load_credentials(target, "lab").key_id, AKID)
+            self.assertIn("10 秒内", out)
+
+    def test_refusals_write_nothing(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "aoss_credentials")
+            for answers in (["", ""], [AKID, ""], ["has space", SECRET], [AKID, "中文"]):
+                code, out, err, _ = self.run_cli(["aoss-key", "--data-dir", d], answers)
+                self.assertEqual(code, 1, answers)
+                self.assertIn("什么都没有写", err)
+                self.assertFalse(os.path.exists(path))
+                self.assertNotIn(SECRET, out + err)
+            code, _, err, _ = self.run_cli(["aoss-key", "--data-dir", d], KeyboardInterrupt())
+            self.assertEqual(code, 1)
+            self.assertIn("已取消", err)
+            code, _, err, _ = self.run_cli(["aoss-key", "--data-dir", d, "--profile", "bad/name"], [])
+            self.assertEqual(code, 2)
+            code, _, err, _ = self.run_cli(["aoss-key", "--file", os.path.join(d, "nope", "c")], [])
+            self.assertEqual(code, 1)
+            self.assertIn("不存在", err)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("not an ini file\n")
+            code, _, err, gp = self.run_cli(["aoss-key", "--data-dir", d], [AKID, SECRET])
+            self.assertEqual(code, 1)
+            self.assertEqual(gp.call_count, 0)  # refused before asking
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "not an ini file\n")
+
+    def test_refuses_when_input_would_show(self):
+        import getpass
+        import warnings
+
+        def echoing(prompt):
+            # What getpass does where it cannot turn echo off (an IDE console, redirected stdin).
+            warnings.warn("Can not control echo on the terminal.", getpass.GetPassWarning, stacklevel=2)
+            return AKID
+        with tempfile.TemporaryDirectory() as d:
+            code, out, err, gp = self.run_cli(["aoss-key", "--data-dir", d], echoing)
+            self.assertEqual(code, 1)
+            self.assertIn("无法隐藏输入", err)
+            self.assertIn("什么都没有写", err)
+            self.assertEqual(gp.call_count, 1)
+            self.assertFalse(os.path.exists(os.path.join(d, "aoss_credentials")))
+            self.assertNotIn(AKID, out + err)
+
+    @unittest.skipUnless(os.name == "posix", "a session without a controlling terminal")
+    def test_refuses_without_a_terminal(self):
+        with tempfile.TemporaryDirectory() as d:
+            proc = subprocess.run([sys.executable, "-m", "scpanel", "aoss-key", "--data-dir", d], cwd=ROOT,
+                                  env=_env(d), input=("%s\n%s\n" % (AKID, SECRET)).encode("ascii"),
+                                  capture_output=True, timeout=60, start_new_session=True)
+            out, err = proc.stdout.decode("utf-8"), proc.stderr.decode("utf-8")
+            self.assertEqual(proc.returncode, 1, err)
+            self.assertIn("无法隐藏输入", err)
+            self.assertFalse(os.path.exists(os.path.join(d, "aoss_credentials")))
+            self.assertNotIn(SECRET, out + err)
+
+    def test_points_out_a_file_the_panel_does_not_read(self):
+        from scpanel import aoss
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "config.json"), "w", encoding="utf-8") as f:
+                json.dump({"aoss": {"enabled": True, "buckets": ["demo-bucket"]}}, f)
+            other = os.path.join(d, "keys.ini")
+            code, out, err, _ = self.run_cli(["aoss-key", "--data-dir", d, "--file", other], [AKID, SECRET])
+            self.assertEqual(code, 0, err)
+            self.assertEqual(aoss.load_credentials(other).key_id, AKID)
+            self.assertIn("面板读取的凭据文件是 %s" % os.path.join(d, "aoss_credentials"), out)
+            self.assertIn("“AOSS 凭据文件”改成 %s" % other, out)
+            self.assertNotIn("10 秒内", out)
+            # The panel's own file, named with --file: the same file, so the panel picks it up.
+            code, out, _, _ = self.run_cli(["aoss-key", "--data-dir", d, "--file", os.path.join(d, "aoss_credentials")],
+                                           [AKID, SECRET])
+            self.assertEqual(code, 0)
+            self.assertNotIn("面板读取的凭据文件是", out)
+            self.assertIn("10 秒内", out)
+            self.assertIn("立即扫描", out)
+
+    def test_keeps_comments_and_refuses_large_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "aoss_credentials")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("# my notes\n[work]\naws_access_key_id = W\naws_secret_access_key = w\n")
+            code, out, err, _ = self.run_cli(["aoss-key", "--data-dir", d], [AKID, SECRET])
+            self.assertEqual(code, 0, err)
+            with open(path, encoding="utf-8") as f:
+                self.assertTrue(f.read().startswith("# my notes\n[work]\n"))
+            from scpanel import aoss
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("[default]\n" + "#" * (aoss.MAX_CREDENTIALS_FILE + 1))
+            code, _, err, gp = self.run_cli(["aoss-key", "--data-dir", d], [AKID, SECRET])
+            self.assertEqual(code, 1)
+            self.assertEqual(gp.call_count, 0)
+            self.assertIn("超过 1024 KB", err)
+
+
 class ProcessTests(unittest.TestCase):
     def test_snapshot_json_demo(self):
         with tempfile.TemporaryDirectory() as home:
@@ -351,6 +514,9 @@ class ProcessTests(unittest.TestCase):
             else:
                 self.assertEqual(snap["gpu"]["reason"], "unsupported")
             self.assertTrue(os.path.exists(os.path.join(home, "demo", "panel.log")))
+            states = {b["spec"]: b["state"] for b in snap["aoss"]["buckets"]}
+            self.assertEqual(states, {"demo-bucket": "ok", "demo-archive": "ok", "demo-locked": "error"})
+            self.assertTrue(snap["aoss"]["buckets"][1]["scan"]["truncated"])
 
     def test_serve_announce(self):
         with tempfile.TemporaryDirectory() as home:

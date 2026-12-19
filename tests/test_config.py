@@ -445,5 +445,104 @@ class GpuSettingsTests(unittest.TestCase):
         self.assertNotIn("x", cfg["gpu"])
 
 
+class AossSettingsTests(unittest.TestCase):
+    def test_defaults_are_off(self):
+        a = config.DEFAULTS["aoss"]
+        self.assertFalse(a["enabled"])
+        self.assertEqual(a["buckets"], [])
+        self.assertEqual(a["endpoint"], "https://aoss.cn-sh-01b.sensecoreapi-oss.cn")
+        self.assertEqual((a["region"], a["profile"], a["credentials_file"]), ("cn-sh-01b", "default", ""))
+        self.assertEqual((a["poll_seconds"], a["max_pages"], a["path_style"]), (1800, 20, False))
+
+    def test_patch_normalizes(self):
+        cfg = config.apply_patch(config.DEFAULTS, {"aoss": {
+            "enabled": True, "buckets": "demo-bucket, demo-bucket/proj//run1，other.bucket\n demo-bucket",
+            "endpoint": "https://AOSS-Internal.cn-sh-01b.sensecoreapi-oss.cn/", "poll_seconds": "600",
+            "max_pages": 5, "region": " cn-sh-01b ", "profile": "work", "credentials_file": " ~/k/aoss "}})
+        a = cfg["aoss"]
+        self.assertEqual(a["buckets"], ["demo-bucket", "demo-bucket/proj/run1/", "other.bucket"])
+        self.assertEqual(a["endpoint"], "https://aoss-internal.cn-sh-01b.sensecoreapi-oss.cn")
+        self.assertEqual((a["poll_seconds"], a["max_pages"], a["region"]), (600, 5, "cn-sh-01b"))
+        self.assertEqual(a["credentials_file"], "~/k/aoss")
+        self.assertFalse(a["path_style"])  # untouched keys stay
+        self.assertEqual(config.DEFAULTS["aoss"]["buckets"], [])
+
+    def test_folders_may_have_spaces(self):
+        # Only commas and line breaks separate items: a space belongs to the folder name.
+        cfg = config.apply_patch(config.DEFAULTS, {"aoss": {"buckets": ["demo-bucket/my project/", " demo-bucket/中文 资料 "]}})
+        self.assertEqual(cfg["aoss"]["buckets"], ["demo-bucket/my project/", "demo-bucket/中文 资料/"])
+        cfg = config.apply_patch(config.DEFAULTS, {"aoss": {"buckets": "demo-bucket/my project/, demo-bucket/中文 资料/"}})
+        self.assertEqual(cfg["aoss"]["buckets"], ["demo-bucket/my project/", "demo-bucket/中文 资料/"])
+        with self.assertRaises(config.ConfigError) as ctx:
+            config.apply_patch(config.DEFAULTS, {"aoss": {"buckets": "demo-bucket other-bucket"}})
+        self.assertIn("多个桶请用逗号分开", str(ctx.exception))
+        with self.assertRaises(config.ConfigError) as ctx:
+            config.apply_patch(config.DEFAULTS, {"aoss": {"buckets": ["Demo"]}})
+        self.assertNotIn("逗号", str(ctx.exception))
+
+    def test_rejects(self):
+        for bad, text in (
+                ({"poll_seconds": 299}, "AOSS 扫描间隔"), ({"poll_seconds": 86401}, "AOSS 扫描间隔"),
+                ({"max_pages": 0}, "AOSS 每次最多页数"), ({"max_pages": 1001}, "AOSS 每次最多页数"),
+                ({"endpoint": "http://aoss.cn-sh-01b.sensecoreapi-oss.cn"}, "AOSS 地址"),
+                ({"endpoint": "https://aoss.cn-sh-01b.sensecoreapi-oss.cn/path"}, "AOSS 地址"),
+                ({"endpoint": "https://user@host.example"}, "AOSS 地址"), ({"endpoint": ""}, "AOSS 地址"),
+                ({"endpoint": "https://host.example:0"}, "AOSS 地址"),
+                ({"buckets": ["Demo"]}, "AOSS 存储桶"), ({"buckets": ["ab"]}, "AOSS 存储桶"),
+                ({"buckets": ["a..b"]}, "AOSS 存储桶"), ({"buckets": ["demo-bucket/../x"]}, "AOSS 存储桶"),
+                ({"buckets": ["demo-bucket/a\nb"]}, "AOSS 存储桶"),
+                ({"buckets": ["bucket-%d" % i for i in range(9)]}, "最多 8 个"), ({"buckets": 3}, "AOSS 存储桶"),
+                ({"region": "CN"}, "AOSS 区域"), ({"region": ""}, "AOSS 区域"),
+                ({"profile": "-x"}, "AOSS profile 名"), ({"credentials_file": "a\x00b"}, "AOSS 凭据文件"),
+                ({"enabled": "maybe"}, "aoss.enabled"), ({"secret": "x"}, "未知的 AOSS 设置")):
+            with self.assertRaises(config.ConfigError) as ctx:
+                config.apply_patch(config.DEFAULTS, {"aoss": bad})
+            self.assertIn(text, str(ctx.exception), bad)
+        with self.assertRaises(config.ConfigError):
+            config.apply_patch(config.DEFAULTS, {"aoss": "on"})
+
+    def test_api_may_only_point_at_sensecore_hosts(self):
+        other = {"aoss": {"endpoint": "https://s3.example.com"}}
+        with self.assertRaises(config.ConfigError) as ctx:
+            config.apply_patch(config.DEFAULTS, other, from_api=True)
+        self.assertIn("config.json", str(ctx.exception))
+        self.assertTrue(str(ctx.exception).startswith("AOSS 地址"))
+        cfg = config.apply_patch(config.DEFAULTS, other)  # a hand edit is not limited
+        self.assertEqual(cfg["aoss"]["endpoint"], "https://s3.example.com")
+        # An unchanged value is not checked again; sensecore hosts pass.
+        config.apply_patch(cfg, {"aoss": {"endpoint": "https://s3.example.com", "max_pages": 3}}, from_api=True)
+        config.apply_patch(config.DEFAULTS, {"aoss": {"endpoint": "https://aoss-internal.cn-sh-01b.sensecoreapi-oss.cn"}},
+                           from_api=True)
+        with self.assertRaises(config.ConfigError):
+            config.apply_patch(config.DEFAULTS, {"aoss": {"endpoint": "https://sensecoreapi-oss.cn.example.com"}},
+                               from_api=True)
+        with self.assertRaises(config.ConfigError) as ctx:
+            config.apply_patch(config.DEFAULTS, {"aoss": {"credentials_file": "keys/aoss"}}, from_api=True)
+        self.assertIn("绝对路径", str(ctx.exception))
+        config.apply_patch(config.DEFAULTS, {"aoss": {"credentials_file": os.path.abspath("aoss_keys")}}, from_api=True)
+
+    def test_bad_file_values_fall_back_one_by_one(self):
+        cfg = config.from_file_data({"aoss": {"enabled": True, "max_pages": 0, "buckets": ["UPPER"],
+                                              "endpoint": "https://s3.example.com"}})
+        self.assertTrue(cfg["aoss"]["enabled"])
+        self.assertEqual(cfg["aoss"]["max_pages"], 20)
+        self.assertEqual(cfg["aoss"]["buckets"], [])
+        self.assertEqual(cfg["aoss"]["endpoint"], "https://s3.example.com")
+
+    def test_demo_buckets(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "config.json")
+            cfg = ConfigStore(path, demo=True).get()
+            self.assertTrue(cfg["aoss"]["enabled"])
+            self.assertEqual(cfg["aoss"]["buckets"], config.DEMO_AOSS["buckets"])
+            # A demo copy from before AOSS existed gets them as well; a later choice is kept.
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"workspace": "demo-ws", "user_name": "L900000001"}, f)
+            self.assertTrue(ConfigStore(path, demo=True).get()["aoss"]["enabled"])
+            ConfigStore(path, demo=True).update({"aoss": {"enabled": False}})
+            self.assertFalse(ConfigStore(path, demo=True).get()["aoss"]["enabled"])
+            self.assertFalse(ConfigStore(os.path.join(d, "real.json")).get()["aoss"]["enabled"])
+
+
 if __name__ == "__main__":
     unittest.main()

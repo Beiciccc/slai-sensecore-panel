@@ -8,6 +8,7 @@ import os
 import re
 import stat
 import threading
+from urllib.parse import urlsplit
 
 log = logging.getLogger("scpanel.config")
 
@@ -51,6 +52,19 @@ DEFAULTS = {
         "timeout_seconds": 45,
         "max_nodes": 64,
     },
+    # AOSS object storage (S3 compatible): bucket usage from ListObjectsV2, signed with an
+    # AccessKey read from a credentials file (see aoss.py). Off until the user turns it on.
+    "aoss": {
+        "enabled": False,
+        "endpoint": "https://aoss.cn-sh-01b.sensecoreapi-oss.cn",
+        "region": "cn-sh-01b",
+        "buckets": [],
+        "path_style": False,
+        "credentials_file": "",
+        "profile": "default",
+        "poll_seconds": 1800,
+        "max_pages": 20,
+    },
     "port": 8765,
     # Display preferences of the web page (theme, chart ranges, ...). A flat object
     # written by the front end; the backend only validates its shape.
@@ -62,6 +76,9 @@ DEMO_DEFAULTS = {
     "workspace": "demo-ws",
     "user_name": "L900000001",
 }
+# Demo buckets: one listed in full, one larger than the default page cap and one that
+# refuses the listing, so every state of the storage page has something to show.
+DEMO_AOSS = {"enabled": True, "buckets": ["demo-bucket", "demo-archive", "demo-locked"]}
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9._/-]*$")
 _UUID_RE = re.compile(r"^[0-9A-Fa-f-]*$")
@@ -96,8 +113,25 @@ _GPU_INT_RANGES = {
     "max_nodes": (1, 1000),
 }
 _GPU_BOOLS = ("enabled",)
+_AOSS_INT_RANGES = {
+    "poll_seconds": (300, 86400),
+    "max_pages": (1, 1000),
+}
+_AOSS_BOOLS = ("enabled", "path_style")
+AOSS_MAX_BUCKETS = 8
+# The settings page may only point AOSS at hosts in this domain (see check_trusted_endpoint).
+AOSS_TRUSTED_DOMAIN = "sensecoreapi-oss.cn"
+_LABEL_RE = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+_ENDPOINT_RE = re.compile(r"https://(%s(?:\.%s)+)(?::(\d{1,5}))?/?" % (_LABEL_RE, _LABEL_RE), re.I)
+# S3 bucket names: 3 to 63 lower-case letters, digits, dots and hyphens.
+_BUCKET_RE = re.compile(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]")
+_REGION_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
+_AOSS_PROFILE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+# Items of a list given as one string: commas (also full-width ones) or line breaks, never
+# spaces, which a folder name may contain.
+_LIST_SPLIT_RE = re.compile(r"[,，\r\n]+")
 # Nested objects whose keys are merged into the current values on update.
-_NESTED = ("notify", "gpu")
+_NESTED = ("notify", "gpu", "aoss")
 
 _LABELS = {
     "poll_seconds": "任务轮询间隔",
@@ -116,6 +150,8 @@ _LABELS = {
     "concurrency": "显卡采样并发数",
     "timeout_seconds": "显卡采样单次超时",
     "max_nodes": "每轮最多采样节点数",
+    "aoss.poll_seconds": "AOSS 扫描间隔",
+    "aoss.max_pages": "AOSS 每次最多页数",
 }
 
 
@@ -182,6 +218,106 @@ def _validate_ui(value):
     return out
 
 
+def _printable(text, limit=64):
+    """``text`` for an error message, or a placeholder when it has control characters."""
+    return text[:limit] if not _CONTROL_RE.search(text) else "（含控制字符）"
+
+
+def normalize_bucket_spec(text):
+    """``bucket`` or ``bucket/folder/...`` in its normal form; raises ConfigError.
+
+    A folder is a key prefix ending in ``/``: the scan then lists only that folder and
+    sums its sizes per subfolder."""
+    if not isinstance(text, str):
+        raise ConfigError("AOSS 存储桶必须是字符串")
+    bucket, _, prefix = text.strip().partition("/")
+    if (not _BUCKET_RE.fullmatch(bucket) or ".." in bucket or ".-" in bucket or "-." in bucket):
+        raise ConfigError("AOSS 存储桶“%s”不是合法的桶名：3 到 63 个小写字母、数字、点或短横线，"
+                          "以字母或数字开头和结尾%s" % (_printable(bucket),
+                                                    "；多个桶请用逗号分开" if re.search(r"\s", bucket) else ""))
+    if len(prefix) > 512 or _CONTROL_RE.search(prefix) or "\\" in prefix:
+        raise ConfigError("AOSS 存储桶“%s”后面的文件夹太长或含有不能用的字符" % bucket)
+    parts = [p for p in prefix.split("/") if p]
+    if any(p in (".", "..") for p in parts):
+        raise ConfigError("AOSS 存储桶“%s”后面的文件夹不能含有 . 或 .. 这样的路径段" % bucket)
+    return bucket + ("/" + "/".join(parts) + "/" if parts else "")
+
+
+def _validate_buckets(value):
+    if value is None:
+        value = []
+    if isinstance(value, str):
+        value = [v.strip() for v in _LIST_SPLIT_RE.split(value) if v.strip()]
+    if not isinstance(value, list):
+        raise ConfigError("AOSS 存储桶必须是列表")
+    out = []
+    for item in value:
+        spec = normalize_bucket_spec(item)
+        if spec not in out:
+            out.append(spec)
+    if len(out) > AOSS_MAX_BUCKETS:
+        raise ConfigError("AOSS 存储桶最多 %d 个" % AOSS_MAX_BUCKETS)
+    return out
+
+
+def normalize_endpoint(value):
+    """``https://host[:port]`` without a trailing slash; raises ConfigError."""
+    if not isinstance(value, str):
+        raise ConfigError("AOSS 地址必须是字符串")
+    m = _ENDPOINT_RE.fullmatch(value.strip())
+    if not m or len(m.group(1)) > 253 or (m.group(2) and not 0 < int(m.group(2)) <= 65535):
+        raise ConfigError("AOSS 地址必须是 https:// 开头、不带路径的地址，"
+                          "例如 https://aoss.cn-sh-01b.sensecoreapi-oss.cn")
+    return "https://" + m.group(1).lower() + (":" + m.group(2) if m.group(2) else "")
+
+
+def check_trusted_endpoint(url):
+    """Raise ConfigError unless ``url`` is a host in AOSS_TRUSTED_DOMAIN.
+
+    Applied when the endpoint is changed through the HTTP API: requests are signed with
+    the user's AccessKey, so a leaked API token must not send them to another server.
+    Editing config.json by hand is not limited."""
+    host = urlsplit(url).hostname or ""
+    if host != AOSS_TRUSTED_DOMAIN and not host.endswith("." + AOSS_TRUSTED_DOMAIN):
+        raise ConfigError("AOSS 地址在设置页只能是 %s 下的地址（例如 https://aoss.cn-sh-01b.%s）。"
+                          "确实要用别的地址时，请先退出面板，再直接编辑数据目录里的 config.json，然后重新打开。"
+                          % (AOSS_TRUSTED_DOMAIN, AOSS_TRUSTED_DOMAIN))
+
+
+def _validate_aoss(value):
+    if not isinstance(value, dict):
+        raise ConfigError("aoss 必须是对象")
+    out = {}
+    for k, v in value.items():
+        if k in _AOSS_BOOLS:
+            out[k] = _as_bool("aoss." + k, v)
+        elif k in _AOSS_INT_RANGES:
+            lo, hi = _AOSS_INT_RANGES[k]
+            out[k] = _as_int("aoss." + k, v, lo, hi)
+        elif k == "endpoint":
+            out[k] = normalize_endpoint(v)
+        elif k == "buckets":
+            out[k] = _validate_buckets(v)
+        elif k == "region":
+            v = v.strip() if isinstance(v, str) else v
+            if not isinstance(v, str) or not _REGION_RE.fullmatch(v):
+                raise ConfigError("AOSS 区域只能包含小写字母、数字和短横线，例如 cn-sh-01b")
+            out[k] = v
+        elif k == "profile":
+            v = v.strip() if isinstance(v, str) else v
+            if not isinstance(v, str) or not _AOSS_PROFILE_RE.fullmatch(v):
+                raise ConfigError("AOSS profile 名只能包含字母、数字和 . _ -（不能以符号开头），默认 default")
+            out[k] = v
+        elif k == "credentials_file":
+            v = "" if v is None else v
+            if not isinstance(v, str) or len(v.strip()) > 1024 or _CONTROL_RE.search(v):
+                raise ConfigError("AOSS 凭据文件必须是不超过 1024 个字符、不含控制字符的路径")
+            out[k] = v.strip()
+        else:
+            raise ConfigError("未知的 AOSS 设置：%s" % k)
+    return out
+
+
 def validate_value(key, value):
     """Validate one top-level key, returning the normalized value."""
     if key in _INT_RANGES:
@@ -228,6 +364,8 @@ def validate_value(key, value):
             else:
                 raise ConfigError("未知的显卡采样设置：%s" % k)
         return out
+    if key == "aoss":
+        return _validate_aoss(value)
     raise ConfigError("未知的设置项：%s" % key)
 
 
@@ -341,7 +479,8 @@ def apply_patch(current, patch, from_api=False):
     """Return a new config with ``patch`` applied; raise ConfigError on bad input.
 
     ``from_api`` marks a change requested over HTTP: a new non-empty sco_path must then
-    pass :func:`check_trusted_sco`.
+    pass :func:`check_trusted_sco`, a new AOSS endpoint :func:`check_trusted_endpoint`, and
+    a new AOSS credentials file must be an absolute path.
     """
     if not isinstance(patch, dict):
         raise ConfigError("请求体必须是 JSON 对象")
@@ -350,6 +489,13 @@ def apply_patch(current, patch, from_api=False):
         checked = validate_value(key, value)
         if key == "sco_path" and from_api and checked and checked != current.get("sco_path"):
             check_trusted_sco(checked)
+        if key == "aoss" and from_api:
+            old = current.get("aoss") or {}
+            if "endpoint" in checked and checked["endpoint"] != old.get("endpoint"):
+                check_trusted_endpoint(checked["endpoint"])
+            cred = checked.get("credentials_file")
+            if cred and cred != old.get("credentials_file") and not os.path.isabs(os.path.expanduser(cred)):
+                raise ConfigError("AOSS 凭据文件必须是绝对路径，或者留空（用数据目录里的 aoss_credentials）")
         if key in _NESTED:
             new[key].update(checked)
         else:
@@ -433,8 +579,12 @@ class ConfigStore:
 
     def _from_data(self, data):
         cfg = from_file_data(data)
-        if self.demo and not cfg["workspace"]:
-            cfg.update(DEMO_DEFAULTS)
+        if self.demo:
+            if not cfg["workspace"]:
+                cfg.update(DEMO_DEFAULTS)
+            if not isinstance(data, dict) or "aoss" not in data:
+                # Also demo copies made before AOSS existed get the demo buckets.
+                cfg["aoss"].update(copy.deepcopy(DEMO_AOSS))
         return cfg
 
     def _file_sig(self):

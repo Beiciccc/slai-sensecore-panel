@@ -11,7 +11,7 @@ import threading
 
 from .model import ACTIVE_PHASES, end_time, job_key
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 # One row per run: a job name can be reused once the earlier job is deleted, so rows are
 # keyed by name and uid (see model.job_key).
@@ -45,6 +45,11 @@ CREATE INDEX IF NOT EXISTS gpu_history_t ON gpu_history(t);
 CREATE TABLE IF NOT EXISTS gpu_nodes (t REAL NOT NULL, node TEXT NOT NULL, data TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS gpu_nodes_t ON gpu_nodes(t);
 CREATE INDEX IF NOT EXISTS gpu_nodes_node ON gpu_nodes(node, t);
+CREATE TABLE IF NOT EXISTS aoss_samples (
+    t REAL NOT NULL, bucket TEXT NOT NULL, bytes INTEGER, objects INTEGER,
+    truncated INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS aoss_samples_bucket ON aoss_samples(bucket, t);
 """
 
 _UPSERT = """
@@ -79,7 +84,8 @@ class Store:
     def _migrate(self):
         """Version 1 keyed jobs by name only: drop that cache and let the collector refill it.
 
-        Version 3 only added the GPU tables, which the schema script creates."""
+        Version 3 only added the GPU tables and version 4 the AOSS samples; the schema script
+        creates them."""
         version = self._db.execute("PRAGMA user_version").fetchone()[0]
         if version >= SCHEMA_VERSION:
             return
@@ -208,6 +214,25 @@ class Store:
             self._db.execute("DELETE FROM afs_samples")
             self._db.commit()
 
+    # -------------------------------------------------------------- aoss
+
+    def add_aoss_sample(self, t, bucket, total_bytes, objects, truncated):
+        """Totals of one good scan of a bucket (``bucket`` is the configured bucket spec)."""
+        with self._lock:
+            self._db.execute("INSERT INTO aoss_samples (t, bucket, bytes, objects, truncated) VALUES (?,?,?,?,?)",
+                             (t, bucket, total_bytes, objects, 1 if truncated else 0))
+            self._db.commit()
+
+    def aoss_samples_since(self, since, bucket=None):
+        """``[{"t", "bucket", "bytes", "objects", "truncated"}]`` in time order."""
+        sql = "SELECT t, bucket, bytes, objects, truncated FROM aoss_samples WHERE t >= ?"
+        args = [since]
+        if bucket is not None:
+            sql += " AND bucket = ?"
+            args.append(bucket)
+        return [{"t": r["t"], "bucket": r["bucket"], "bytes": r["bytes"], "objects": r["objects"],
+                 "truncated": bool(r["truncated"])} for r in self._rows(sql + " ORDER BY t", args)]
+
     # ---------------------------------------------------------------- kv
 
     def kv_get(self, key, default=None):
@@ -266,6 +291,7 @@ class Store:
             self._db.execute("DELETE FROM events WHERE t < ?", (cutoff,))
             self._db.execute("DELETE FROM afs_samples WHERE t < ?", (cutoff,))
             self._db.execute("DELETE FROM gpu_history WHERE t < ?", (cutoff,))
+            self._db.execute("DELETE FROM aoss_samples WHERE t < ?", (cutoff,))
             self._db.execute("DELETE FROM gpu_nodes WHERE t < ?",
                              (cutoff if detail_cutoff is None else max(cutoff, detail_cutoff),))
             self._db.commit()

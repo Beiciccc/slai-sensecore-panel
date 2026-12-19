@@ -676,6 +676,46 @@ class ServerTests(unittest.TestCase):
         self.assertIn("秒后再试", body["error"])
         self.assertEqual(resp.getheader("Retry-After"), str(body["retry_after"]))
 
+    def test_aoss_snapshot_history_and_scan_button(self):
+        from scpanel import demo
+        snap = self.get_json("/api/snapshot")
+        a = snap["aoss"]
+        self.assertTrue(a["enabled"])
+        self.assertEqual([b["spec"] for b in a["buckets"]], ["demo-bucket", "demo-archive", "demo-locked"])
+        self.assertTrue(a["credentials"]["demo"])
+        hist = self.get_json("/api/aoss/history?hours=168")
+        self.assertEqual(hist["hours"], 168)
+        self.assertEqual(set(hist["buckets"]), {"demo-bucket", "demo-archive", "demo-locked"})
+        resp, _ = self.request("POST", "/api/aoss/scan")
+        self.assertEqual(resp.status, 403)
+        resp, data = self.request("POST", "/api/aoss/scan", token=True, body={})
+        self.assertEqual(resp.status, 200, data)
+        self.assertTrue(json.loads(data)["started"])
+        resp, data = self.request("POST", "/api/aoss/scan", token=True, body={})
+        self.assertEqual(resp.status, 429)
+        body = json.loads(data)
+        self.assertEqual(body["reason"], "rate_limited")
+        self.assertEqual(resp.getheader("Retry-After"), str(body["retry_after"]))
+        # A scan (the demo answers at once) fills in the buckets; no key text reaches the page.
+        self.collector.aoss.run_scan()
+        self.collector.rebuild_snapshot()
+        snap = self.get_json("/api/snapshot")
+        states = {b["spec"]: b["state"] for b in snap["aoss"]["buckets"]}
+        self.assertEqual(states["demo-bucket"], "ok")
+        self.assertEqual(states["demo-locked"], "error")
+        blob = json.dumps(snap) + json.dumps(self.get_json("/api/config"))
+        self.assertNotIn(demo.AOSS_SECRET, blob)
+        self.assertNotIn(demo.AOSS_KEY_ID, blob)
+        names = [c["name"] for c in self.get_json("/api/doctor")["checks"]]
+        self.assertIn("AOSS 存储桶 demo-locked", names)
+
+    def test_aoss_endpoint_is_limited_through_the_api(self):
+        resp, data = self.request("POST", "/api/config", token=True,
+                                  body={"aoss": {"endpoint": "https://s3.example.com"}})
+        self.assertEqual(resp.status, 400)
+        self.assertTrue(json.loads(data)["error"].startswith("AOSS 地址"))
+        self.assertEqual(self.cfg.get()["aoss"]["endpoint"], "https://aoss.cn-sh-01b.sensecoreapi-oss.cn")
+
     def test_busy_port_falls_back(self):
         other = make_server(self.app, self.port)
         try:

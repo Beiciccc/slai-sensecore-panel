@@ -6,6 +6,7 @@ import os
 import threading
 import time
 
+from . import aoss as aoss_mod
 from . import config as config_mod
 from . import gpu as gpu_mod
 from . import metrics, model
@@ -61,7 +62,8 @@ def long_gap(cfg):
 
 
 class Collector:
-    def __init__(self, cfg_store, store, sco, notifier=None, demo=False, clock=time.time):
+    def __init__(self, cfg_store, store, sco, notifier=None, demo=False, clock=time.time, data_dir=None,
+                 aoss_opener=None):
         self.cfg_store = cfg_store
         self.store = store
         self.sco = sco
@@ -85,6 +87,15 @@ class Collector:
         # round never holds up the regular collection.
         self.gpu = gpu_mod.GpuSampler(cfg_store, store, sco, clock=clock, emit=self._emit,
                                       on_round=self.rebuild_snapshot)
+        # AOSS bucket usage, scanned rarely on a thread of its own (each request counts against
+        # the tenant's monthly budget). The demo answers from a synthetic world, without keys.
+        credentials = None
+        if demo:
+            from .demo import FakeAossOpener, demo_aoss_credentials
+            aoss_opener = aoss_opener or FakeAossOpener(clock=clock)
+            credentials = demo_aoss_credentials
+        self.aoss = aoss_mod.AossScanner(cfg_store, store, data_dir=data_dir, clock=clock, opener=aoss_opener,
+                                         credentials=credentials, on_scan=self.rebuild_snapshot, demo=demo)
         self._reset_state()
 
     def _reset_state(self):
@@ -119,22 +130,26 @@ class Collector:
             self._thread = threading.Thread(target=self._loop, name="collector", daemon=True)
             self._thread.start()
             self.gpu.start()
+            self.aoss.start()
 
     def stop(self):
         """Stop collecting: kill running sco calls, drop queued ones, return quickly."""
         self._stop.set()
         self._wake.set()
         self.gpu.stop(join=False)
+        self.aoss.stop(join=False)
         kill_all = getattr(self.sco, "kill_all", None)
         if kill_all is not None:
             kill_all()
         if self._thread is not None:
             self._thread.join(timeout=2)
         self.gpu.stop()
+        self.aoss.stop()
         self._pool.shutdown(wait=False, cancel_futures=True)
 
     def wake(self):
         self._wake.set()
+        self.aoss.wake()  # only looks again whether a scan is due (settings may have changed)
 
     def _loop(self):
         while not self._stop.is_set():
@@ -784,6 +799,7 @@ class Collector:
             "afs": afs,
             "node_mix": metrics.node_composition(active, me, self.gpu.models_by_job()),
             "gpu": self.gpu.status(cfg, now),
+            "aoss": self.aoss.status(cfg, now),
             "alerts": self._alerts(cfg, now, jobs, afs),
             "events": self.store.recent_events(SNAPSHOT_EVENTS),
             "collector": dict(self.stats),
@@ -792,8 +808,11 @@ class Collector:
 
 # ---------------------------------------------------------------- doctor
 
-def doctor_checks(cfg, sco, data_dir=None):
-    """Environment self-check; returns [{"name","ok","detail"[,"warn"]}]."""
+def doctor_checks(cfg, sco, data_dir=None, aoss=None):
+    """Environment self-check; returns [{"name","ok","detail"[,"warn"]}].
+
+    ``aoss`` is the collector's AossScanner; with AOSS turned on, it adds the credentials
+    and one one-key listing per bucket (one request each against the monthly budget)."""
     checks = []
 
     def add(name, ok, detail, warn=False):
@@ -880,6 +899,9 @@ def doctor_checks(cfg, sco, data_dir=None):
             add("AFS 可读", False, "%s：%s" % (e.kind, e.message), warn=True)
 
     add_gpu()
+
+    if aoss is not None:
+        checks.extend(aoss.doctor_checks(cfg))
 
     if data_dir:
         ok = os.path.isdir(data_dir) and os.access(data_dir, os.W_OK)

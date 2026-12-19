@@ -7,11 +7,18 @@ only replaces the low-level process execution; all real parsers still run.
 
 import base64
 import hashlib
+import http.client
+import io
 import json
 import math
 import random
 import re
 import time
+import urllib.error
+import urllib.parse
+from xml.sax.saxutils import escape as xml_escape
+
+from .aoss import Credentials
 
 from .metrics import history_point
 from .model import normalize_job, parse_time
@@ -65,6 +72,24 @@ MIG_MEM_MIB = 40192
 # real data-loading pause), idle (nothing loaded) or stalled (memory held, no compute).
 GPU_BEHAVIOURS = (("busy", 0.70), ("bursty", 0.12), ("idle", 0.10), ("stalled", 0.08))
 IMAGE = "registry.example.com/demo/ngc-pytorch:25.06-cu12.9-py3.12-ubuntu24.04"
+
+# AOSS demo: an obviously fake AccessKey (the demo never reads a credentials file) and two
+# buckets that grow over a cycle and are cleaned up at its end. demo-archive holds more
+# objects than the default page cap lists, and demo-locked refuses every listing, as a
+# tenant that forbids reads from the public network does.
+AOSS_KEY_ID = "DEMOAOSSKEYID000"
+AOSS_SECRET = "demo-secret-not-a-real-key"
+AOSS_CYCLE = 45 * DAY
+AOSS_LOCKED = "demo-locked"
+# bucket -> folders [(name, weight, typical MiB, file suffix)], objects at the start of a
+# cycle, objects added over a cycle
+AOSS_BUCKETS = {
+    "demo-bucket": ((("project-a/", 0.34, 180.0, ".safetensors"), ("project-b/", 0.22, 60.0, ".pt"),
+                     ("datasets/", 0.28, 24.0, ".jsonl"), ("shared/", 0.10, 8.0, ".tar"),
+                     ("中文 资料/", 0.04, 2.0, ".md")), 9000, 6000),
+    "demo-archive": ((("checkpoints/", 0.55, 900.0, ".pt"), ("logs/", 0.30, 0.4, ".log"),
+                      ("exports/", 0.15, 30.0, ".parquet")), 41000, 9000),
+}
 
 
 def _rng(*parts):
@@ -476,6 +501,151 @@ def seed_history(store, world, me, now, hours=24, step=300):
         t = now - i * HOUR
         used, quota, _ = world.afs_usage(t)
         store.add_afs_sample(t, _afs_text_bytes(used), _afs_text_bytes(quota))
+    return count
+
+
+# ------------------------------------------------------------------ AOSS
+
+def demo_aoss_credentials(cfg=None):
+    return Credentials(AOSS_KEY_ID, AOSS_SECRET)
+
+
+class DemoAoss:
+    """The objects of the demo buckets: a pure function of the bucket and the time."""
+
+    def __init__(self):
+        self._tables = {}
+
+    def _table(self, bucket):
+        tab = self._tables.get(bucket)
+        if tab is None:
+            folders, base, added = AOSS_BUCKETS[bucket]
+            rng = _rng("aoss", bucket)
+            weights = [(i, f[1]) for i, f in enumerate(folders)]
+            which, sizes, cum = [], [], [0]
+            for i in range(base + added):
+                k = -1 if i % 997 == 0 else _weighted(rng, weights)  # a few files at the top level
+                mib = 0.05 if k < 0 else folders[k][2]
+                size = max(1, int(mib * 1048576 * rng.lognormvariate(0, 0.8)))
+                which.append(k)
+                sizes.append(size)
+                cum.append(cum[-1] + size)
+            tab = self._tables[bucket] = (folders, which, sizes, cum)
+        return tab
+
+    @staticmethod
+    def count(bucket, now):
+        _, base, added = AOSS_BUCKETS[bucket]
+        frac = ((now - ANCHOR) / AOSS_CYCLE) % 1.0
+        return base + int(added * frac)
+
+    def key(self, bucket, i):
+        folders, which, _, _ = self._table(bucket)
+        k = which[i]
+        if k < 0:
+            return "manifest-%06d.json" % i
+        name, _, _, suffix = folders[k]
+        return "%srun-%04d/part-%06d%s" % (name, i // 250, i, suffix)
+
+    def size(self, bucket, i):
+        return self._table(bucket)[2][i]
+
+    def totals(self, bucket, n):
+        """Bytes of the first ``n`` objects (the ones a scan of ``n`` objects lists)."""
+        return self._table(bucket)[3][n]
+
+
+class _Reply(io.BytesIO):
+    def __init__(self, body, status=200):
+        io.BytesIO.__init__(self, body)
+        self.status = status
+        self.headers = http.client.HTTPMessage()
+
+    def getcode(self):
+        return self.status
+
+
+def _s3_error(url, status, code, message):
+    body = ('<?xml version="1.0" encoding="UTF-8"?>\n<Error><Code>%s</Code><Message>%s</Message>'
+            '<Resource>/</Resource><RequestId>DEMO0000000000</RequestId></Error>' % (code, message))
+    return urllib.error.HTTPError(url, status, message, http.client.HTTPMessage(), io.BytesIO(body.encode("utf-8")))
+
+
+class FakeAossOpener:
+    """Stands in for the HTTPS opener in demo mode: answers ListObjectsV2 from DemoAoss in the
+    XML that AOSS sends, so the real signing, parsing and paging code runs."""
+
+    def __init__(self, world=None, clock=time.time, latency=0.0):
+        self.world = world or DemoAoss()
+        self.clock = clock
+        self.latency = latency
+        self.requests = []
+
+    def open(self, req, data=None, timeout=None):
+        url = req.full_url
+        self.requests.append(url)
+        if self.latency:
+            time.sleep(self.latency)
+        parts = urllib.parse.urlsplit(url)
+        q = dict(urllib.parse.parse_qsl(parts.query, keep_blank_values=True))
+        path = parts.path.strip("/")
+        bucket = path.split("/", 1)[0] if path else (parts.hostname or "").split(".", 1)[0]
+        auth = req.get_header("Authorization") or ""
+        if not auth.startswith("AWS4-HMAC-SHA256 Credential=%s/" % AOSS_KEY_ID):
+            raise _s3_error(url, 403, "InvalidAccessKeyId", "The Access Key Id you provided does not exist.")
+        if bucket == AOSS_LOCKED:
+            raise _s3_error(url, 403, "AccessDenied", "Access Denied.")
+        if bucket not in AOSS_BUCKETS:
+            raise _s3_error(url, 404, "NoSuchBucket", "The specified bucket does not exist")
+        if q.get("list-type") != "2":
+            raise _s3_error(url, 400, "InvalidArgument", "list-type must be 2")
+        try:
+            start = int(base64.urlsafe_b64decode(q.get("continuation-token", "") + "==").decode() or 0)
+            max_keys = max(1, min(1000, int(q.get("max-keys") or 1000)))
+        except (ValueError, UnicodeDecodeError):
+            raise _s3_error(url, 400, "InvalidArgument", "bad continuation token") from None
+        prefix = q.get("prefix", "")
+        encode = q.get("encoding-type") == "url"
+        n = self.world.count(bucket, self.clock())
+        rows, i = [], start
+        while i < n and len(rows) < max_keys:
+            key = self.world.key(bucket, i)
+            if key.startswith(prefix):
+                size = self.world.size(bucket, i)
+                shown = urllib.parse.quote_plus(key, safe="/") if encode else xml_escape(key)
+                rows.append("<Contents><Key>%s</Key><LastModified>%s</LastModified><ETag>&quot;%s&quot;</ETag>"
+                            "<Size>%d</Size><StorageClass>STANDARD</StorageClass></Contents>"
+                            % (shown, _iso(ANCHOR + i * 60).replace("Z", ".000Z"), "%032x" % (i * 7919), size))
+            i += 1
+        while i < n and not self.world.key(bucket, i).startswith(prefix):
+            i += 1
+        more = i < n
+        token = base64.urlsafe_b64encode(str(i).encode()).decode().rstrip("=") if more else ""
+        body = ('<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+                '<Name>%s</Name><Prefix>%s</Prefix><KeyCount>%d</KeyCount><MaxKeys>%d</MaxKeys>%s'
+                '<IsTruncated>%s</IsTruncated>%s%s%s</ListBucketResult>'
+                % (bucket, xml_escape(prefix), len(rows), max_keys,
+                   "<EncodingType>url</EncodingType>" if encode else "", "true" if more else "false",
+                   "<ContinuationToken>%s</ContinuationToken>" % q["continuation-token"]
+                   if q.get("continuation-token") else "",
+                   "<NextContinuationToken>%s</NextContinuationToken>" % token if more else "", "".join(rows)))
+        return _Reply(body.encode("utf-8"))
+
+
+def seed_aoss_history(store, now, max_pages=20, step=1800, days=7):
+    """Give an empty demo database a week of AOSS totals, as the scanner would have saved."""
+    if store.aoss_samples_since(now - days * DAY):
+        return 0
+    world = DemoAoss()
+    count = 0
+    for i in range(int(days * DAY // step), 0, -1):
+        t = now - i * step
+        for bucket in AOSS_BUCKETS:
+            n = world.count(bucket, t)
+            listed = min(n, max_pages * 1000)
+            store.add_aoss_sample(t, bucket, world.totals(bucket, listed), listed, listed < n)
+            count += 1
     return count
 
 

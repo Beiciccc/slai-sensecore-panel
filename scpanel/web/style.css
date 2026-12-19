@@ -615,6 +615,16 @@ svg.viz text.ring-text { fill: var(--ink); font-size: 12px; font-weight: 600; }
 .meter-fill { overflow: hidden; }
 .meter-mark { position: absolute; top: -3px; bottom: -3px; width: 2px; margin-left: -1px; border-radius: 1px; background: var(--ink-2); }
 
+.section-title { font-size: 15px; font-weight: 600; margin: 18px 0 10px; }
+.tab > .section-title:first-of-type, #afs-section > .section-title { margin-top: 0; }
+.aoss-lines { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; }
+.aoss-lines .sep { margin: 0 4px; color: var(--axis); }
+.aoss-bucket .afs-grid { margin-bottom: 4px; }
+.aoss-bucket .kv { margin-top: 12px; }
+.aoss-bucket .alert { margin-bottom: 12px; }
+.alert.aoss-bound { margin: 10px 0 0; }
+.aoss-bucket .card-head .tag { margin-left: auto; }
+
 .kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 16px; margin: 0; }
 .kv dt { color: var(--ink-2); white-space: nowrap; }
 .kv dd { margin: 0; min-width: 0; word-break: break-all; }
