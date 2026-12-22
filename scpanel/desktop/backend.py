@@ -101,7 +101,10 @@ class Backend:
     def _release(self):
         """Stop and close whatever exists; leaves every reference cleared."""
         httpd, thread, collector, store = self.httpd, self._thread, self.collector, self.store
-        self.httpd = self._thread = self.collector = self.store = self.app = None
+        app, self.app = self.app, None
+        self.httpd = self._thread = self.collector = self.store = None
+        if app is not None:
+            app.close()
         if httpd is not None and thread is not None and thread.is_alive():
             # shutdown() waits for serve_forever to notice; never call it without a loop
             # running (it would block forever), and never wait without a limit.

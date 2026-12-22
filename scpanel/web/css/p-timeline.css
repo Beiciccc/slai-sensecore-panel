@@ -1,0 +1,81 @@
+/* 时间线: the lanes, and at the foot a plate of one height that is never cut. Where the window is low the lanes get thinner, then they scroll. */
+
+.p-timeline { flex: 1 0 0px; min-height: 46rem; grid-template: minmax(0, 1fr) 17rem / minmax(0, 1fr); align-content: stretch; }
+.t-main { min-height: 0; padding: 1.3rem 1.6rem 1.2rem; }
+.t-main.is-alone { grid-row: 1 / -1; }
+.t-main > .panel-head { flex-wrap: wrap; gap: 0 2rem; align-items: flex-start; margin-bottom: 0; }
+.t-main > .panel-head .panel-end { align-self: flex-start; padding-top: .1rem; }
+/* Beside the figures stands the switch: they close up earlier than in 任务, and where that is not enough the switch goes under them. */
+@container outs (max-width: 98rem) { .t-main .outs { gap: 1.8rem; } .t-main .outs .lead-cap { margin-left: -.6rem; } }
+@container outs (max-width: 90rem) { .t-main > .panel-head { column-gap: 1.4rem; } .t-main .outs { gap: 1.4rem; } .t-main .outs .lead-cap { margin: 0 .6rem 0 -.2rem; } .t-main .outs .big { font-size: 4rem; } .t-main .outs .fact > .num { font-size: 2rem; } }
+.t-why { flex: none; margin: -.6rem 0 .4rem; color: var(--ink-2); font-size: 1.2rem; }
+.t-foot { padding: 1.4rem 1.6rem .8rem; }
+
+/* ------------------------------------------------------------- the lanes */
+
+.tl { position: relative; flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; contain: size; }
+.tl .cv, .ft .cv { position: absolute; inset: 0; }
+.tl-top { position: relative; flex: none; }
+/* What scrolls has some room at the left, or it would cut the ground of a pressed head. .4rem are whole pixels on every screen: the lanes stay under their hours. */
+.tl-body { position: relative; flex: 1; min-height: 0; margin: 0 -1.2rem 0 -.4rem; padding-left: .4rem; overflow: hidden auto; overscroll-behavior: contain; }
+.tl.has-more .tl-body { mask-image: linear-gradient(#000 calc(100% - 3rem), transparent); }
+.tl-in { position: relative; touch-action: pan-y; }
+.tl-plot { position: absolute; top: 0; right: 0; bottom: 0; pointer-events: none; }
+.tl-plot:focus-visible { outline-offset: -2px; border-radius: .2rem; }
+.tl-names { position: absolute; left: 0; top: 0; }
+.tl-names > li { position: absolute; left: 0; right: 0; }
+.tl-names > li > div { position: sticky; top: 0; }
+.tl-head, .tl-part { display: block; width: calc(100% + .7rem); margin-left: -.4rem; padding: 0 .3rem 0 .4rem; border-radius: .3rem; color: var(--ink-2); font-size: 1.2rem; line-height: 1.75rem; text-align: left; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.tl-head > span:not(.tl-id) { display: flex; align-items: center; gap: .4rem; }
+.tl-head .ic { width: 1.2rem; height: 1.2rem; margin: 0 -.1rem 0 -.2rem; color: var(--crit); }
+.tl-id, .tl-part { display: flex; align-items: center; gap: .6rem; }
+.tl-id > b, .tl-part > span:not(.tl-n) { flex: 1; min-width: 0; overflow: hidden; color: var(--ink); font-size: 1.3rem; font-weight: 640; text-overflow: ellipsis; }
+.tl-part > span:not(.tl-n) { color: var(--ink-2); font-size: 1.2rem; font-weight: 400; }
+/* the bands that are scrolled out of sight */
+.tl-away { position: absolute; left: 0; bottom: 0; padding-top: .5rem; background: var(--surface); }
+.tl-away:empty { display: none; }
+.tl-away button { display: flex; align-items: center; gap: .6rem; width: calc(100% + .7rem); margin-left: -.4rem; padding: 0 .3rem 0 .4rem; border-radius: .3rem; color: var(--ink-2); font-size: 1.2rem; line-height: 2rem; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.tl-away button > span:first-of-type { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.tl-away .ic { flex: none; width: 1.2rem; height: 1.2rem; }
+.tl-away button:hover { background: var(--hover); color: var(--ink); }
+.tl-lost { display: flex; align-items: center; gap: .3rem; flex: none; font-size: 1.2rem; font-weight: 400; }
+.tl .tl-lost .ic { width: 1.2rem; height: 1.2rem; margin: 0 -.1rem 0 -.2rem; color: var(--crit); }
+.tl-n { flex: none; color: var(--ink-2); font-size: 1.2rem; font-weight: 400; }
+.tl-n b { margin-right: .3rem; color: var(--ink); font-size: 1.3rem; font-weight: 640; }
+.tl-n.is-none b { color: var(--ink-3); font-weight: 400; }
+button:is(.tl-head, .tl-part):hover { background: var(--hover); }
+button:is(.tl-head, .tl-part):hover :is(b, span):not(.tl-n, .tl-n b) { color: var(--ink); }
+:is(button.tl-head:hover .tl-id > b, .tl-part:hover > span:not(.tl-n), .tl-away button:hover > span:first-of-type) { text-decoration: underline; text-decoration-color: var(--ink-3); text-underline-offset: .3em; }
+button:is(.tl-head, .tl-part)[aria-pressed="true"] { background: var(--press); }
+
+/* the moment that is pointed at, through both plates */
+.tl-hair, .ft-hair { position: absolute; left: 0; width: 1px; background: var(--ink-2); pointer-events: none; }
+.tl-hair > b, .ft-hair > b { position: absolute; left: 0; padding: 0 .5rem; border-radius: .2rem; background: var(--ink); color: var(--on); font-size: 1.1rem; font-weight: 600; line-height: 1.7rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.tl-hair > b { top: .1rem; }
+.ft-hair { top: 0; bottom: .3rem; }
+.ft-hair > b { bottom: 0; }
+
+/* ---------------------------------------------------------- the foot plate */
+
+.ft { position: relative; flex: 1; min-width: 0; min-height: 0; contain: size; touch-action: pan-y; cursor: default; }
+.ft-hours { position: absolute; left: 0; right: 0; bottom: 0; height: 2.2rem; pointer-events: none; }
+.ft-says p { position: absolute; left: 0; display: flex; align-items: baseline; gap: .5rem; color: var(--ink-2); font-size: 1.2rem; line-height: 1.6rem; white-space: nowrap; }
+.ft-says b { color: var(--ink); font-size: 1.6rem; font-variant-numeric: tabular-nums; }
+.ft-asked { translate: 0 -50%; }
+.ft-says small { position: absolute; left: 0; top: 1.8rem; color: var(--ink-3); font-size: 1.1rem; line-height: 1.5rem; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.ft-box { position: absolute; top: 0; bottom: 2.2rem; cursor: pointer; }
+.ft-box > i { position: absolute; inset: 0; background: var(--surface); opacity: .66; }
+.ft-win { position: absolute; top: 0; bottom: 0; border-radius: .2rem; box-shadow: inset 0 0 0 1.5px var(--ink); cursor: grab; touch-action: none; }
+.ft-win:active { cursor: grabbing; }
+.ft-win:focus-visible { outline-offset: 2px; }
+/* The grips stand on the edges, so that they cover little of what is between them; the whole edge can be held. */
+.ft-edge { position: absolute; top: 50%; width: .8rem; height: 3.4rem; margin-top: -1.7rem; border-radius: .2rem; background: var(--ink); cursor: ew-resize; touch-action: none; }
+.ft-edge.is-from { left: -.4rem; }
+.ft-edge.is-to { right: -.4rem; }
+.ft-edge::before { content: ""; position: absolute; inset: -6rem -.3rem; }
+.ft-edge::after { content: ""; position: absolute; inset: 30% auto 30% 50%; width: .2rem; margin-left: -.1rem; border-radius: .1rem; background: var(--surface); }
+/* As long as nothing is left out the window is only an offer. */
+.ft.is-whole .ft-win { box-shadow: none; cursor: crosshair; }
+.ft.is-whole .ft-edge:not(:hover, :focus-visible) { background: var(--strip); }
+
+@media screen and (max-height: 760px) { .p-timeline { grid-template-rows: minmax(0, 1fr) 13.4rem; min-height: 42rem; } .t-foot { padding-top: 1.1rem; } }

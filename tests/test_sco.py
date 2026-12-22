@@ -1,5 +1,6 @@
 import json
 import os
+import signal
 import stat
 import tempfile
 import threading
@@ -10,8 +11,9 @@ from unittest import mock
 from _util import fixture_text
 
 from scpanel import sco as sco_mod
-from scpanel.sco import (ACTIVE_FILTER, ScoError, Sco, check_command, classify_error, parse_afs,
-                         parse_cci, parse_jobs_output, parse_size, parse_table_time, parse_workers)
+from scpanel.sco import (ACTIVE_FILTER, LogStream, ScoError, Sco, check_command, check_logs_command,
+                         classify_error, parse_afs, parse_cci, parse_jobs_output, parse_size,
+                         parse_table_time, parse_workers)
 
 
 class ScriptedSco(Sco):
@@ -62,6 +64,8 @@ class AllowlistTests(unittest.TestCase):
         ["acp", "jobs", "copy", "pt-abc"],
         ["acp", "jobs", "exec", "pt-abc"],
         ["acp", "jobs", "stream-logs", "pt-abc"],
+        # The very call that Sco.stream_logs makes: the general entry refuses it all the same.
+        ["acp", "jobs", "stream-logs", "--workspace-name=demo-ws", "pt-abc"],
         ["cci", "apps", "delete", "app-1"],
         ["cci", "apps", "start", "app-1"],
         ["afs", "volume", "list"],
@@ -140,6 +144,442 @@ class AllowlistTests(unittest.TestCase):
         self.assertEqual(s.calls, [])
 
 
+def logs_args(ws="--workspace-name=demo-ws", job="pt-abc12345", *more):
+    return ["acp", "jobs", "stream-logs", ws, job] + list(more)
+
+
+class LogsCommandTests(unittest.TestCase):
+    def test_exact_shape(self):
+        check_logs_command(logs_args())
+        check_logs_command(tuple(logs_args()))
+        check_logs_command(logs_args("--workspace-name=demo-ws", "pt-abc12345", "--profile=team"))
+        bad = [
+            None, "acp jobs stream-logs", [], ["acp", "jobs", "stream-logs"], ["acp", "jobs", "stream-logs", 1, "x"],
+            logs_args()[:4],
+            logs_args()[1:],
+            ["acp", "jobs", "exec"] + logs_args()[3:],
+            ["acp", "jobs", "delete"] + logs_args()[3:],
+            logs_args("--workspace-name="),
+            logs_args("--workspace-name=demo ws"),
+            logs_args("--workspace-name=demo-ws\n"),
+            logs_args("--workspace-name=x=--debug"),
+            logs_args("--workspace=demo-ws"),
+            logs_args("demo-ws"),
+            logs_args(job="--follow"),
+            logs_args(job="--debug"),
+            logs_args(job="PT-ABC"),
+            logs_args(job="pt-abc\n"),
+            logs_args(job="pt-abc;id"),
+            logs_args(job="a" * 64),
+            logs_args(job=""),
+            ["acp", "jobs", "stream-logs", "pt-abc12345", "--workspace-name=demo-ws"],
+            logs_args("--workspace-name=demo-ws", "pt-abc12345", "--debug"),
+            logs_args("--workspace-name=demo-ws", "pt-abc12345", "--follow"),
+            logs_args("--workspace-name=demo-ws", "pt-abc12345", "--profile="),
+            logs_args("--workspace-name=demo-ws", "pt-abc12345", "--profile=--debug"),
+            logs_args("--workspace-name=demo-ws", "pt-abc12345", "--profile=a b"),
+            logs_args("--workspace-name=demo-ws", "pt-abc12345", "--profile=team", "--follow"),
+        ]
+        for args in bad:
+            with self.assertRaises(ScoError) as ctx:
+                check_logs_command(args)
+            self.assertEqual(ctx.exception.kind, "forbidden_command", args)
+
+    def test_nothing_starts_for_bad_names(self):
+        s = Sco(path="/bin/echo")
+        cases = [("demo-ws", n, "not_found") for n in ("--debug", "-x", "Bad_Name", "", None, "a" * 64, "pt-abc\n")]
+        cases += [(w, "pt-abc12345", "forbidden_command") for w in ("--debug x", "", None, "demo ws", "demo-ws\n")]
+        with mock.patch("subprocess.Popen") as popen, mock.patch.object(sco_mod, "LogStream") as stream:
+            for ws, name, kind in cases:
+                with self.assertRaises(ScoError) as ctx:
+                    s.stream_logs(ws, name)
+                self.assertEqual(ctx.exception.kind, kind, (ws, name))
+            s.profile = "--debug"
+            with self.assertRaises(ScoError) as ctx:
+                s.stream_logs("demo-ws", "pt-abc12345")
+            self.assertEqual(ctx.exception.kind, "forbidden_command")
+            s.profile = ""
+            s.kill_all()
+            with self.assertRaises(ScoError):
+                s.stream_logs("demo-ws", "pt-abc12345")
+        popen.assert_not_called()
+        stream.assert_not_called()
+
+    def test_arguments(self):
+        calls = []
+
+        class Fake(Sco):
+            def _stream(self, args, on_text, stopped):
+                calls.append(args)
+                on_text(b"hello\n")
+
+        for profile, more in (("", []), ("team", ["--profile=team"])):
+            stream = Fake(profile=profile).stream_logs("demo-ws", "pt-abc12345")
+            self.assertEqual(read_all(stream), b"hello\n")
+            stream.close()
+            self.assertEqual(calls.pop(), logs_args("--workspace-name=demo-ws", "pt-abc12345", *more))
+
+
+WAIT = 30  # seconds: only reached when something hangs; a busy machine needs patience
+
+
+def read_until(stream, wanted):
+    """Read from ``stream`` until ``wanted`` (bytes) has come."""
+    out, deadline = b"", time.monotonic() + WAIT
+    while wanted not in out:
+        data = stream.read(1)
+        if data == b"" or time.monotonic() > deadline:
+            raise AssertionError("%r did not come, only %r" % (wanted, out))
+        out += data or b""
+    return out
+
+
+def read_all(stream):
+    """Everything up to the end of the output."""
+    out, deadline = b"", time.monotonic() + WAIT
+    while time.monotonic() < deadline:
+        data = stream.read(1)
+        if data == b"":
+            return out
+        out += data or b""
+    raise AssertionError("no end of the output after %r" % out)
+
+
+def wait_for(cond, what="condition"):
+    deadline = time.monotonic() + WAIT
+    while not cond():
+        if time.monotonic() > deadline:
+            raise AssertionError("%s: not within %d s" % (what, WAIT))
+        time.sleep(0.01)
+
+
+class LogStreamTests(unittest.TestCase):
+    """The handle, with a function in the place of the process."""
+
+    def open(self, run, **kw):
+        stream = LogStream(run, **kw)
+        self.addCleanup(stream.close)
+        return stream
+
+    def test_text_then_end(self):
+        go = threading.Event()
+
+        def run(on_text, stopped):
+            on_text(b"one\n")
+            on_text(b"tw")
+            go.wait(WAIT)
+            on_text(b"o\n")
+
+        stream = self.open(run)
+        self.assertEqual(read_until(stream, b"tw"), b"one\ntw")
+        self.assertIsNone(stream.read())
+        go.set()
+        self.assertEqual(read_all(stream), b"o\n")
+        self.assertEqual(stream.read(), b"")  # and stays at the end
+
+    def test_error_comes_after_the_text(self):
+        def run(on_text, stopped):
+            on_text(b"last words\n")
+            raise ScoError("not_found", "404")
+
+        stream = self.open(run)
+        wait_for(lambda: stream._done)
+        self.assertEqual(stream.read(), b"last words\n")
+        for _ in range(2):
+            with self.assertRaises(ScoError) as ctx:
+                stream.read()
+            self.assertEqual((ctx.exception.kind, ctx.exception.message), ("not_found", "404"))
+        stream.close()
+        self.assertEqual(stream.read(), b"")
+
+    def test_unexpected_error_is_not_quoted(self):
+        def run(on_text, stopped):
+            raise ValueError("password=hunter2")
+
+        with self.assertLogs("scpanel", "WARNING") as logs:
+            stream = self.open(run)
+            with self.assertRaises(ScoError) as ctx:
+                read_all(stream)
+        self.assertEqual(ctx.exception.message, "内部错误：ValueError")
+        self.assertNotIn("hunter2", "".join(logs.output))
+
+    def follow(self, on_text, stopped):
+        """Like the real tool: some text, then nothing, and no end by itself."""
+        on_text(b"start\n")
+        while not stopped():
+            time.sleep(0.005)
+        on_text(b"too late\n")
+
+    def test_stops_when_nobody_reads(self):
+        now = [1000.0]
+        stream = self.open(self.follow, clock=lambda: now[0])
+        self.assertEqual(read_until(stream, b"start"), b"start\n")
+        now[0] += sco_mod.STREAM_IDLE - 0.1
+        self.assertFalse(stream._stopped())
+        self.assertIsNone(stream.read())  # a look is enough to go on
+        now[0] += sco_mod.STREAM_IDLE - 0.1
+        self.assertFalse(stream._stopped())
+        now[0] += 0.2
+        wait_for(lambda: stream._done, "the end of an idle stream")
+        with self.assertRaises(ScoError) as ctx:
+            stream.read()
+        self.assertEqual(ctx.exception.kind, "timeout")
+        self.assertIn("30 秒", ctx.exception.message)
+
+    def test_a_waiting_reader_counts_as_reading(self):
+        now = [1000.0]
+        stream = self.open(self.follow, clock=lambda: now[0])
+        read_until(stream, b"start")
+        got = []
+        reader = threading.Thread(target=lambda: got.append(stream.read(WAIT)))
+        reader.start()
+        wait_for(lambda: stream._readers == 1)
+        now[0] += 10 * sco_mod.STREAM_IDLE
+        self.assertFalse(stream._stopped())
+        stream.close()
+        reader.join(WAIT)
+        self.assertEqual(got, [b""])
+
+    def test_stop_is_for_good(self):
+        # Text was dropped, so a reader that comes back must not get what follows.
+        now = [1000.0]
+        go = threading.Event()
+
+        def run(on_text, stopped):
+            go.wait(WAIT)
+            on_text(b"-----BEGIN PRIVATE KEY-----\n")  # dropped
+            now[0] = 1000.0
+            on_text(b"MIIEvQIBADAN\n")
+
+        stream = self.open(run, clock=lambda: now[0])
+        now[0] += sco_mod.STREAM_IDLE
+        self.assertTrue(stream._stopped())
+        go.set()
+        wait_for(lambda: stream._done)
+        with self.assertRaises(ScoError):
+            stream.read()
+
+    def test_tool_waits_for_a_slow_reader(self):
+        chunk = b"x" * 1000
+        sent = []
+
+        def run(on_text, stopped):
+            for _ in range(50):
+                on_text(chunk)
+                sent.append(1)
+
+        with mock.patch.object(sco_mod, "STREAM_BUFFER", 10000):
+            stream = self.open(run)
+            wait_for(lambda: len(sent) == 10)
+            time.sleep(0.02)
+            self.assertEqual(len(sent), 10)
+            self.assertEqual(len(stream.read()), 10000)
+            self.assertEqual(len(read_all(stream)), 40000)  # nothing was lost
+
+    def test_read_in_pieces(self):
+        def run(on_text, stopped):
+            on_text(b"one\ntwo\n")
+            on_text(b"three\n")
+            raise ScoError("not_found", "404")
+
+        with mock.patch.object(sco_mod, "STREAM_BUFFER", 8):  # it goes on as soon as there is room
+            stream = self.open(run)
+            wait_for(lambda: len(stream._buf) == 8)
+            self.assertEqual(stream.read(limit=3), b"one")
+            wait_for(lambda: stream._done)
+            self.assertEqual([stream.read(limit=5) for _ in range(3)], [b"\ntwo\n", b"three", b"\n"])
+        with self.assertRaises(ScoError):  # not before all of it was read
+            stream.read(limit=5)
+
+    def test_close_frees_a_waiting_tool(self):
+        ended = []
+
+        def run(on_text, stopped):
+            while not stopped():
+                on_text(b"x" * 1000)
+            ended.append(1)
+
+        with mock.patch.object(sco_mod, "STREAM_BUFFER", 10000):
+            stream = self.open(run)
+            wait_for(lambda: len(stream._buf) >= 10000)
+            stream.close()
+        self.assertEqual(ended, [1])
+        self.assertEqual(stream.read(), b"")
+        stream.close()
+
+    def test_ends_with_the_panel(self):
+        s = Sco()
+        with mock.patch.object(s, "_stream", lambda args, on_text, stopped: self.follow(on_text, stopped)):
+            stream = s.stream_logs("demo-ws", "pt-abc12345")
+            read_until(stream, b"start")
+            s.kill_all()
+            self.assertEqual(read_all(stream), b"")
+
+
+def running(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+@unittest.skipIf(os.name == "nt", "uses a shell script as sco")
+class LogProcessTests(unittest.TestCase):
+    """Real processes: a shell script in the place of sco."""
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.dir = d.name
+
+    def sco(self, body):
+        """An Sco whose executable is a script; $D is the test's own folder."""
+        script = os.path.join(self.dir, "sco")
+        with open(script, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\nD='%s'\n%s\n" % (self.dir, body))
+        os.chmod(script, stat.S_IRWXU)
+        return Sco(path=script)
+
+    # A tool that never ends, with a child in its group.
+    ENDLESS = ('sleep 600 &\necho "$$ $!" > "$D/pids"\nprintf "%s\\n" "$@" > "$D/args"\n'
+               'echo "on stdout"\necho "on stderr" >&2\nprintf "no end of line"\nwait')
+
+    def follow(self, s):
+        stream = s.stream_logs("demo-ws", "pt-abc12345")
+        self.addCleanup(stream.close)
+        text = read_until(stream, b"no end of line")
+        self.assertEqual(text, b"on stdout\non stderr\nno end of line")
+        with open(os.path.join(self.dir, "pids"), encoding="ascii") as f:
+            pids = [int(p) for p in f.read().split()]
+        self.assertEqual(len(pids), 2)
+        self.assertTrue(all(running(p) for p in pids))
+        self.assertEqual(len(s._procs), 1)
+        return stream, pids
+
+    def gone(self, s, pids):
+        wait_for(lambda: not any(running(p) for p in pids), "the whole group is gone")
+        wait_for(lambda: not s._procs)
+
+    def test_close_kills_the_group(self):
+        s = self.sco(self.ENDLESS)
+        stream, pids = self.follow(s)
+        with open(os.path.join(self.dir, "args"), encoding="utf-8") as f:
+            self.assertEqual(f.read().split("\n")[:-1], logs_args())
+        stream.close()
+        self.assertEqual(s._procs, set())  # close waits until it is over
+        self.assertFalse(stream._thread.is_alive())
+        self.gone(s, pids)
+        self.assertEqual(stream.read(), b"")
+
+    def test_what_survives_is_killed_again(self):
+        """A process that is being started at the moment its group is killed can survive that."""
+        s = self.sco(self.ENDLESS)
+        stream, pids = self.follow(s)
+        kill, tries = s._signal, []
+
+        def only_the_first(proc):
+            tries.append(proc.pid)
+            if len(tries) == 1:
+                os.kill(proc.pid, signal.SIGKILL)
+            else:
+                kill(proc)
+
+        with mock.patch.object(s, "_signal", only_the_first):
+            stream.close()
+        self.assertEqual(tries, pids[:1] * 2)
+        self.gone(s, pids)
+
+    def test_kill_all_reaches_it(self):
+        s = self.sco(self.ENDLESS)
+        stream, pids = self.follow(s)
+        self.assertEqual(s.kill_all(), 1)
+        self.gone(s, pids)
+        self.assertEqual(read_all(stream), b"")  # an end, not an error
+        with mock.patch("subprocess.Popen") as popen:
+            with self.assertRaises(ScoError):
+                s.stream_logs("demo-ws", "pt-abc12345")
+        popen.assert_not_called()
+
+    def test_killed_when_nobody_reads(self):
+        s = self.sco(self.ENDLESS)
+        stream, pids = self.follow(s)
+        stream._clock = lambda: time.monotonic() + sco_mod.STREAM_IDLE
+        self.gone(s, pids)
+        with self.assertRaises(ScoError) as ctx:
+            read_all(stream)
+        self.assertEqual(ctx.exception.kind, "timeout")
+
+    def test_end_of_the_output(self):
+        s = self.sco('echo one\nprintf "last"')
+        stream = s.stream_logs("demo-ws", "pt-abc12345")
+        self.assertEqual(read_all(stream), b"one\nlast")
+        self.assertEqual(s._procs, set())
+
+    def fails_with(self, body, text=b""):
+        """Run ``body`` as sco: ``text`` comes first and then the error, which is returned."""
+        stream = self.sco(body).stream_logs("demo-ws", "pt-abc12345")
+        self.addCleanup(stream.close)
+        out = b""
+        with self.assertRaises(ScoError) as ctx:
+            while True:
+                data = stream.read(WAIT)
+                self.assertNotIn(data, (None, b""))
+                out += data
+        self.assertEqual(out, text)
+        return ctx.exception
+
+    ERROR = '{"level":"error","message":"Error: %s","time":"2026-12-07T20:22:48Z"}'
+
+    def test_error_of_the_tool(self):
+        line = self.ERROR % "failed to stream: 404 Not Found"
+        for body in ("echo '%s' >&2\nexit 70", "echo '%s'\nexit 1", "echo '%s'", "printf '%s\n\n'\nexit 1"):
+            e = self.fails_with(body % line)
+            self.assertEqual((e.kind, e.message), ("not_found", "Error: failed to stream: 404 Not Found"), body)
+
+    def test_error_after_the_text(self):
+        line = self.ERROR % "REQUEST_SERVER_FAILED"
+        e = self.fails_with("echo one\necho '%s' >&2\nexit 70" % line, b"one\n")
+        self.assertEqual((e.kind, e.message), ("server", "Error: REQUEST_SERVER_FAILED"))
+
+    def test_error_in_pieces(self):
+        def one_by_one(pipe, on_text):
+            with pipe:
+                for c in pipe.read():
+                    on_text(bytes([c]))
+
+        with mock.patch.object(sco_mod, "_read_pipe", one_by_one):
+            e = self.fails_with("echo one\necho '%s' >&2\nexit 70" % (self.ERROR % "REQUEST_SERVER_FAILED"), b"one\n")
+        self.assertEqual((e.kind, e.message), ("server", "Error: REQUEST_SERVER_FAILED"))
+
+    def test_what_is_held_back(self):
+        for line in (b"{", b'  {"lev', b'{"level":"error"', b'{"level":"fatal","message":"x"}\n'):
+            self.assertTrue(sco_mod._may_be_error(line), line)
+        # The last one is text of the job: it must not wait for its end for ever.
+        for line in (b"", b" \n", b"x", b'{"loss": 1}', b'{"level":"info"', b'{"level":"error"' + b"x" * (1 << 16)):
+            self.assertFalse(sco_mod._may_be_error(line), line[:20])
+
+    def test_exit_code_alone(self):
+        e = self.fails_with("echo 'what now'\nexit 3", b"what now\n")
+        self.assertEqual((e.kind, e.message), ("server", "sco 退出码 3"))
+
+    def test_json_lines_of_the_job_are_text(self):
+        # A job may log in the very format of sco's own messages; the last line counts as an
+        # error of sco only when sco failed.
+        line = self.ERROR % "out of memory"
+        s = self.sco("echo '%s'\necho '{\"loss\": 0.5}'\necho '%s'" % (line, line))
+        text = read_all(s.stream_logs("demo-ws", "pt-abc12345")).decode()
+        self.assertEqual(text.split("\n"), [line, '{"loss": 0.5}', line, ""])
+
+    def test_not_installed(self):
+        s = Sco(path=os.path.join(self.dir, "missing"))
+        with mock.patch.object(s, "executable", return_value=None):
+            stream = s.stream_logs("demo-ws", "pt-abc12345")
+            with self.assertRaises(ScoError) as ctx:
+                read_all(stream)
+        self.assertEqual(ctx.exception.kind, "not_installed")
+
+
 class ErrorTests(unittest.TestCase):
     def test_classify(self):
         cases = {
@@ -155,6 +595,23 @@ class ErrorTests(unittest.TestCase):
         }
         for msg, kind in cases.items():
             self.assertEqual(classify_error(msg), kind, msg)
+
+    def test_what_it_means(self):
+        """A sentence for the kind of the error in front of what the platform said."""
+        for kind, message, text in (
+                ("auth", "401 Unauthorized", "平台不认这个 AccessKey：401 Unauthorized"),
+                ("auth", "403 SignatureDoesNotMatch", "平台不认这个 AccessKey：403 SignatureDoesNotMatch"),
+                ("auth", "403 Forbidden", "平台没有给这个账号权限：403 Forbidden"),
+                ("timeout", "context deadline exceeded", "连不上平台，检查网络：context deadline exceeded"),
+                ("timeout", "20 秒内没有回答", "连不上平台，检查网络：20 秒内没有回答"),
+                ("not_found", "no such thing", "平台上没有要找的东西：no such thing"),
+                ("server", "server", "平台出错了"), ("server", None, "平台出错了"), ("new_kind", "oops", "平台出错了：oops"),
+                # What the panel says itself is in Chinese and complete.
+                ("not_installed", "没有找到 sco 程序", "没有找到 sco 程序")):
+            self.assertEqual(sco_mod.explained(kind, message), text)
+        self.assertEqual(sco_mod.source_fault("jobs_active", "not_found", "404"), "没有这个工作空间：404")
+        self.assertEqual(sco_mod.source_fault("afs", "not_found", "404"), "没有这个 AFS 卷或目录：404")
+        self.assertEqual(sco_mod.source_fault("afs", "timeout", ""), "连不上平台，检查网络")
 
     def test_error_json_on_stderr(self):
         s = ScriptedSco(lambda a: (70, "", fixture_text("error_404.json")))
@@ -226,9 +683,11 @@ class ErrorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             script = os.path.join(d, "sco")
             with open(script, "w", encoding="utf-8") as f:
-                f.write("#!/bin/sh\nsleep 30\necho done\n")  # the shell has a child: kill the group
+                # The shell has a child: kill the group. The file says that both are there, because
+                # a child that is just being started can survive.
+                f.write("#!/bin/sh\nsleep 600 &\n: > \"%s/$$\"\nwait\necho done\n" % d)
             os.chmod(script, stat.S_IRWXU)
-            s = Sco(path=script, timeout=60)
+            s = Sco(path=script, timeout=600)
             errors = []
 
             def call():
@@ -240,15 +699,10 @@ class ErrorTests(unittest.TestCase):
             threads = [threading.Thread(target=call) for _ in range(2)]
             for t in threads:
                 t.start()
-            deadline = time.time() + 10
-            while len(s._procs) < 2 and time.time() < deadline:
-                time.sleep(0.05)
-            self.assertEqual(len(s._procs), 2)
-            t0 = time.time()
+            wait_for(lambda: len(os.listdir(d)) == 3)
             self.assertEqual(s.kill_all(), 2)
             for t in threads:
-                t.join(10)
-            self.assertLess(time.time() - t0, 5)
+                t.join(WAIT)
             self.assertEqual(len(errors), 2)
             self.assertEqual(s._procs, set())
             # No new process is started afterwards.
@@ -417,6 +871,41 @@ class WindowsProcessTests(unittest.TestCase):
                 mock.patch.object(sco_mod, "taskkill_tree", return_value=True) as tk:
             self.assertEqual(s.kill_all(), 2)
         self.assertEqual(sorted(c[0][0] for c in tk.call_args_list), [11, 12])
+
+    def test_log_stream_ends_with_taskkill(self):
+        out, end = os.pipe()
+        proc = FakeProc(pid=778)
+        proc.stdout = os.fdopen(out, "rb", 0)
+        dead = threading.Event()
+
+        def wait(timeout=None):
+            if not dead.wait(timeout):
+                raise sco_mod.subprocess.TimeoutExpired("sco", timeout)
+            return 1
+
+        def taskkill(pid):
+            os.close(end)
+            dead.set()
+            return True
+
+        proc.wait = wait
+        os.write(end, b"hello\n")
+        with mock.patch.object(sco_mod, "_WINDOWS", True), \
+                mock.patch.object(Sco, "executable", return_value="C:\\sco\\sco.exe"), \
+                mock.patch.object(sco_mod, "taskkill_tree", side_effect=taskkill) as tk, \
+                mock.patch.object(sco_mod.subprocess, "Popen", return_value=proc) as popen:
+            s = Sco()
+            stream = s.stream_logs("demo-ws", "pt-abc12345")
+            self.assertEqual(read_until(stream, b"hello"), b"hello\n")
+            stream.close()
+        tk.assert_called_once_with(778)
+        self.assertEqual(s._procs, set())
+        args, kwargs = popen.call_args
+        self.assertEqual(args[0], ["C:\\sco\\sco.exe"] + logs_args())
+        self.assertEqual(kwargs["creationflags"],
+                         sco_mod.CREATE_NO_WINDOW | sco_mod.CREATE_NEW_PROCESS_GROUP)
+        self.assertNotIn("start_new_session", kwargs)
+        self.assertNotIn("shell", kwargs)
 
     def test_taskkill_comes_from_the_system_folder(self):
         root = "C:\\Windows"

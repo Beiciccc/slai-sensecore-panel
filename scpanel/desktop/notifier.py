@@ -7,7 +7,6 @@ log = logging.getLogger("scpanel.desktop")
 
 BATCH_SECONDS = 2.0
 MAX_PER_BATCH = 4
-DEMO_PREFIX = "（演示）"
 
 
 def batch(items, limit=MAX_PER_BATCH):
@@ -27,11 +26,10 @@ class ShellNotifier:
     """Same interface as ``notify.Notifier``; ``deliver(title, body)`` shows one notification.
 
     ``send`` only queues, so the collector thread never waits on the tray or on a
-    notification daemon."""
+    notification daemon. What is sent is shown: that the demo has nothing to send is decided in Collector.tell."""
 
-    def __init__(self, deliver, demo=False, interval=BATCH_SECONDS, start=True):
+    def __init__(self, deliver, interval=BATCH_SECONDS, start=True):
         self._deliver = deliver
-        self.demo = demo
         self.interval = interval
         self._pending = []
         self._lock = threading.Lock()
@@ -68,8 +66,6 @@ class ShellNotifier:
             return []
         out = []
         for title, body in batch(items):
-            if self.demo:
-                title = DEMO_PREFIX + title
             try:
                 self._deliver(title, body)
             except Exception:

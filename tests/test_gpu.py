@@ -1,6 +1,7 @@
 """GPU sampling: the nvidia-smi parser, the constant query script and the round scheduler."""
 
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -12,7 +13,8 @@ from unittest import mock
 
 from _util import NOW
 
-from scpanel import gpu, sco as sco_mod
+from scpanel import analytics, gpu, sco as sco_mod
+from scpanel.analytics import Standing
 from scpanel.config import ConfigStore
 from scpanel.gpu import GpuSampler, parse_smi
 from scpanel.sco import (GPU_QUERY_SCRIPT, MARK_APPS, MARK_BEGIN, MARK_END, MARK_GPU, MARK_NO_SMI, Sco,
@@ -345,7 +347,8 @@ def running_job(name, uid, gpus=8, replicas=1, quota="SPOT", user=ME):
     return {"name": name, "uid": uid, "display_name": "exp-" + name[-4:], "user": user, "mine": user == ME,
             "cluster": "gpu-cluster-a", "cluster_display": "gpu_cluster_a", "quota": quota,
             "spec_desc": "8XN6lS-80GB", "gpus": gpus * replicas, "nodes": replicas,
-            "node_gpus": [[gpus, replicas]], "phase": "running", "state": "RUNNING", "created": NOW - 3600}
+            "node_gpus": [[gpus, replicas]], "phase": "running", "state": "RUNNING", "created": NOW - 7200,
+            "started": NOW - 900}
 
 
 def worker_of(uid, i):
@@ -614,63 +617,283 @@ class ErrorTests(SamplerTestCase):
         self.assertEqual(self.sco.exec_calls, [])
 
 
-class IdleTests(SamplerTestCase):
-    def idle_answer(self, util="0", used="500"):
-        return lambda n, w: terminal([row(0, "GPU-a", util, "0", used=used), row(1, "GPU-b", "88", used="70000")])
+class MissedTests(SamplerTestCase):
+    """What the snapshot says about nodes that could not be read."""
 
-    def test_two_low_samples_in_a_row_mean_possibly_idle(self):
-        self.feed(self.add_jobs(("pt-aaaa0001", "u1", 1)))
-        self.sco.answer = self.idle_answer()
+    def missed(self):
+        return self.sampler.status(self.cfg.get(), self.now[0])["missed"]
+
+    def test_nodes_that_could_not_be_read(self):
+        jobs = self.add_jobs(("pt-aaaa0001", "u1", 2), ("pt-aaaa0002", "u2", 1), ("pt-aaaa0003", "u3", 1))
+        self.feed(jobs)
+        bad = {worker_of("u1", 1): "timeout", worker_of("u2", 0): "surprise"}
+
+        def answer(name, worker):
+            if worker in bad:
+                raise ScoError(bad[worker], "10.0.0.1 said no")
+            return terminal([row(0, UUID0, "70")])
+        self.sco.answer = answer
+        self.assertEqual(self.missed(), [])  # nothing was tried yet
         self.sampler.run_round()
+        self.assertEqual(self.missed(), [
+            {"run": "pt-aaaa0001:u1", "worker": worker_of("u1", 1), "t": NOW, "kind": "timeout"},
+            {"run": "pt-aaaa0002:u2", "worker": worker_of("u2", 0), "t": NOW, "kind": "server"}])
+        self.assertLessEqual({m["kind"] for m in self.missed()}, set(gpu.ERROR_LABELS))
+        self.now[0] += 300
+        bad = {worker_of("u3", 0): "login"}  # what was read before does not count, only the newest attempt
+        self.sampler.run_round()
+        self.assertEqual([(m["run"], m["t"], m["kind"]) for m in self.missed()], [("pt-aaaa0003:u3", NOW + 300, "login")])
+        self.feed(jobs[:2])
+        self.assertEqual(self.missed(), [])  # that run is over
+
+    def test_workers_that_could_not_be_listed(self):
+        jobs = self.add_jobs(("pt-aaaa0001", "u1", 1), ("pt-aaaa0002", "u2", 1))
+        self.feed(jobs)
+        self.sco.workers_error = lambda name: "Error: 500 Internal Server Error" if name == "pt-aaaa0001" else None
+        self.sampler.run_round()
+        self.assertEqual(self.missed(), [{"run": "pt-aaaa0001:u1", "worker": "", "t": NOW, "kind": "workers"}])
+        self.sco.workers_error = None
+        self.now[0] += 300
+        self.sampler.run_round()
+        self.assertEqual(self.missed(), [])
+
+    def test_nothing_is_missed_without_sampling(self):
+        self.feed(self.add_jobs(("pt-aaaa0001", "u1", 1)))
+        self.sco.answer = lambda n, w: "nonsense"
+        self.sampler.run_round()
+        self.assertEqual([m["kind"] for m in self.missed()], ["login"])
+        self.cfg.update({"gpu": {"enabled": False}})
+        self.assertEqual(self.missed(), [])
+
+    def test_newest_first_and_not_too_many(self):
+        self.cfg.update({"gpu": {"max_nodes": 60, "concurrency": 1}})
+        self.feed(self.add_jobs(*[("pt-aaaa%04d" % i, "u%04d" % i, 1) for i in range(100)]))
+
+        def answer(name, worker):
+            self.now[0] += 1
+            raise ScoError("timeout", "slow")
+        self.sco.answer = answer
+        for _ in range(2):
+            self.sampler.run_round()
+        self.assertEqual(len(self.missed()), 100)  # one that is not named counts as not asked yet on the pages
+        with mock.patch.object(gpu, "MAX_MISSED", 64):
+            missed = self.missed()
+        self.assertEqual(len(missed), 64)
+        self.assertEqual([m["t"] for m in missed], sorted((m["t"] for m in missed), reverse=True))
+        self.assertGreater(missed[0]["t"], NOW + 100)
+
+
+class RestTextTests(unittest.TestCase):
+    """How a notice names the cards that do not compute."""
+
+    def text(self, *cards, **job):
+        cards = [(worker_of("u1", w), i, Standing(state, NOW - 60 * minutes, longer))
+                 for w, i, state, minutes, longer in cards]
+        return gpu.rest_text(dict(running_job("pt-aaaa0001", "u1", **job), display_name="rm-7b"), cards, NOW)
+
+    def test_one_run(self):
+        self.assertEqual(self.text((0, 0, "stall", 120, False), gpus=1), "rm-7b 的卡占着显存没在算，已经 2 小时")
+        self.assertEqual(self.text((0, 0, "idle", 40, False), (0, 1, "idle", 40, False), gpus=2),
+                         "rm-7b 的 2 张卡空着，已经 40 分钟")
+        self.assertEqual(self.text((0, 1, "idle", 40, True)), "rm-7b 的第 2 张卡空着，至少 40 分钟")
+        self.assertEqual(self.text((0, 3, "idle", 40, True), (0, 5, "idle", 90, False)),
+                         "rm-7b 的 2 张卡空着，最久的已经 1.5 小时")
+        self.assertEqual(self.text((0, 3, "stall", 40, False), (0, 5, "idle", 40, False), (0, 6, "stall", 40, True)),
+                         "rm-7b 的 3 张卡没在算，其中 2 张占着显存，至少 40 分钟")
+        self.assertEqual(self.text((0, 0, "idle", .2, False), gpus=1), "rm-7b 的卡空着，已经 1 分钟")
+
+    def test_several_nodes(self):
+        self.assertEqual(self.text((1, 2, "stall", 60, False), replicas=2), "rm-7b 第 2 个节点的第 3 张卡占着显存没在算，已经 1 小时")
+        self.assertEqual(self.text((1, 2, "idle", 60, False), (1, 3, "idle", 60, False), replicas=2),
+                         "rm-7b 第 2 个节点的 2 张卡空着，已经 1 小时")
+        self.assertEqual(self.text((0, 2, "idle", 60, False), (1, 3, "idle", 60, False), replicas=2),
+                         "rm-7b 的 2 张卡空着，已经 1 小时")
+
+    def test_names(self):
+        job = dict(running_job("pt-aaaa0001", "u1", replicas=2), display_name="")
+        self.assertEqual(gpu.rest_text(job, [("pt-u1-master-0", 0, Standing("idle", NOW - 600, False))], NOW),
+                         "pt-aaaa0001 的第 1 张卡空着，已经 10 分钟")
+
+
+class IdleTests(SamplerTestCase):
+    def cards(self, *cards):
+        """The answer of every node from now on: ``(utilisation, memory in MiB)`` of its cards."""
+        self.sco.answer = lambda n, w: terminal([row(i, "GPU-%d" % i, util, "0", used=used)
+                                                 for i, (util, used) in enumerate(cards)])
+
+    def rounds(self, n=1, every=300):
+        for _ in range(n):
+            self.sampler.run_round()
+            self.now[0] += every
+
+    def bodies(self):
+        return [a["body"] for a in self.sampler.idle_alerts(self.cfg.get())]
+
+    def told(self):
+        """The messages, as the collector stores them: one for a name."""
+        out = {}
+        for args, kw in self.events:
+            out.setdefault(kw["dedupe"], args[5])
+        return list(out.values())
+
+    def keep_events(self):
+        """Let the store have the events, as the collector does."""
+        self.sampler.emit = lambda cfg, now, kind, level, title, body, job, dedupe: \
+            self.store.add_event(now, level, kind, title, body, job, dedupe) and self.events.append((title, body, job))
+
+    def test_two_low_samples_in_a_row(self):
+        self.feed(self.add_jobs(("pt-aaaa0001", "u1", 1)))
+        self.cards(("0", "500"), ("88", "70000"))
+        self.rounds()
         (r,) = self.sampler.nodes_view(self.cfg.get(), self.now[0])
         self.assertTrue(r["gpus"][0]["low"])
         self.assertFalse(r["gpus"][0]["maybe_idle"])
-        self.assertEqual(self.sampler.idle_alerts(self.cfg.get()), [])
-        self.now[0] += 300
-        self.sampler.run_round()
+        self.assertEqual(self.bodies(), [])
+        self.rounds()
         (r,) = self.sampler.nodes_view(self.cfg.get(), self.now[0])
         self.assertTrue(r["gpus"][0]["maybe_idle"])
         self.assertFalse(r["gpus"][1]["maybe_idle"])
-        alerts = self.sampler.idle_alerts(self.cfg.get())
-        self.assertEqual(len(alerts), 1)
-        self.assertEqual(alerts[0]["kind"], "gpu_idle")
-        self.assertEqual(alerts[0]["job"], "pt-aaaa0001")
-        self.assertIn("GPU 0", alerts[0]["body"])
+        self.assertEqual(self.sampler.idle_alerts(self.cfg.get()), [
+            {"kind": "gpu_idle", "level": "warn", "title": "有卡没在算", "body": "exp-0001 的第 1 张卡空着，已经 10 分钟",
+             "job": "pt-aaaa0001"}])
         self.assertEqual(self.sampler.status(self.cfg.get(), self.now[0])["summary"]["idle_gpus"], 1)
-        self.assertEqual(self.events, [])  # notifications are off by default
 
-    def test_memory_in_use_is_not_idle(self):
+    def test_a_card_that_holds_its_memory(self):
+        """A program that hangs: that is more frequent than an empty card, and as expensive."""
         self.feed(self.add_jobs(("pt-aaaa0001", "u1", 1)))
-        self.sco.answer = self.idle_answer(used="65000")
-        for _ in range(3):
-            self.sampler.run_round()
-            self.now[0] += 300
+        self.cards(("0", "65000"), ("1", "65000"))
+        self.rounds(3)
         (r,) = self.sampler.nodes_view(self.cfg.get(), self.now[0])
         self.assertTrue(r["gpus"][0]["low"])
         self.assertFalse(r["gpus"][0]["maybe_idle"])
+        self.assertEqual(self.bodies(), ["exp-0001 的 2 张卡占着显存没在算，已经 15 分钟"])
+        self.assertEqual(self.told(), ["exp-0001 的 2 张卡占着显存没在算，已经 5 分钟"])
 
     def test_a_busy_sample_resets_the_streak(self):
         self.feed(self.add_jobs(("pt-aaaa0001", "u1", 1)))
         for util in ("0", "50", "0"):
-            self.sco.answer = self.idle_answer(util=util)
-            self.sampler.run_round()
-            self.now[0] += 300
+            self.cards((util, "500"))
+            self.rounds()
         (r,) = self.sampler.nodes_view(self.cfg.get(), self.now[0])
         self.assertEqual(r["gpus"][0]["idle_streak"], 1)
         self.assertFalse(r["gpus"][0]["maybe_idle"])
+        self.assertEqual((self.bodies(), self.events), ([], []))
 
-    def test_event_only_when_turned_on_and_once_per_stretch(self):
-        self.cfg.update({"notify": {"gpu_idle": True}})
+    def test_a_job_that_is_loading(self):
+        jobs = self.add_jobs(("pt-aaaa0001", "u1", 1), ("pt-aaaa0002", "u2", 1))
+        jobs[0]["started"], jobs[1]["started"] = NOW - 60, None  # nobody knows when that one began
+        self.feed(jobs)
+        self.cards(("0", "500"))
+        self.rounds(2)
+        self.assertEqual((self.bodies(), self.events), ([], []))
+        self.rounds(3)
+        self.assertEqual(self.bodies(), ["exp-0001 的第 1 张卡空着，已经 25 分钟"])
+        self.assertEqual(self.told(), ["exp-0001 的第 1 张卡空着，已经 15 分钟"])
+
+    def test_a_slice_whose_use_cannot_be_read(self):
         self.feed(self.add_jobs(("pt-aaaa0001", "u1", 1)))
-        self.sco.answer = self.idle_answer()
-        for _ in range(4):
-            self.sampler.run_round()
-            self.now[0] += 300
-        dedupes = {kw["dedupe"] for _, kw in self.events}
-        self.assertEqual(len(dedupes), 1)  # the store keeps one event per dedupe key
-        args, kw = self.events[0]
-        self.assertEqual(args[2:4], ("gpu_idle", "warn"))
-        self.assertEqual(kw["job"], "pt-aaaa0001")
+        self.cards(("[N/A]", "500"))
+        self.rounds(4)
+        self.assertEqual((self.bodies(), self.events), ([], []))
+
+    def test_one_message_per_stretch_and_node(self):
+        self.keep_events()
+        self.feed(self.add_jobs(("pt-aaaa0001", "u1", 2), ("pt-aaaa0002", "u2", 1)))
+        self.cards(("0", "65000"), ("0", "500"))
+        self.rounds(5)
+        self.assertEqual(sorted(self.events), [
+            ("有卡没在算", "exp-0001 第 %d 个节点的 2 张卡没在算，其中 1 张占着显存，已经 5 分钟" % n, "pt-aaaa0001") for n in (1, 2)
+        ] + [("有卡没在算", "exp-0002 的 2 张卡没在算，其中 1 张占着显存，已经 5 分钟", "pt-aaaa0002")])
+        self.assertEqual(sorted(self.bodies()), ["exp-0001 的 4 张卡没在算，其中 2 张占着显存，已经 25 分钟",
+                                                 "exp-0002 的 2 张卡没在算，其中 1 张占着显存，已经 25 分钟"])
+        self.cards(("90", "65000"), ("90", "500"))
+        self.rounds()
+        self.cards(("90", "65000"), ("0", "500"))
+        self.rounds(3)  # another stretch
+        self.assertEqual(len(self.events), 6)
+        self.assertEqual({body for _, body, _ in self.events[3:]}, {
+            "exp-0001 第 1 个节点的第 2 张卡空着，已经 5 分钟", "exp-0001 第 2 个节点的第 2 张卡空着，已经 5 分钟",
+            "exp-0002 的第 2 张卡空着，已经 5 分钟"})
+
+    def test_one_message_however_long_it_lasts(self):
+        """The verdict looks back for three days, and the samples do not go back for ever either."""
+        self.keep_events()
+        self.cfg.update({"gpu": {"interval_seconds": 3600}})
+        jobs = self.add_jobs(("pt-aaaa0001", "u1", 1))
+        self.feed(jobs)
+        self.cards(("0", "500"))
+        self.rounds(100, every=3600)
+        self.assertEqual(self.bodies(), ["exp-0001 的第 1 张卡空着，至少 3 天"])
+        self.store.prune(1, self.now[0])
+        self.rounds(3, every=3600)
+        self.sampler.stop()
+        self.sampler = self.make()  # and not after a restart
+        self.keep_events()
+        self.feed(jobs)
+        self.rounds(3, every=3600)
+        self.assertEqual([body for _, body, _ in self.events], ["exp-0001 的第 1 张卡空着，已经 1 小时"])
+
+    def test_one_whose_beginning_nobody_saw(self):
+        self.keep_events()
+        jobs = self.add_jobs(("pt-aaaa0001", "u1", 1))
+        jobs[0]["started"] = NOW - 86400
+        self.feed(jobs)
+        self.cards(("0", "500"))
+        self.rounds(6)
+        self.assertEqual([body for _, body, _ in self.events], ["exp-0001 的第 1 张卡空着，至少 5 分钟"])
+
+    def test_only_when_turned_on(self):
+        self.cfg.update({"notify": {"gpu_idle": False}})
+        self.feed(self.add_jobs(("pt-aaaa0001", "u1", 1)))
+        self.cards(("0", "500"))
+        self.rounds(3)
+        self.assertEqual((len(self.bodies()), self.events), (1, []))
+
+    def test_the_verdict_is_that_of_the_pages(self):
+        rng = random.Random(7)
+        jobs = self.add_jobs(*[("pt-aaaa%04d" % i, "u%d" % i, 1 + i % 2) for i in range(12)])
+        for j in jobs:
+            j["started"] = NOW - rng.choice((0, 600, 3600, 86400))
+        self.feed(jobs)
+        level = {}
+
+        def answer(name, worker):
+            rows = []
+            for i in range(2):
+                old = level.get((worker, i), (80, 60000))
+                level[worker, i] = old if rng.random() < .8 else (rng.choice((0, 3, 40, 90)), rng.choice((100, 60000)))
+                rows.append(row(i, "GPU-%d" % i, str(level[worker, i][0]), "0", used=str(level[worker, i][1])))
+            return terminal(rows)
+        self.sco.answer = answer
+        seen = set()
+        for _ in range(60):
+            if rng.random() < .9:  # else the computer slept
+                self.rounds()
+            else:
+                self.now[0] += rng.choice((600, 4000))
+            cfg, now = self.cfg.get(), self.now[0]
+            runs = [mock.Mock(key="%s:%s" % (j["name"], j["uid"]), phase="running", ended=None, gpus=j["gpus"],
+                              started=j["started"], created=j["created"], user=ME, quota="SPOT", cluster="c") for j in jobs]
+            for run, j in zip(runs, jobs):
+                run.name, run.uid, run.display_name = j["name"], j["uid"], j["display_name"]
+            page = analytics.matrix_answer(runs, self.store.gpu_samples_since(analytics.matrix_since(now, 24)),
+                                           mock.Mock(of=lambda *a: "p", projects=lambda: []), now, 24, ME,
+                                           cfg["gpu"]["interval_seconds"],
+                                           older=analytics.LookBack(self.store.gpu_samples_since, now))
+            want = {(c["key"], c["state"], c["low_since"]) for c in page["cards"] if c["state"] in ("idle", "stall")}
+            got = {(analytics.card_key(node, i), v.state, round(v.low_since))
+                   for node, _, cards in self.sampler._at_rest(cfg, now) for _, i, v in cards}
+            self.assertEqual(got, {(k, st, round(t)) for k, st, t in want})
+            seen |= {st for _, st, _ in want}
+        self.assertEqual(seen, {"idle", "stall"})
+
+    def test_a_store_that_cannot_be_read(self):
+        self.feed(self.add_jobs(("pt-aaaa0001", "u1", 1)))
+        self.cards(("0", "500"))
+        self.rounds(2)
+        with mock.patch.object(self.store, "gpu_samples_since", side_effect=OSError("gone")), \
+                self.assertLogs("scpanel.gpu", "ERROR"):
+            self.assertEqual(self.bodies(), [])
 
 
 class PersistenceTests(SamplerTestCase):
@@ -691,6 +914,51 @@ class PersistenceTests(SamplerTestCase):
         self.assertFalse(fresh._due(self.cfg.get(), self.now[0] + 60))
         self.assertTrue(fresh._due(self.cfg.get(), self.now[0] + 301))
         self.assertEqual(len(self.sco.exec_calls), 1)
+
+    def test_every_card_is_saved_with_the_round(self):
+        self.feed(self.add_jobs(("pt-aaaa0001", "u1", 2), ("pt-bbbb0001", "u2", 1)))
+
+        def answer(name, worker):
+            if name == "pt-bbbb0001" and self.now[0] > NOW:
+                raise ScoError("server", "gone")
+            return terminal([row(i, "GPU-%s-%d" % (worker[-3:], i), str(10 * i), used="40779", temp="6%d" % i)
+                             for i in range(2)])
+        self.sco.answer = answer
+        self.sampler.run_round()
+        first = "pt-aaaa0001:u1|pt-u1-worker-0"
+        rows = self.store.gpu_samples_since(0)
+        self.assertEqual([(r[1], r[2]) for r in rows], [(n, i) for n in (
+            first, "pt-aaaa0001:u1|pt-u1-worker-1", "pt-bbbb0001:u2|pt-u2-worker-0") for i in range(2)])
+        self.assertEqual(rows[1], (NOW, first, 1, "pt-aaaa0001:u1", 10.0, 50.0, 61.0, 471.4))
+        # The time is that of the point of the trend. A node that did not answer has no reading.
+        self.now[0] += 300
+        self.sampler.run_round()
+        rows = [r for r in self.store.gpu_samples_since(0) if r[0] > NOW]
+        self.assertEqual({r[3] for r in rows}, {"pt-aaaa0001:u1"})
+        self.assertEqual({r[0] for r in rows}, {self.store.gpu_history_since(0)[-1]["t"]})
+
+    def test_a_round_that_cannot_be_saved_leaves_nothing_behind(self):
+        self.feed(self.add_jobs(("pt-aaaa0001", "u1", 1)))
+        with mock.patch.object(gpu, "card_samples", lambda records: [("node", 0)]):
+            self.sampler.run_round()
+        self.assertEqual((self.store.gpu_history_since(0), self.store.latest_gpu_nodes(0),
+                          self.store.gpu_samples_since(0), self.store.kv_get("ws:gpu_round")), ([], [], [], None))
+        # The figures are there all the same.
+        self.assertEqual(self.sampler.status(self.cfg.get(), self.now[0])["summary"]["gpus"], 2)
+
+    def test_nodes_that_say_something_about_now(self):
+        jobs = self.add_jobs(("pt-aaaa0001", "u1", 1), ("pt-aaaa0002", "u2", 1))
+        self.feed(jobs)
+        self.assertEqual(self.sampler.fresh_nodes(self.cfg.get(), NOW), [])
+        self.sampler.run_round()
+
+        def fresh(t):
+            return sorted(n["job"] for n in self.sampler.fresh_nodes(self.cfg.get(), t))
+        self.assertEqual((fresh(NOW + 900), fresh(NOW + 901)), (["pt-aaaa0001", "pt-aaaa0002"], []))
+        self.feed(jobs[1:])  # the other one has ended
+        self.assertEqual(fresh(NOW), ["pt-aaaa0002"])
+        self.cfg.update({"gpu": {"enabled": False}})
+        self.assertEqual(fresh(NOW), [])
 
     def test_another_copy_sampling_recently_skips_this_round(self):
         jobs = self.add_jobs(("pt-aaaa0001", "u1", 1))
@@ -1279,11 +1547,15 @@ class SleepTests(SamplerTestCase):
         self.assertEqual(len(old), 6)
         self.assertTrue(all(r["stale"] for r in old))
         self.assertEqual(st["summary"]["nodes"], 4)  # only readings after the sleep count
-        # "Possibly idle" comes from current readings only, never from the ones eight hours old.
-        current = {r["job"] for r in rows if not r["stale"]}
-        alerts = {a["job"] for a in self.sampler.idle_alerts(self.cfg.get())}
-        self.assertEqual(alerts, current)
-        self.assertEqual(len(current), 4)
+        # What a card does now does not follow from the readings of eight hours ago: it takes two new ones.
+        self.assertEqual(self.sampler.idle_alerts(self.cfg.get()), [])
+        for alerts in (0, 5):  # the other five nodes, then those of the round with the sleep again
+            self.now[0] += 300
+            self.mono[0] += 300
+            self.sampler.run_round()
+            found = {a["body"] for a in self.sampler.idle_alerts(self.cfg.get())}
+            self.assertEqual(len(found), alerts)
+        self.assertTrue(all("至少 10 分钟" in body for body in found), found)
 
     def test_a_sleep_does_not_stretch_the_span(self):
         st = self.run_with_sleep(0.0)
@@ -1488,7 +1760,6 @@ class SummaryTests(unittest.TestCase):
         out = gpu.downsample(pts, 600)
         self.assertEqual(len(out), 600)
         self.assertEqual(out[0]["util"], 50.0)
-        self.assertEqual(gpu.worker_label(worker_of("u1", 3)), "worker-3")
         self.assertEqual(gpu.short_name("NVIDIA A100-SXM4-80GB"), "A100-SXM4-80GB")
 
 

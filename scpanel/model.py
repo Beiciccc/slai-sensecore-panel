@@ -28,6 +28,10 @@ _PHASE_BY_STATE = {
     "DELETED": "deleted",
 }
 
+# No worker has as many cards, cores or GiB, and no job as many workers. A larger number is a mistake that must
+# not spoil the sums, nor fail to fit into the database.
+MAX_NUM = 10 ** 6
+
 _TIME_RE = re.compile(
     r"^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(\.\d+)?\s*(Z|[+-]\d{2}:?\d{2})?$")
 
@@ -57,16 +61,18 @@ def parse_time(value):
 
 
 def _num(value):
-    """'22' / 22 / '7.5' / '230Gi' -> float; anything else -> 0.0."""
-    if isinstance(value, bool):
-        return 0.0
-    if isinstance(value, (int, float)):
-        return float(value)
+    """'22' / 22 / '7.5' / '230Gi' -> float; anything else, and what no job can have -> 0.0."""
     if isinstance(value, str):
         m = re.match(r"^\s*(\d+(?:\.\d+)?)", value)
-        if m:
-            return float(m.group(1))
-    return 0.0
+        value = float(m.group(1)) if m else 0.0
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= MAX_NUM:
+        return 0.0
+    return float(value)
+
+
+def text(value):
+    """``value`` as text that can be stored and sent: half of a surrogate pair, which JSON can carry, becomes "?"."""
+    return str(value or "").encode("utf-8", "replace").decode("utf-8")
 
 
 def _dict(value):
@@ -84,6 +90,12 @@ def phase_of(state, started, ready):
     if state in PENDING_STATES:
         return "queued" if started is None and ready == 0 else "starting"
     return "unknown"
+
+
+def holds_gpus(phase, started):
+    """Whether a job has its GPUs now: it started and is not over. One that is being recovered or
+    stopped still has them."""
+    return phase == "running" or (phase in ACTIVE_PHASES and started is not None)
 
 
 def normalize_job(raw, me="", now=0.0):
@@ -104,12 +116,12 @@ def normalize_job(raw, me="", now=0.0):
         nodes += replicas
         specs = [s for s in _list(role.get("resource_spec")) if isinstance(s, dict)]
         if ri == 0:
-            image = str(role.get("image_path") or "").rstrip("/").rsplit("/", 1)[-1]
+            image = text(role.get("image_path")).rstrip("/").rsplit("/", 1)[-1]
         role_gpus = 0
         for si, rs in enumerate(specs):
             if ri == 0 and si == 0:
-                spec = str(rs.get("name") or "")
-                spec_desc = str(rs.get("description") or "")
+                spec = text(rs.get("name"))
+                spec_desc = text(rs.get("description"))
             ready += int(_num(rs.get("replicas")))
             req = _dict(rs.get("requests")) or _dict(rs.get("limits"))
             role_gpus += int(_num(req.get("nvidia.com/gpu")))
@@ -122,21 +134,21 @@ def normalize_job(raw, me="", now=0.0):
         if replicas > 0:
             per_node[role_gpus] = per_node.get(role_gpus, 0) + replicas
 
-    user = str(ownership.get("user_name") or "")
-    state = str(raw.get("state") or "").upper()
+    user = text(ownership.get("user_name"))
+    state = text(raw.get("state")).upper()
     created = parse_time(raw.get("create_time"))
     started = parse_time(raw.get("start_time"))
-    quota = str(sched.get("quota_type") or "").upper() or "UNKNOWN"
+    quota = text(sched.get("quota_type")).upper() or "UNKNOWN"
     job = {
-        "name": str(raw.get("name") or ""),
-        "uid": str(raw.get("uid") or ""),
-        "display_name": str(raw.get("display_name") or ""),
+        "name": text(raw.get("name")),
+        "uid": text(raw.get("uid")),
+        "display_name": text(raw.get("display_name")),
         "user": user,
         "mine": bool(me) and user == me,
-        "cluster": str(pool.get("name") or ""),
-        "cluster_display": str(pool.get("display_name") or ""),
+        "cluster": text(pool.get("name")),
+        "cluster_display": text(pool.get("display_name")),
         "quota": quota,
-        "priority": str(sched.get("priority") or ""),
+        "priority": text(sched.get("priority")),
         "spec": spec,
         "spec_desc": spec_desc,
         "gpus": gpus,
@@ -158,6 +170,9 @@ def normalize_job(raw, me="", now=0.0):
         "run_s": None,
         "maybe_preempted": False,
     }
+    if job["phase"] == "unknown" and not end_known(job):
+        # All that is known of a state that nobody knows is that the run was still there.
+        job["completed"] = _not_before(job, now)
     return refresh(job, now, me)
 
 
@@ -210,9 +225,27 @@ def is_active(job):
     return job.get("phase") in ACTIVE_PHASES
 
 
+def end_known(job):
+    """Whether the record of a job says when it ended."""
+    return bool(job.get("completed") or job.get("suspended"))
+
+
 def end_time(job):
     """When an inactive job ended (best effort)."""
     return job.get("completed") or job.get("suspended") or job.get("updated")
+
+
+def _not_before(job, t):
+    """``t``, or the last thing that is known to have happened before the end of the job."""
+    return max(x for x in (t, job.get("created"), job.get("started")) if x is not None)
+
+
+def mark_lost(job, last_seen):
+    """A job that nothing is heard of any more: it was there until ``last_seen``, and how it ended nobody knows.
+    The state stays what the platform said last."""
+    job["phase"] = "unknown"
+    job["completed"] = _not_before(job, last_seen)
+    return refresh(job, last_seen)
 
 
 def mark_deleted(job, now, last_seen=None):

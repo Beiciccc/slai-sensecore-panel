@@ -1,0 +1,165 @@
+/* 抢卡 */
+
+.p-spot { flex: 1 0 0px; min-height: 76rem; grid-template: minmax(0, 1fr) / minmax(0, 1fr); align-content: stretch; }
+.s-plan { display: grid; gap: var(--gap); min-width: 0; min-height: 0; }
+.s-column { display: flex; flex-direction: column; gap: var(--gap); min-width: 0; min-height: 0; }
+.s-odds { grid-area: odds; } .s-queue { grid-area: queue; } .s-rhythm { grid-area: beat; } .s-hours { grid-area: hours; }
+.s-plan.is-full { grid-template: minmax(max-content, 7fr) minmax(24rem, 3fr) / 420fr 356fr 446fr; grid-template-areas: "odds odds queue" "beat hours queue"; }
+.s-plan:is(.is-few, .is-tall) { grid-template: minmax(0, 1fr) / 787fr 446fr; }
+.s-plan.is-tall > .s-odds { grid-area: auto; }
+.s-column > .s-odds { flex: 1 0 auto; }
+.s-column > :is(.s-rhythm, .s-hours) { flex: 1 0 24rem; }
+.s-plan.is-one { grid-template: auto minmax(24rem, 1fr) / 446fr 420fr 356fr; grid-template-areas: "odds odds odds" "queue beat hours"; }
+.s-plan.is-one:not(:has(.s-queue)) { grid-template-columns: 787fr 446fr; grid-template-areas: "odds odds" "beat hours"; }
+.s-plan.is-bare { grid-template: minmax(0, 1fr) / 787fr 446fr; grid-template-areas: "odds queue"; }
+.s-plan.is-bare:not(:has(.s-queue)) { grid-template: minmax(0, 1fr) / 1fr; grid-template-areas: "odds"; }
+.s-plan.is-bare > .is-told { align-self: start; }
+.p-spot .waiting-box { flex: 1 0 auto; }
+/* Many clusters: the page is as long as they need. */
+.p-spot:has(.s-odds.is-many) { flex: 1 0 auto; min-height: 0; grid-template-rows: minmax(max-content, 1fr); }
+
+/* The answer is the title of the plate. Its two lines have the choice that goes with them at their end. */
+.s-odds > .panel-head { align-items: flex-start; margin-bottom: 0; }
+.s-odds > .panel-head .panel-end { padding-top: .4rem; }
+.s-answer { flex: 1; min-width: 0; margin-right: -3.2rem; white-space: nowrap; }
+.s-answer h2 { margin: -.4rem 3.2rem 0 0; font-size: 4rem; font-weight: 640; line-height: 1.2; letter-spacing: -.01em; }
+.s-answer h2.is-long { font-size: 2.8rem; line-height: 1.7; }
+.s-length { border-radius: .2rem; font-weight: inherit; letter-spacing: inherit; text-decoration: underline; text-decoration-color: var(--ink-4); text-decoration-thickness: .2rem; text-underline-offset: .2em; }
+.s-length:hover { text-decoration-color: var(--ink); }
+input.s-length { height: 1.2em; padding: 0 .1em; background: var(--well); box-shadow: var(--cut); text-decoration: none; line-height: 1.2; vertical-align: bottom; }
+input.s-length.is-wrong { box-shadow: 0 0 0 2px var(--crit); outline: none; }
+.s-more { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 2rem; margin-top: .5rem; }
+/* What has no room at the end of its second line goes to a further one, which is not seen. */
+.s-why { display: flex; flex-wrap: wrap; height: 2.9rem; overflow: hidden; font-size: 1.9rem; font-weight: 640; line-height: 2.9rem; font-variant-numeric: tabular-nums; }
+.s-why span { overflow: hidden; text-overflow: ellipsis; }
+.s-notes { grid-column: 1 / -1; min-height: 4rem; line-height: 2rem; color: var(--ink-2); white-space: normal; }
+.s-notes .btn { height: 2rem; margin-left: .6rem; padding: 0 .7rem; vertical-align: bottom; }
+.s-submit .copy { color: var(--ink); vertical-align: bottom; }
+.s-submit .copy .ic { opacity: 1; }
+.s-submit .copy:hover { background: var(--hover); }
+.s-mode { grid-area: 1 / 2; display: flex; align-items: center; gap: .9rem; color: var(--ink-2); }
+
+/* The job and the clusters stand on the same columns; the figures of the clusters stand under each other. */
+.s-field { flex: 1 0 auto; display: grid; grid-template-columns: minmax(0, 1fr) repeat(4, auto); column-gap: 2.4rem; margin-top: 1rem; }
+.s-field:has(.s-job) { grid-template-rows: max-content; }
+.s-job { position: relative; grid-column: 1 / -1; height: 4.8rem; }
+.s-job > span { position: absolute; left: 0; top: 0; color: var(--ink-2); font-size: 1.1rem; font-weight: 500; }
+.s-job > .pick { position: absolute; z-index: 1; left: 0; bottom: .2rem; height: 2.5rem; }
+:is(.s-job, .s-mode) .pick select { padding: 0 2.2rem 0 .8rem; color: var(--ink); font-weight: 640; }
+:is(.s-job, .s-mode) .pick .ic { right: .6rem; width: 1.2rem; height: 1.2rem; }
+.job { position: relative; height: 100%; cursor: ew-resize; touch-action: none; }
+.job:focus-visible { outline: none; }
+.job:focus-visible::after { content: ''; position: absolute; inset: 1.55rem -.3rem -.05rem calc(var(--from) - .3rem); border-radius: .4rem; outline: 2px solid var(--pick); }
+.s-lane { grid-column: 1 / -1; display: grid; grid-template: auto minmax(12rem, 1fr) / subgrid; align-items: last baseline; padding-top: 1.2rem; }
+.s-who { display: flex; align-items: baseline; gap: 1.2rem; min-width: 0; padding-bottom: .6rem; white-space: nowrap; }
+.s-who > span { color: var(--ink-2); font-size: 1.2rem; }
+.s-who .mood { color: var(--ink); vertical-align: bottom; }
+.s-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 1.5rem; font-weight: 640; }
+.s-name:hover { text-decoration: underline; text-decoration-color: var(--line-2); text-underline-offset: .3em; }
+/* The words above, the figure below them on the line of the name: read from top to bottom they are one sentence. */
+.s-fig { padding-bottom: .6rem; text-align: right; white-space: nowrap; }
+.s-fig p { display: flex; align-items: baseline; justify-content: flex-end; gap: .3rem; }
+.s-fig:not(.is-main) p { padding-top: .7rem; }                       /* so that all the words stand on one line above the largest figure */
+.s-fig .num { font-size: 2rem; }
+.s-fig.is-main .num { font-size: 2.8rem; }
+.s-fig :is(small, span) { color: var(--ink-2); font-size: 1.2rem; font-weight: 500; }
+.s-lane:not(.is-best) :is(.num, .s-name) { color: var(--ink-2); }
+.s-cells { position: relative; grid-column: 1 / -1; align-self: stretch; border-radius: var(--r-tray); box-shadow: var(--cut); }
+.s-cells > div { position: absolute; inset: 0; }
+/* The one that was asked about on another page. */
+.is-meant .s-cells { box-shadow: var(--cut), 0 0 0 .2rem var(--pick); }
+/* Where only the waits are known there are two figures to a cluster. */
+.is-blind .s-answer { flex: none; margin-right: 0; }
+.is-blind .s-field { grid-template-columns: minmax(0, 1fr) repeat(2, auto); }
+.is-blind .s-fig.is-main { grid-column: 3; }
+.s-lane.is-silent { grid-template-rows: auto minmax(7rem, 1fr); }
+.is-silent .s-cells { display: grid; place-items: center; background: var(--well); color: var(--ink-2); }
+.s-cells-key { display: flex; flex: none; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .4rem 2rem; padding-top: .8rem; color: var(--ink-2); font-size: 1.2rem; }
+
+/* the queue */
+.s-queue > .panel-head:not(:has(h3)) { position: absolute; z-index: 1; top: 1.2rem; right: var(--pad); margin: 0; }
+/* Its three lines stand on those of the answer. */
+.s-sum .fig { margin: -.4rem 0 0; line-height: 4.8rem; }
+.s-sum p { line-height: 2rem; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.s-sum p span { display: inline-block; }
+.s-sum .s-soon { margin-top: .5rem; color: var(--ink); font-size: 1.5rem; font-weight: 640; line-height: 2.9rem; white-space: nowrap; }
+/* Many requests share the room among themselves. Few need less than there is, and the curve, if there is one, gets the rest. */
+.s-top { flex: 1 0 auto; display: flex; flex-direction: column; min-height: 9rem; max-height: 40rem; }
+.s-due { flex: 1 0 9rem; display: flex; margin: 1rem .8rem 0; }
+/* A long queue has a column for the names of its projects: the figure stands above it, and the curve begins beside. */
+.is-tight .s-top { flex: 1 0 15rem; display: grid; max-height: 21rem; }
+.is-tight .s-top > * { grid-area: 1 / 1; }
+.is-tight .s-due { margin-top: 0; }
+.is-tight .s-sum { z-index: 1; justify-self: start; align-self: start; pointer-events: none; }
+.s-group { flex: calc(var(--n) * 8) 1 0; display: flex; flex-direction: column; min-height: max(calc(3.6rem + var(--n) * .55rem), calc(4rem + var(--names) * 1.3rem)); }
+.s-top ~ .s-group { max-height: calc(3.6rem + var(--n) * 3rem); }
+.s-group-head { display: flex; align-items: baseline; gap: .8rem; flex: none; height: 2.8rem; padding: .6rem .8rem 0 0; white-space: nowrap; }
+.s-group-head span { color: var(--ink-2); font-size: 1.2rem; font-variant-numeric: tabular-nums; }
+.s-group-head span:nth-child(3) { margin-left: auto; font-size: 1.1rem; }
+.s-tray { position: relative; display: flex; flex: 1; min-width: 0; min-height: 0; padding: .4rem .8rem; border-radius: var(--r-tray); background: var(--well); box-shadow: var(--cut); }
+.s-clock { position: relative; flex: none; height: 2.2rem; }
+.s-clock span { position: absolute; bottom: 0; transform: translateX(-50%); color: var(--ink-3); font-size: 1.1rem; font-weight: 500; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.s-clock :is(.is-now, .is-day) { color: var(--ink-2); }
+.s-key { margin-top: .8rem; }
+
+.due { --c: var(--ink); }
+.due-n { font-size: 1.6rem; font-stretch: 112%; font-weight: 640; letter-spacing: -.025em; fill: var(--ink); }
+.ahead-past { fill: none; stroke: var(--c); stroke-width: 1; opacity: .75; }
+.ahead-range { stroke: var(--c); stroke-width: 1.25; opacity: .6; }
+.ahead-now { stroke: var(--ink); stroke-width: 1.5; }
+.ahead-card { fill: var(--well); stroke: var(--c); }
+.ahead-later { fill: none; stroke: var(--c); stroke-width: 1.5; }
+.ahead-far { stop-color: var(--well); }
+.ahead-late { fill: var(--warn); stroke: var(--well); stroke-width: 3; paint-order: stroke; }
+.ahead-at { font: 500 1.1rem var(--font); fill: var(--ink-2); font-variant-numeric: tabular-nums; }
+/* The hairlines stop where a name stands. */
+.ahead-name { font: 500 1.1rem var(--font); fill: var(--ink-2); stroke: var(--well); stroke-width: .3rem; paint-order: stroke; }
+.ahead-row { transition: opacity .12s; }
+.ahead.has-focus .ahead-row:not(.is-lit) { opacity: .3; }
+
+.s-request { flex: 1 0 auto; display: grid; grid-template: auto auto minmax(calc(3.5rem + var(--cards) * .5rem), 1fr) / minmax(0, 1fr) auto; column-gap: 1.2rem; align-items: baseline; max-height: calc(11.4rem + var(--cards) * 1.2rem); padding: 1.4rem 0 0; white-space: nowrap; }
+.s-request-name { display: flex; align-items: center; gap: .7rem; min-width: 0; text-align: left; }
+.s-request-name b { overflow: hidden; text-overflow: ellipsis; font-size: 1.5rem; font-weight: 640; }
+.s-request-name:hover b { text-decoration: underline; text-decoration-color: var(--line-2); text-underline-offset: .3em; }
+.s-request-at { text-align: right; }
+.s-request-at .num { margin-right: .5rem; font-size: 2rem; }
+.s-request-note { grid-column: 1 / -1; display: flex; justify-content: space-between; gap: 1rem; min-width: 0; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.s-request-note span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.s-request .s-tray { grid-column: 1 / -1; align-self: stretch; margin-top: .7rem; }
+
+/* three days, and the hours of the day: the clusters stand on the same lines in both */
+.s-rhythm .legend { gap: .3rem 1rem; font-size: 1.1rem; }
+.s-beats { flex: 1 1 auto; display: grid; grid-auto-rows: minmax(7.8rem, 1fr); gap: .6rem; margin-bottom: 1.4rem; }
+.s-beat { display: flex; flex-direction: column; min-width: 0; }
+.s-beat-head { display: flex; align-items: baseline; gap: 1rem; flex: none; height: 2.2rem; line-height: 2.2rem; white-space: nowrap; }
+.s-beat-head > b { max-width: 60%; overflow: hidden; text-overflow: ellipsis; }
+/* As in the second line of the answer: a part that has no room beside the name is not seen. */
+.s-beat-head p { flex: 1; display: flex; flex-wrap: wrap; min-width: 0; height: 100%; overflow: hidden; font-size: 1.3rem; font-variant-numeric: tabular-nums; }
+.s-span { color: var(--ink-2); font-size: 1.2rem; font-variant-numeric: tabular-nums; }
+.beat-mine { fill: var(--ink); }
+.beat-rest { fill: var(--strip); }
+.beat-sign { fill: var(--crit); }
+.beat-said { font: 500 1.1rem var(--font); fill: var(--ink-2); }
+.grid-day { stroke: var(--line-2); shape-rendering: crispEdges; }
+.hours-one { fill: var(--m1); }
+.hours-one.is-best { fill: var(--m4); }
+.hours-one.is-few { opacity: .45; }
+.hours .ref { stroke: var(--ink-2); }
+.hours .is-ref { fill: var(--ink); font-weight: 640; }
+
+/* Beside the answer the queue has its menu on the same line. */
+@media screen and (min-width: 1440px) { .s-plan:not(.is-one) .s-queue > .panel-head:not(:has(h3)) { top: 1.5rem; } }
+/* Below each other in a smaller window: the answer first. */
+@media screen and (max-width: 1439px) {
+  .p-spot { flex: none; min-height: 0; }
+  .p-spot:has(.is-bare) { flex: 1 0 auto; }
+  .s-plan.s-plan { grid-template: auto auto minmax(26rem, auto) / 51fr 49fr; grid-template-areas: "odds odds" "queue hours" "beat beat"; }
+  .s-plan.is-full { grid-template: auto minmax(28rem, 1fr) minmax(28rem, 1fr) / 51fr 49fr; grid-template-areas: "odds odds" "queue beat" "queue hours"; }
+  .s-plan:is(.is-tall, .is-one):not(:has(.s-queue)) { grid-template: auto minmax(34rem, auto) / 60fr 40fr; grid-template-areas: "odds odds" "beat hours"; }
+  .s-plan.is-tall:has(.s-odds.is-many):has(.s-queue) { grid-template: auto auto auto / 60fr 40fr; grid-template-areas: "odds odds" "queue queue" "beat hours"; }
+  .s-plan.is-bare.is-bare { grid-template: auto minmax(max-content, 1fr) / 1fr; grid-template-areas: "odds" "queue"; }
+  .s-plan.is-bare.is-bare:not(:has(.s-queue)) { grid-template: minmax(max-content, 1fr) / 1fr; grid-template-areas: "odds"; }
+  .s-column { display: contents; }
+  .s-plan.is-tall > .s-odds { grid-area: odds; }
+  .s-group { min-height: calc(3.6rem + var(--n) * var(--row)); }
+}

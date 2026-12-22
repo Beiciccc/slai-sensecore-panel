@@ -4,10 +4,13 @@ Every invocation goes through :meth:`Sco.run`, which checks the allowlist
 before any process is started. Output parsers for the JSON and table formats
 printed by ``sco`` also live here.
 
-The one exception to "list and describe only" is ``acp jobs exec``, used to read
-GPU figures with nvidia-smi. It is not reachable through :meth:`Sco.run`: only
-:meth:`Sco.gpu_query` may start it, with a fixed argument shape (validated names,
-no other flags) and a constant command line typed into the container shell.
+Two commands are not reachable through :meth:`Sco.run`, each with one method that may
+start it, with a fixed argument shape (validated names, no other flags):
+
+- ``acp jobs exec``, used to read GPU figures with nvidia-smi: :meth:`Sco.gpu_query`, with
+  a constant command line typed into the container shell.
+- ``acp jobs stream-logs``, which only reads but never ends by itself:
+  :meth:`Sco.stream_logs`, whose handle makes sure that it is stopped.
 """
 
 import calendar
@@ -44,6 +47,8 @@ ALLOWED_COMMANDS = (
 )
 # Allowed only through Sco.gpu_query (see check_exec_command); Sco.run refuses it.
 EXEC_COMMAND = ("acp", "jobs", "exec")
+# Allowed only through Sco.stream_logs (see check_logs_command); Sco.run refuses it.
+LOGS_COMMAND = ("acp", "jobs", "stream-logs")
 FORBIDDEN_FLAGS = ("--debug",)
 
 ACTIVE_STATES = (
@@ -150,7 +155,23 @@ MAX_EXEC_CONCURRENCY = 6
 # Rows and columns of the pseudo-terminal, wide enough that nothing wraps.
 _WINSIZE = struct.pack("HHHH", 60, 240, 0, 0)
 
-UNSUPPORTED_TTY = "本平台暂不支持显卡采样（sco exec 需要伪终端，Windows 上还没有实现）"
+UNSUPPORTED_TTY = "本平台暂不支持显卡采样，sco exec 要用伪终端，Windows 上还没有实现"
+
+# ---------------------------------------------------------------- log stream
+#
+# Tried by hand on the platform, `sco acp jobs stream-logs` says nothing for some two seconds,
+# then prints about the last 1000 lines of a running job, and then the new ones as they come.
+# It does not end by itself, not even without --follow, so a thread reads it and it is killed
+# as soon as nobody needs it any more.
+
+STREAM_IDLE = 30.0  # seconds without a read after which the call is stopped
+STREAM_POLL = 0.2  # how often a running call looks whether it has to stop
+STREAM_BUFFER = 1 << 20  # bytes held for the reader; past this the tool has to wait
+STREAM_EXIT_WAIT = 2.0  # from the end of the output to the exit of the process
+STREAM_KILL_WAIT = 5.0  # until a killed process is gone
+# How an error message of sco itself starts. When it fails, that is the last line it prints.
+_ERROR_STARTS = (b'{"level":"error"', b'{"level":"fatal"')
+_ERROR_MAX = 1 << 16
 
 _ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][0-9A-Za-z]|\x1b[@-Z\\-_=>]")
 
@@ -179,12 +200,15 @@ def _check_flags(args):
 def check_command(args):
     """Raise ScoError(kind="forbidden_command") unless ``args`` is an allowed read-only call.
 
-    ``acp jobs exec`` is always refused here; only :meth:`Sco.gpu_query` may run it.
+    ``acp jobs exec`` and ``acp jobs stream-logs`` are always refused here; only
+    :meth:`Sco.gpu_query` and :meth:`Sco.stream_logs` may run them.
     """
     if not isinstance(args, (list, tuple)) or not args or not all(isinstance(a, str) for a in args):
         raise ScoError("forbidden_command", "invalid argument list")
     if tuple(args[:len(EXEC_COMMAND)]) == EXEC_COMMAND:
         raise ScoError("forbidden_command", "exec is only allowed through the GPU query")
+    if tuple(args[:len(LOGS_COMMAND)]) == LOGS_COMMAND:
+        raise ScoError("forbidden_command", "stream-logs is only allowed through the log view")
     if not any(tuple(args[:len(path)]) == path for path in ALLOWED_COMMANDS):
         raise ScoError("forbidden_command", "not an allowed read-only command: %s" % " ".join(args[:3]))
     _check_flags(args)
@@ -207,6 +231,24 @@ def check_exec_command(args):
         ok = args[6].startswith("--profile=") and _PROFILE_RE.fullmatch(args[6].split("=", 1)[1])
     if not ok:
         raise ScoError("forbidden_command", "unexpected exec arguments")
+    _check_flags(args)
+
+
+def check_logs_command(args):
+    """Raise ScoError(kind="forbidden_command") unless ``args`` is exactly
+    ``acp jobs stream-logs --workspace-name=<ws> <job> [--profile=<p>]`` with every value
+    matching its strict pattern."""
+    if not isinstance(args, (list, tuple)) or not all(isinstance(a, str) for a in args):
+        raise ScoError("forbidden_command", "invalid argument list")
+    if len(args) not in (5, 6) or tuple(args[:3]) != LOGS_COMMAND:
+        raise ScoError("forbidden_command", "unexpected stream-logs arguments")
+    ws_flag, job = args[3], args[4]
+    ok = (ws_flag.startswith("--workspace-name=") and _WORKSPACE_RE.fullmatch(ws_flag.split("=", 1)[1])
+          and JOB_NAME_RE.fullmatch(job))
+    if ok and len(args) == 6:
+        ok = args[5].startswith("--profile=") and _PROFILE_RE.fullmatch(args[5].split("=", 1)[1])
+    if not ok:
+        raise ScoError("forbidden_command", "unexpected stream-logs arguments")
     _check_flags(args)
 
 
@@ -252,6 +294,46 @@ def classify_error(message):
     if "timeout" in low or "timed out" in low or "deadline exceeded" in low:
         return "timeout"
     return "server"
+
+
+# What a failure means, for a person. The words of the platform itself are mostly English.
+KIND_TEXT = {
+    "auth": "平台不认这个 AccessKey",
+    "timeout": "连不上平台，检查网络",
+    "not_found": "平台上没有要找的东西",
+    "rate_limited": "问得太频繁，平台暂时不答",
+    "too_large": "平台的回答太大，读不完",
+    "server": "平台出错了",
+    "parse": "读不懂平台的回答",
+    "not_installed": "没有找到 sco",
+    "forbidden_command": "面板不许自己运行这个命令",
+}
+
+
+def is_barred(kind, message):
+    """Whether the platform knows the account and refuses it all the same: 403, and not for want of a sign-in.
+    js/core/status.js has the same rule."""
+    said = (message or "").lower()
+    return (kind == "auth" and bool(re.search(r"\b403\b|forbidden|permission denied", said))
+            and not re.search("signature|access.?key|credential", said))
+
+
+def explained(kind, message, missing=None):
+    """Why a call failed, for a person: a sentence for the ``kind`` in front of what was said. A message in Chinese
+    is one of the panel's own and needs none, but that nothing came back does not say what to do. ``missing``: what
+    it means that nothing was found."""
+    message = str(message or "").strip()
+    if kind != "timeout" and re.search("[\u4e00-\u9fff]", message):
+        return message
+    text = "平台没有给这个账号权限" if is_barred(kind, message) else KIND_TEXT.get(kind, "平台出错了")
+    if kind == "not_found" and missing:
+        text = missing
+    return "%s：%s" % (text, message) if message and message != kind else text
+
+
+def source_fault(source, kind, message):
+    """Why one of the sources of metrics.SOURCE_NAMES was not read, for a person."""
+    return explained(kind, message, "没有这个 AFS 卷或目录" if source == "afs" else "没有这个工作空间")
 
 
 def _short(text, limit=300):
@@ -796,8 +878,125 @@ def taskkill_tree(pid):
     return result.returncode == 0
 
 
+def _read_pipe(pipe, on_text):
+    """Hand everything that comes out of ``pipe`` to ``on_text``, until its end."""
+    with pipe:
+        while True:
+            try:
+                data = os.read(pipe.fileno(), 65536)
+            except OSError:
+                return
+            if not data:
+                return
+            on_text(data)
+
+
+def _exit_code(proc, timeout):
+    """Exit code of ``proc``, or None if it is still running after ``timeout`` seconds."""
+    try:
+        return proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None
+
+
+def _may_be_error(line):
+    """Whether ``line`` (bytes, possibly cut short) can be the error sco fails with."""
+    line = line.lstrip()
+    return 0 < len(line) <= _ERROR_MAX and any(line.startswith(s) or s.startswith(line) for s in _ERROR_STARTS)
+
+
+class LogStream:
+    """A running ``acp jobs stream-logs`` call, as :meth:`Sco.stream_logs` returns it.
+
+    A thread collects what the call prints and :meth:`read` hands it over. The call is
+    stopped, and its process group killed, by :meth:`close`, by Sco.kill_all, and when nobody
+    has read for STREAM_IDLE seconds, so that a forgotten one does not go on for ever.
+    """
+
+    def __init__(self, run, exiting=lambda: False, clock=time.monotonic):
+        self._exiting = exiting
+        self._clock = clock
+        self._cond = threading.Condition()
+        self._buf = bytearray()
+        self._error = None
+        self._closed = self._idle = False  # why the call has to end
+        self._over = False  # it has to end
+        self._done = False  # it has ended
+        self._readers = 0
+        self._read_at = clock()
+        self._thread = threading.Thread(target=self._collect, args=(run,), name="sco-logs", daemon=True)
+        self._thread.start()
+
+    def _collect(self, run):
+        error = None
+        try:
+            run(self._on_text, self._stopped)
+            if self._idle:
+                error = ScoError("timeout", "日志超过 %d 秒没有人读取，已断开" % STREAM_IDLE)
+        except ScoError as e:
+            error = e
+        except Exception as e:
+            # Only the type: the text of the error could quote the log.
+            log.warning("stream-logs failed: %s", type(e).__name__)
+            error = ScoError("server", "内部错误：%s" % type(e).__name__)
+        with self._cond:
+            self._error, self._done = error, True
+            self._cond.notify_all()
+
+    def _stopped(self):
+        """Whether the call has to end. True once is true for good: the text that comes after
+        that is dropped, so nothing may follow it."""
+        with self._cond:
+            if not self._over:
+                self._idle = not self._readers and self._clock() - self._read_at >= STREAM_IDLE
+                self._over = self._closed or self._idle or self._exiting()
+            return self._over
+
+    def _on_text(self, data):
+        with self._cond:
+            # When the reader is behind, the tool waits. Dropping text instead could lose the
+            # line that says that a private key follows, which the masking in logs.py needs.
+            while len(self._buf) >= STREAM_BUFFER and not self._stopped():
+                self._cond.wait(STREAM_POLL)
+            if not self._stopped():
+                self._buf += data
+                self._cond.notify_all()
+
+    def read(self, timeout=0.0, limit=STREAM_BUFFER):
+        """What was printed since the last call, at most ``limit`` bytes of it; None when nothing
+        came within ``timeout`` seconds, b"" at the end of the output. Raises ScoError when sco
+        failed, once everything printed before that has been read."""
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            self._readers += 1
+            try:
+                while not (self._buf or self._done or self._closed):
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        return None
+                    self._cond.wait(left)
+                data = bytes(self._buf[:limit])
+                del self._buf[:limit]
+                self._cond.notify_all()
+            finally:
+                self._readers -= 1
+                self._read_at = self._clock()
+            if not data and self._error is not None and not self._closed:
+                raise ScoError(self._error.kind, self._error.message)
+            return data
+
+    def close(self):
+        """Stop the call and wait until its processes are gone; does nothing the second time."""
+        with self._cond:
+            self._closed = True
+            self._buf.clear()
+            self._cond.notify_all()
+        self._thread.join(STREAM_KILL_WAIT)
+
+
 class Sco:
-    """Read-only sco client. Subclasses may override :meth:`_exec` and :meth:`_exec_tty` only."""
+    """Read-only sco client. Subclasses may override :meth:`_exec`, :meth:`_exec_tty` and
+    :meth:`_stream` only."""
 
     def __init__(self, path="", profile="", timeout=DEFAULT_TIMEOUT):
         self.path = path
@@ -821,8 +1020,9 @@ class Sco:
     def executable(self):
         return find_executable(self.path)
 
-    # Low-level execution: returns (returncode, stdout, stderr).
-    def _exec(self, args, timeout):
+    def _start(self, args, **kwargs):
+        """Start sco in a process group of its own. The process is in ``_procs``, where
+        kill_all finds it, until the caller takes it out again."""
         exe = self.executable()
         if not exe:
             raise ScoError("not_installed", "找不到 sco 可执行文件")
@@ -831,7 +1031,6 @@ class Sco:
         # Table output prints times in the local zone; ask for UTC. Go ignores TZ on
         # Windows, so the parser applying the printed UTC offset is what makes times right.
         env["TZ"] = "UTC"
-        kwargs = {}
         if _WINDOWS:
             # No console window may flash up when the windowless desktop app runs sco.exe.
             kwargs["creationflags"] = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
@@ -842,11 +1041,15 @@ class Sco:
                 raise ScoError("server", "面板正在退出")
             try:
                 proc = subprocess.Popen([exe] + list(args), stdin=subprocess.DEVNULL,
-                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                        env=env, **kwargs)
+                                        stdout=subprocess.PIPE, env=env, **kwargs)
             except OSError as e:
                 raise ScoError("not_installed", "无法启动 sco：%s" % e.strerror)
             self._procs.add(proc)
+        return proc
+
+    # Low-level execution: returns (returncode, stdout, stderr).
+    def _exec(self, args, timeout):
+        proc = self._start(args, stderr=subprocess.PIPE)
         try:
             out, err = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -884,6 +1087,49 @@ class Sco:
             raise ScoError("not_installed", "无法启动 sco")
         return text
 
+    # Low-level log stream: hands everything sco prints to ``on_text`` (bytes, cut anywhere)
+    # until ``stopped()`` is true or the output ends. Only stream_logs calls it, after
+    # check_logs_command, on a thread of its own.
+    def _stream(self, args, on_text, stopped):
+        # Both outputs in one pipe: it is not documented which of them carries the log.
+        proc = self._start(args, stderr=subprocess.STDOUT, bufsize=0)
+        held = bytearray()  # the last line, as long as it can turn out to be sco's own error
+        passed = False  # whether anything was handed over yet
+
+        def feed(data):
+            nonlocal passed
+            held.extend(data)
+            last = held.rfind(b"\n", 0, len(held.rstrip())) + 1
+            cut = last if _may_be_error(bytes(held[last:])) else len(held)
+            if cut:
+                passed = True
+                on_text(bytes(held[:cut]))
+                del held[:cut]
+
+        # A thread, because a pipe cannot be waited for with a time limit on every system.
+        reader = threading.Thread(target=_read_pipe, args=(proc.stdout, feed), name="sco-logs-pipe", daemon=True)
+        rc = None
+        try:
+            reader.start()
+            while reader.is_alive() and not stopped():
+                reader.join(STREAM_POLL)
+            if not reader.is_alive():
+                rc = _exit_code(proc, STREAM_EXIT_WAIT)
+        finally:
+            if rc is None:
+                self._stop(proc, reader)
+            with self._procs_lock:
+                self._procs.discard(proc)
+        if rc is None or stopped():
+            return
+        msg = error_from_output("", held.decode("utf-8", "replace"))
+        if msg is not None and (rc != 0 or not passed):
+            raise ScoError(classify_error(msg), _short(msg))
+        if held:
+            on_text(bytes(held))
+        if rc != 0:
+            raise ScoError("server", "sco 退出码 %d" % rc)
+
     @staticmethod
     def _signal(proc):
         if _WINDOWS:
@@ -901,6 +1147,20 @@ class Sco:
                 proc.kill()
         except OSError:
             pass
+
+    def _stop(self, proc, reader):
+        """Kill the process group of ``proc``, whose output ``reader`` reads. A child that is being
+        started at that moment can survive, so this goes on until the pipe is closed, which all
+        of them hold."""
+        deadline = time.monotonic() + STREAM_KILL_WAIT
+        while True:
+            self._signal(proc)
+            if reader.is_alive():
+                reader.join(STREAM_POLL)
+            if not reader.is_alive() or time.monotonic() >= deadline:
+                break
+        # Not before: as long as nobody has waited for it, the number of its group stays its own.
+        _exit_code(proc, STREAM_KILL_WAIT)
 
     @classmethod
     def _kill(cls, proc):
@@ -1069,6 +1329,26 @@ class Sco:
         detail = _short(lines[-1]) if lines else "sco 没有输出"
         kind = classify_error(detail)
         raise ScoError("login" if kind == "server" else kind, "没能进入容器：%s" % detail)
+
+    def stream_logs(self, workspace, name):
+        """Follow the log of one running job; returns a :class:`LogStream`.
+
+        This is the only way to start ``acp jobs stream-logs``. The job and workspace names
+        must match strict patterns. Returns at once: sco starts on the stream's own thread,
+        and what goes wrong there is raised by the stream's ``read``.
+        """
+        if not JOB_NAME_RE.fullmatch(name or ""):
+            raise ScoError("not_found", "非法任务名")
+        if not _WORKSPACE_RE.fullmatch(workspace or ""):
+            raise ScoError("forbidden_command", "非法工作空间名")
+        args = ["acp", "jobs", "stream-logs", "--workspace-name=%s" % workspace, name]
+        if self.profile:
+            args.append("--profile=%s" % self.profile)
+        check_logs_command(args)
+        if self._closed:
+            raise ScoError("server", "面板正在退出")
+        return LogStream(lambda on_text, stopped: self._stream(args, on_text, stopped),
+                         exiting=lambda: self._closed)
 
     def list_cci_apps(self, workspace, me=""):
         return parse_cci(self.run(["cci", "apps", "list", "-w", workspace, "--page-size", "500"]), me)

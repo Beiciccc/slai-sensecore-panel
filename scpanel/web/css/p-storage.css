@@ -1,0 +1,121 @@
+/* 存储: AFS at the left, the object storage at the right; a side that has nothing to show becomes a line below the other */
+
+.p-storage { flex: 1 0 0px; min-height: 66rem; grid-template: minmax(0, 1fr) / minmax(0, 1fr) 42.6rem; align-content: stretch; }
+.p-storage:has(> .is-strip) { grid-template: minmax(0, 1fr) auto / minmax(0, 1fr); }
+.p-storage .is-strip { flex-direction: row; align-items: center; gap: 1.2rem; }
+.p-storage .is-strip > .ic { flex: none; width: 2rem; height: 2rem; color: var(--ink-3); }
+.p-storage .is-strip > p { flex: 1; min-width: 0; color: var(--ink-2); }
+.p-storage .panel:not(.is-strip) { padding: 1.3rem 1.8rem 1.1rem; }
+.p-storage .panel-head { align-items: flex-start; margin-bottom: 0; }
+.p-storage .panel-end { padding-top: .3rem; }
+/* Whatever a head holds, it is as high as the others and its words stand at the same height above its foot: one line through both plates. */
+.p-storage .lead { flex: 1; min-width: 0; min-height: 8.1rem; padding-top: .4rem; }
+.p-storage .lead::after { content: ""; margin-bottom: 1rem; }
+
+/* AFS */
+.afs { container: afs / inline-size; }
+.p-storage .big > small { margin: 0 .8rem 0 .3rem; color: var(--ink-2); font: 400 1.9rem var(--font); letter-spacing: 0; }
+.afs .big i { margin-right: .6rem; }
+.afs .big i:last-child { margin-right: 0; }
+.afs-what { display: flex; align-items: center; gap: .5rem; }
+.afs-what i { margin-left: .4rem; font-size: 1.3rem; font-weight: 500; }
+.afs-late { display: flex; align-items: center; gap: .6rem; margin: -.4rem 0 1rem; color: var(--ink-2); }
+.afs > .sockets.is-late .field { animation: breathe 2.4s infinite; }
+
+.layers .edge { stroke: var(--line-2); stroke-width: 1; shape-rendering: crispEdges; }
+.layers .ground { fill: var(--m0); }
+.layers .cuts { fill: none; stroke: var(--surface); }
+.layers .well { fill: var(--well); stroke: var(--line-2); }
+.layers .cells { fill: var(--m2); }
+.layers .cells.is-new { fill: var(--m4); }
+.layers .slots { fill: none; stroke: var(--line-2); }
+.layers .slots.is-odd { fill: var(--line); }
+.layers .slots.is-gone { stroke: var(--ink-3); }
+.layers .dated text { fill: var(--ink-2); font: 500 1.1rem var(--font); font-variant-numeric: tabular-nums; }
+.layers .trend, .layers .ahead { fill: none; stroke: var(--ink); stroke-width: 2; }
+.layers .ahead { stroke-dasharray: 5 4; }
+.layers .ahead.is-if { stroke-width: 1.5; }
+.layers.is-asked :is(.ahead:not(.is-if), .spread) { opacity: .35; }
+.layers .spread { fill: none; stroke: var(--ink-2); stroke-width: 1; }
+.layers .is-first { font-size: 1.3rem; }
+.layers .end { --c: var(--ink); stroke: none; }
+.layers .ref-name.is-ink { fill: var(--ink); }
+.layers .emptied { fill: var(--well); opacity: .78; }
+.layers .ring { fill: none; stroke: var(--pick); stroke-width: 1.5; }
+.is-asked .freeing { opacity: .3; }
+
+/* the object storage */
+.os { container: os / inline-size; }
+.os-total { font-size: 4rem; line-height: .74; letter-spacing: -.015em; }
+.os-total i { margin-left: .4rem; }
+.os-total > small { margin-right: .7rem; color: var(--ink-2); font: 400 1.3rem var(--font); letter-spacing: 0; }
+.os .lead-cap:first-child { margin-left: 0; }
+.os-body { flex: 1; display: flex; flex-direction: column; gap: 1.6rem; min-height: 0; margin-top: .5rem; }
+.os-days { flex: 1 8 14rem; display: flex; flex-direction: column; min-height: 11rem; max-height: 40rem; }
+.os-cap { margin-bottom: .6rem; color: var(--ink-2); font-size: 1.2rem; }
+.os-cap b { margin-right: .9rem; color: var(--ink); font-size: 1.3rem; }
+
+.os-list { flex: 0 1 auto; min-height: 0; overflow: auto; margin: 0 -.8rem; padding: 0 .8rem; }
+.os-row { display: grid; grid-template-columns: minmax(0, 1fr) 5.8rem 6rem 6.8rem 4rem; align-items: center; column-gap: .8rem; width: 100%; height: 2.5rem; text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.os-row > :first-child { text-align: left; }
+.os-row.is-heads { height: 2rem; color: var(--ink-3); font-size: 1.1rem; }
+.os-folder > span { color: var(--ink-2); }
+.os-folder b i { color: var(--ink-3); font-weight: 400; }
+.os-folder > .os-name { display: flex; align-items: center; gap: .7rem; min-width: 0; color: var(--ink); }
+.os-folder.is-inner > .os-name { padding-left: 1.7rem; color: var(--ink-2); }
+.os-name .ic { width: 1.3rem; height: 1.3rem; margin-left: -.2rem; color: var(--ink-3); transition: rotate .2s; }
+[aria-expanded="true"] > .os-name .ic { rotate: 180deg; }
+.os-folder { border-radius: .3rem; }
+.os-folder:is(:hover, .is-lit) { background: var(--hover); }
+.os-bucket + .os-bucket { margin-top: 1.5rem; }
+.os-title { display: flex; align-items: baseline; gap: .8rem; white-space: nowrap; }
+.os-title .lv { align-self: center; flex: none; margin-right: -.2rem; }
+.os-title h3 { min-width: 0; font-size: 1.5rem; font-weight: 640; }
+.os-title > span { flex: none; color: var(--ink-2); font-size: 1.2rem; }
+.os-title > .num, .os-title > .os-again { margin-left: auto; }
+.os-title .num { font-size: 2rem; }
+.os-title .num i { margin-left: .4rem; color: var(--ink-2); font: 500 1.2rem var(--font); letter-spacing: 0; }
+.os-title .num .is-before { margin: 0 .4rem 0 0; }
+.os-say { display: flex; flex-wrap: wrap; column-gap: 1rem; color: var(--ink-2); font-size: 1.2rem; }
+.os-say button { display: inline-flex; align-items: center; gap: .2rem; }
+.os-say button:hover { color: var(--ink); }
+.os-say .ic { width: 1.3rem; height: 1.3rem; }
+.os-key { margin-top: .5rem; }
+.os-hint { display: grid; gap: .5rem; max-width: 40rem; line-height: 1.55; }
+.os-hint p { color: var(--ink-2); font-size: 1.2rem; }
+.os-bar { display: flex; gap: 2px; min-width: 1rem; height: 1.8rem; margin: .7rem 0 .5rem; padding: .2rem; border-radius: .2rem; background: var(--well); box-shadow: var(--cut); }
+.os-bar.is-short { gap: 0; }
+.os-bar i { flex: 1 1 0; min-width: 1px; border-radius: .1rem; background: var(--c); transition: opacity .15s; }
+.os-bar i.is-back { opacity: .35; }
+.os-bar u { flex: none; width: 3rem; margin: -.2rem -.2rem -.2rem 0; background: linear-gradient(90deg, transparent, var(--surface) 85%); }
+.is-stale :is(.os-bar, .os-folder) { opacity: .6; }
+.os-foot { display: flex; align-items: center; justify-content: space-between; gap: 1.2rem; min-height: 3rem; margin: auto -.8rem 0 0; color: var(--ink-3); font-size: 1.2rem; }
+
+/* before the first numbers */
+.os-none { flex: 1; display: grid; align-content: center; justify-items: center; gap: .6rem; padding-bottom: 6rem; text-align: center; color: var(--ink-2); }
+.os-none > .ic { width: 3.2rem; height: 3.2rem; color: var(--ink-3); stroke-width: 1.2; }
+.os-none h3 { color: var(--ink); font-size: 1.9rem; font-weight: 640; }
+.os-none .set-cmd { margin-top: .8rem; }
+.os-slots { display: grid; gap: 1.2rem; margin-top: 1.2rem; }
+.os-slots i { height: 1.8rem; border-radius: .2rem; background: var(--well); box-shadow: var(--cut); }
+
+/* a smaller window: first what is told a second time gives way, then the object storage goes below */
+@media screen and (max-width: 1399px) { .p-storage { grid-template-columns: minmax(0, 1fr) 38rem; } }
+@container afs (max-width: 71.5rem) { .afs .lead { gap: 2.2rem; } .afs .lead-cap { margin-left: -.9rem; } .lead.is-long .is-rate { display: none; } }
+@container os (max-width: 36rem) {
+  .os .lead-cap i, .os-row > :nth-child(3) { display: none; }
+  .os-row { grid-template-columns: minmax(0, 1fr) 5.8rem 6.8rem 4rem; }
+}
+@media screen and (max-width: 1239px) {
+  .p-storage, .p-storage:has(> .is-strip) { flex: none; min-height: 0; grid-template: auto auto / minmax(0, 1fr); }
+  .afs:not(.is-strip) { height: min(60rem, calc(100vh - 12rem)); }
+  /* The page is as high as its content here, and the days must not be as high as a long list. */
+  .p-storage .is-lead .os-days { max-height: 44rem; }
+}
+/* with room: the days at the left, the folders at the right */
+@container os (min-width: 70rem) {
+  .os-body { display: grid; grid-template: minmax(0, 1fr) auto / minmax(0, 1fr) minmax(39rem, 42%); column-gap: 3.2rem; }
+  .os-days { min-height: 26rem; }
+  .is-lead .os-days { max-height: none; }
+  .os-list:first-child, .os-foot { grid-column: 1 / -1; }
+}

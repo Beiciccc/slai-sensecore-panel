@@ -15,7 +15,9 @@
 //   SCPANEL_WEB_INSPECTOR=1 allow the Safari Web Inspector to attach (macOS 13.3+)
 
 import AppKit
+import PDFKit
 import ServiceManagement
+import UniformTypeIdentifiers
 import UserNotifications
 import WebKit
 
@@ -28,12 +30,15 @@ let kReadyTimeout: TimeInterval = 20
 let kStopGrace: TimeInterval = 4
 let kSummaryInterval: TimeInterval = 10
 let kEventsInterval: TimeInterval = 15
-let kEventsPageSize = 100
-let kBaselinePageSize = 500
 let kMaxNotificationsPerBatch = 4
-/// Smallest window content size. The width matches `body { min-width: 880px }` in
-/// scpanel/web/style.css, so the page never needs to scroll sideways.
+/// Smallest window content size at the normal zoom. The pages are laid out for this width and
+/// more (`min-width` in scpanel/web/css/frame.css), so they never need to scroll sideways.
 let kMinContentSize = NSSize(width: 880, height: 520)
+/// Width of the small view under the menu bar icon, and the heights it may ask for.
+let kMiniWidth: CGFloat = 372
+let kMiniHeights: ClosedRange<CGFloat> = 220...720
+let kMiniKeep: TimeInterval = 600
+let kZoomKey = "pageZoom"
 
 let processEnv = ProcessInfo.processInfo.environment
 let demoMode = processEnv["SCPANEL_DEMO"] == "1"
@@ -102,15 +107,22 @@ func activateApp() {
     #endif
 }
 
-/// Grow a window whose content is smaller than kMinContentSize, keeping its top edge in place.
-func growToMinimum(_ w: NSWindow) {
-    let content = w.contentRect(forFrameRect: w.frame)
-    guard content.width < kMinContentSize.width || content.height < kMinContentSize.height else { return }
+/// A zoomed page needs more room for the same content; the screen sets the limit.
+func minimumContentSize(zoom: CGFloat, on screen: NSScreen?) -> NSSize {
+    let room = (screen ?? NSScreen.main)?.visibleFrame.size ?? kMinContentSize
+    return NSSize(width: min(room.width, (kMinContentSize.width * max(0.7, zoom)).rounded(.up)),
+                  height: min(room.height, (kMinContentSize.height * max(0.7, zoom)).rounded(.up)))
+}
+
+/// Grow a window whose content is smaller than its smallest size, keeping its top edge in place.
+func growToMinimum(_ w: NSWindow, animate: Bool = false) {
+    let content = w.contentRect(forFrameRect: w.frame), least = w.contentMinSize
+    guard content.width < least.width || content.height < least.height else { return }
     var grown = content
-    grown.size.width = max(content.width, kMinContentSize.width)
-    grown.size.height = max(content.height, kMinContentSize.height)
+    grown.size.width = max(content.width, least.width)
+    grown.size.height = max(content.height, least.height)
     grown.origin.y -= grown.height - content.height
-    w.setFrame(w.frameRect(forContentRect: grown), display: false)
+    w.setFrame(w.frameRect(forContentRect: grown), display: animate, animate: animate)
 }
 
 /// Direct children of `pid`, as listed by the kernel.
@@ -496,7 +508,7 @@ final class Backend {
 // MARK: - Notification center delegate
 
 final class NotificationRelay: NSObject, UNUserNotificationCenterDelegate {
-    var onOpen: (() -> Void)?
+    var onOpen: ((_ job: String?) -> Void)?
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                 withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
@@ -506,15 +518,16 @@ final class NotificationRelay: NSObject, UNUserNotificationCenterDelegate {
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                 withCompletionHandler completionHandler: @escaping () -> Void) {
         let open = onOpen
-        DispatchQueue.main.async { open?() }
+        let job = response.notification.request.content.userInfo["job"] as? String
+        DispatchQueue.main.async { open?(job) }
         completionHandler()
     }
 }
 
 // MARK: - Application
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate,
-                         WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate, NSPopoverDelegate,
+                         WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, WKScriptMessageHandler {
     let backend = Backend(demo: demoMode)
     let session: URLSession
     let relay = NotificationRelay()
@@ -524,14 +537,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     var window: NSWindow?
     var webView: WKWebView?
     var loadedGeneration = 0
+    var pendingHash: String?       // where to go once the page is there
+    var lastMouseDown: NSEvent?
+
+    let miniPopover = NSPopover()
+    var miniView: WKWebView?
+    var miniGeneration = 0
+    var miniClosedAt = Date.distantPast
+    var miniTimer: Timer?
+
+    /// Each launch gets a new port and token, so nothing is worth keeping on disk. The window and
+    /// the small view share this store, and with it the cookie that opens the panel.
+    let webStore = WKWebsiteDataStore.nonPersistent()
 
     var summary: [String: Any]?
     var summaryFailures = 0
     var summaryInFlight = false
     var lastSummaryLine = ""
 
-    var lastEventId: Int?          // nil until the baseline is known
-    var eventsInFlight = false
+    var lastMessageId = 0          // the backend counts its messages from 1 at every start
+    var messagesSince = 0          // when this backend became ready; part of the identifiers of its notifications
+    var openMessages: [[String: Any]] = []   // what it would tell if it had to stop now
+    var messagesInFlight = false
     var notificationsUsable = false
 
     var timers: [Timer] = []
@@ -586,7 +613,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         backend.start()
 
         timers.append(schedule(kSummaryInterval, repeats: true) { [weak self] in self?.fetchSummary() })
-        timers.append(schedule(kEventsInterval, repeats: true) { [weak self] in self?.pollEvents() })
+        timers.append(schedule(kEventsInterval, repeats: true) { [weak self] in self?.pollMessages() })
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil,
                                                           queue: .main) { [weak self] _ in
             schedule(3, repeats: false) { self?.fetchSummary() }
@@ -637,8 +664,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             replied = true
             NSApp.reply(toApplicationShouldTerminate: true)
         }
-        backend.shutdown { reply() }
-        schedule(kStopGrace + 2, repeats: false) { reply() }
+        lastWords { [weak self] in self?.backend.shutdown { reply() } }
+        schedule(kStopGrace + 3, repeats: false) { reply() }
         return .terminateLater
     }
 
@@ -713,17 +740,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         case .ready:
             summary = nil
             summaryFailures = 0
-            lastEventId = nil
+            lastMessageId = 0
+            openMessages = []
+            messagesSince = Int(Date().timeIntervalSince1970)
+            if miniPopover.isShown { miniPopover.performClose(nil) }
             loadPanel()
             fetchSummary()
-            pollEvents()
+            pollMessages()
             schedule(3, repeats: false) { [weak self] in self?.fetchSummary() }
         case .failed:
             summary = nil
             showErrorPage()
         case .starting:
             summary = nil
-            lastEventId = nil
+            openMessages = []
             if loadedGeneration != backend.generation { showPlaceholder() }
         case .stopped:
             break
@@ -738,13 +768,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     // ------------------------------------------------------------ HTTP helpers
 
-    func apiRequest(_ path: String, method: String = "GET",
+    func apiRequest(_ path: String, method: String = "GET", timeout: TimeInterval = 8,
                     completion: @escaping (_ json: Any?, _ status: Int, _ error: Error?) -> Void) {
         guard backend.state == .ready, let url = URL(string: "http://127.0.0.1:\(backend.port)\(path)") else {
             completion(nil, 0, nil)
             return
         }
-        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         req.httpMethod = method
         req.setValue(backend.token, forHTTPHeaderField: kTokenHeader)
         req.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -795,13 +825,75 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 button.imagePosition = .imageLeading
             }
             button.toolTip = kAppName
+            button.target = self
+            button.action = #selector(statusClicked(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
         statusMenu.delegate = self
         statusMenu.autoenablesItems = false
-        item.menu = statusMenu
         statusItem = item
         rebuildStatusMenu()
         updateStatusDisplay()
+    }
+
+    /// A click shows the small view, a right click (or one with ⌃) the menu. While there is
+    /// nothing to show, every click opens the menu, which says why.
+    @objc func statusClicked(_ sender: Any?) {
+        guard let button = statusItem?.button else { return }
+        let event = NSApp.currentEvent
+        let wantsMenu = event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true
+        if miniPopover.isShown {
+            miniPopover.performClose(nil)
+            if !wantsMenu { return }
+        }
+        if wantsMenu || backend.state != .ready {
+            rebuildStatusMenu()
+            statusMenu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.maxY + 6), in: button)
+            return
+        }
+        // The click that closes a transient popover also arrives here; it must not open it again.
+        if Date().timeIntervalSince(miniClosedAt) < 0.25 { return }
+        showMini(from: button)
+    }
+
+    func showMini(from button: NSStatusBarButton) {
+        let wv = miniView ?? makeMini()
+        if miniGeneration != backend.generation {
+            miniGeneration = backend.generation
+            if let url = URL(string: "http://127.0.0.1:\(backend.port)/#mini") { wv.load(URLRequest(url: url)) }
+        }
+        miniTimer?.invalidate()
+        miniPopover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        activateApp()
+        miniPopover.contentViewController?.view.window?.makeKey()
+    }
+
+    func makeMini() -> WKWebView {
+        let size = NSSize(width: kMiniWidth, height: 480)
+        let wv = makeWebView(NSRect(origin: .zero, size: size))
+        let controller = NSViewController()
+        controller.view = wv
+        miniPopover.contentViewController = controller
+        miniPopover.contentSize = size
+        miniPopover.behavior = .transient
+        miniPopover.animates = true
+        miniPopover.delegate = self
+        miniView = wv
+        return wv
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        miniClosedAt = Date()
+        // The page rests while it is not on screen. After a while its process is given back.
+        miniTimer = schedule(kMiniKeep, repeats: false) { [weak self] in self?.dropMini() }
+    }
+
+    func dropMini() {
+        guard !miniPopover.isShown else { return }
+        miniPopover.contentViewController = nil
+        miniView?.configuration.userContentController.removeAllScriptMessageHandlers()
+        miniView = nil
+        miniGeneration = 0
     }
 
     /// The institute emblem drawn by make_icon, or a system symbol when the bundle lacks it.
@@ -851,7 +943,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         var tip = demoMode ? "\(kAppName)（演示数据）" : kAppName
         if let s = summary, backend.state == .ready {
             if let line = mineLine(s) { tip += "\n" + line }
-            if let ws = s["ws"] as? [String: Any] { tip += "\n全空间：" + countsText(ws) }
+            if let ws = s["ws"] as? [String: Any] { tip += "\n所有人：" + countsText(ws) }
         } else if backend.state == .failed {
             tip += "\n" + clip(backend.errorMessage, 80)
         }
@@ -859,15 +951,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func countsText(_ d: [String: Any]) -> String {
-        return "运行 \(intValue(d["running_jobs"])) 任务 / \(intValue(d["running_gpus"])) 卡 · "
-            + "排队 \(intValue(d["queued_jobs"])) 任务 / \(intValue(d["queued_gpus"])) 卡"
+        return "在跑 \(intValue(d["running_jobs"])) 个任务 / \(intValue(d["running_gpus"])) 张卡 · "
+            + "在排队 \(intValue(d["queued_jobs"])) 个 / \(intValue(d["queued_gpus"])) 张"
     }
 
     /// The "mine" line. The summary carries `"mine": null` when no account name is set;
     /// zeros there would read as "none of my jobs are running".
     func mineLine(_ s: [String: Any]) -> String? {
         if let mine = s["mine"] as? [String: Any] { return "我的：" + countsText(mine) }
-        if s["mine"] is NSNull { return "未填写账号名，只显示全空间" }
+        if s["mine"] is NSNull { return "没有填账号，只显示所有人的" }
         return nil
     }
 
@@ -886,8 +978,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         switch status {
         case "ok": head = "数据正常"
         case "stale": head = "数据可能已过期"
-        case "error": head = "数据源出错"
-        case "setup": head = "尚未设置工作空间"
+        case "error": head = "取不到活跃任务"
+        case "setup": head = "还没有设置工作空间"
         default: head = "状态未知"
         }
         if summaryFailures >= 3 { head = "本地服务暂时无响应" }
@@ -904,12 +996,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             return [demoMode ? "正在采集第一轮数据（演示数据）…" : "正在采集第一轮数据…"]
         }
         if neverCollected(s) && summaryFailures < 3 {
-            return ["还没有采集到数据", "打开面板，在“设置”页运行自检查看原因"]
+            return ["还没有采集到数据", "打开面板，在“设置 → 自检”里看原因"]
         }
         if let line = mineLine(s) { lines.append(line) }
-        if let ws = s["ws"] as? [String: Any] { lines.append("全空间：" + countsText(ws)) }
+        if let ws = s["ws"] as? [String: Any] { lines.append("所有人：" + countsText(ws)) }
         let alerts = intValue(s["alerts"])
-        if alerts > 0 { lines.append("⚠︎ 当前告警 \(alerts) 条，打开面板查看") }
+        if alerts > 0 { lines.append("⚠︎ 有 \(alerts) 件事要留意，打开面板看") }
         return lines
     }
 
@@ -968,16 +1060,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
     }
 
+    /// With a one-time code instead of the token: a browser keeps the addresses that it opened.
     @objc func openInBrowser(_ sender: Any?) {
-        guard backend.state == .ready, let url = backend.panelURL else { return }
-        NSWorkspace.shared.open(url)
+        guard backend.state == .ready else { return }
+        apiRequest("/api/launch-link", method: "POST") { [weak self] json, status, _ in
+            guard status == 200, let link = (json as? [String: Any])?["url"] as? String, let url = URL(string: link) else {
+                logLine("no link for the browser (HTTP \(status))")
+                self?.showAlert("没能在浏览器中打开", "面板没有给出链接，稍后再试一次。")
+                return
+            }
+            NSWorkspace.shared.open(url)
+        }
     }
 
     @objc func restartBackend(_ sender: Any?) {
         if terminating { return }
-        summary = nil
-        backend.restart()
-        updateStatusDisplay()
+        lastWords { [weak self] in
+            guard let self = self, !self.terminating else { return }
+            self.summary = nil
+            self.backend.restart()
+            self.updateStatusDisplay()
+        }
     }
 
     @objc func quitApp(_ sender: Any?) {
@@ -988,18 +1091,116 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         if backend.state == .ready { loadPanel(force: true) } else { webView?.reload() }
     }
 
-    @objc func zoomIn(_ sender: Any?) {
-        guard let wv = webView else { return }
-        wv.pageZoom = min(3.0, wv.pageZoom + 0.1)
+    func setZoom(_ zoom: CGFloat) {
+        let z = min(2.0, max(0.6, (zoom * 10).rounded() / 10))
+        webView?.pageZoom = z
+        UserDefaults.standard.set(Double(z), forKey: kZoomKey)
+        if let w = window {
+            w.contentMinSize = minimumContentSize(zoom: z, on: w.screen)
+            if !w.styleMask.contains(.fullScreen) { growToMinimum(w, animate: true) }
+        }
+        placeTrafficLights()
     }
 
-    @objc func zoomOut(_ sender: Any?) {
-        guard let wv = webView else { return }
-        wv.pageZoom = max(0.5, wv.pageZoom - 0.1)
+    @objc func zoomIn(_ sender: Any?) { setZoom((webView?.pageZoom ?? 1) + 0.1) }
+
+    @objc func zoomOut(_ sender: Any?) { setZoom((webView?.pageZoom ?? 1) - 0.1) }
+
+    @objc func zoomReset(_ sender: Any?) { setZoom(1) }
+
+    @objc func showBoard(_ sender: Any?) {
+        showMainWindow()
+        goTo("#board")
     }
 
-    @objc func zoomReset(_ sender: Any?) {
-        webView?.pageZoom = 1.0
+    // ------------------------------------------------------------ paper
+
+    /// The page shown as a PDF: one sheet that is as large as the page. The page draws itself for
+    /// paper when WebKit is about to print it (`beforeprint` in js/main.js): in the light theme and
+    /// without the parts that only make sense on the screen.
+    func makePDF(_ done: @escaping (_ pdf: Data, _ name: String) -> Void) {
+        guard backend.state == .ready, sheetDone == nil, let w = window, w.isVisible, let wv = webView,
+              let url = wv.url, isPanelURL(url), !wv.isLoading else {
+            NSSound.beep()
+            return
+        }
+        let measure = "[window.innerWidth, Math.max(window.innerHeight, "
+            + "(document.getElementById('main') || document.body).scrollHeight + 8)]"
+        wv.evaluateJavaScript(measure) { [weak self] answer, _ in
+            guard let self = self, self.sheetDone == nil else { return }
+            guard let size = (answer as? [NSNumber])?.map({ $0.doubleValue }), size.count == 2, size[0] > 0 else {
+                self.showAlert("没能打印", "页面没有回应，再试一次。")
+                return
+            }
+            let page = (url.fragment ?? "").prefix(while: { $0.isLetter })
+            let stamp = DateFormatter()
+            stamp.locale = Locale(identifier: "en_US_POSIX")
+            stamp.dateFormat = "yyyyMMdd-HHmm"
+            let name = "slai-\(page.isEmpty ? "overview" : String(page))-\(stamp.string(from: Date())).pdf"
+            let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).pdf")
+            let info = NSPrintInfo()
+            // WebKit lays a page out 1.25 times as wide as its paper.
+            info.paperSize = NSSize(width: size[0] / 1.25, height: size[1] / 1.25)
+            info.topMargin = 0
+            info.bottomMargin = 0
+            info.leftMargin = 0
+            info.rightMargin = 0
+            info.isHorizontallyCentered = false
+            info.isVerticallyCentered = false
+            info.jobDisposition = .save
+            info.dictionary()[NSPrintInfo.AttributeKey.jobSavingURL] = file
+            let op = wv.printOperation(with: info)
+            op.showsPrintPanel = false
+            op.showsProgressPanel = false
+            op.view?.frame = NSRect(origin: .zero, size: info.paperSize)
+            self.sheetDone = { [weak self] ok in
+                let pdf = ok ? try? Data(contentsOf: file) : nil
+                try? FileManager.default.removeItem(at: file)
+                if let pdf = pdf, !pdf.isEmpty { done(pdf, name) } else { self?.showAlert("没能打印", "这一页没有画成 PDF，再试一次。") }
+            }
+            op.runModal(for: w, delegate: self, didRun: #selector(self.sheetPrinted(_:success:context:)), contextInfo: nil)
+        }
+    }
+
+    /// Set while a page is being made into a PDF.
+    var sheetDone: ((Bool) -> Void)?
+
+    /// WebKit prints in a thread of its own, and AppKit says from there that it is done.
+    @objc func sheetPrinted(_ operation: NSPrintOperation, success: Bool, context: UnsafeMutableRawPointer?) {
+        DispatchQueue.main.async { [weak self] in
+            let done = self?.sheetDone
+            self?.sheetDone = nil
+            done?(success)
+        }
+    }
+
+    @objc func savePDF(_ sender: Any?) {
+        makePDF { [weak self] pdf, name in
+            guard let self = self, let w = self.window else { return }
+            let panel = NSSavePanel()
+            panel.nameFieldStringValue = name
+            panel.allowedContentTypes = [.pdf]
+            panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+            panel.canCreateDirectories = true
+            panel.beginSheetModal(for: w) { [weak self] response in
+                guard response == .OK, let url = panel.url else { return }
+                do { try pdf.write(to: url, options: .atomic) } catch {
+                    self?.showAlert("没存成", error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    /// The panel's page is wider than it is high and has a size of its own, so it is fitted onto the paper of the printer.
+    @objc func printPage(_ sender: Any?) {
+        makePDF { [weak self] pdf, name in
+            guard let self = self, let w = self.window, let document = PDFDocument(data: pdf),
+                  let info = NSPrintInfo.shared.copy() as? NSPrintInfo else { return }
+            info.orientation = .landscape
+            guard let op = document.printOperation(for: info, scalingMode: .pageScaleToFit, autoRotate: true) else { return }
+            op.jobTitle = String(name.dropLast(4))
+            op.runModal(for: w, delegate: nil, didRun: nil, contextInfo: nil)
+        }
     }
 
     @objc func showAbout(_ sender: Any?) {
@@ -1076,7 +1277,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             return
         }
         notificationsUsable = true
-        relay.onOpen = { [weak self] in self?.showMainWindow() }
+        relay.onOpen = { [weak self] job in
+            self?.showMainWindow()
+            if let job = job, let name = job.addingPercentEncoding(withAllowedCharacters: .alphanumerics) {
+                self?.goTo("#jobs?job=" + name)
+            }
+        }
         let center = UNUserNotificationCenter.current()
         center.delegate = relay
         center.requestAuthorization(options: [.alert, .sound]) { granted, error in
@@ -1085,122 +1291,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
     }
 
-    /// Warnings, errors and job state changes; plus the recovery notice that follows a source error.
-    func shouldNotify(_ event: [String: Any]) -> Bool {
-        let level = event["level"] as? String ?? ""
-        let kind = event["kind"] as? String ?? ""
-        return level == "warn" || level == "error" || kind.hasPrefix("job_") || kind == "source_recovered"
-    }
-
-    /// The same switches the backend applies before it notifies (config "notify" block).
-    func allowedBySettings(_ event: [String: Any], _ settings: [String: Any]?) -> Bool {
-        let kind = event["kind"] as? String ?? ""
-        if kind == "notify_test" { return true }
-        guard let n = settings else { return true }
-        if n["enabled"] as? Bool == false { return false }
-        let flag: String?
-        switch kind {
-        case "job_running": flag = "job_running"
-        case "job_finished", "job_stopped": flag = "job_finished"
-        case "job_failed": flag = "job_failed"
-        default: flag = nil
-        }
-        if let flag = flag, n[flag] as? Bool == false { return false }
-        return true
-    }
-
-    func deliverRespectingSettings(_ events: [[String: Any]]) {
+    /// The backend decides what is told, and when: it knows the settings, and it sums up what belongs together. This program only shows it.
+    func pollMessages() {
+        guard backend.state == .ready, !messagesInFlight, !terminating else { return }
+        messagesInFlight = true
         let gen = backend.generation
-        apiRequest("/api/config") { [weak self] json, status, _ in
-            guard let self = self, gen == self.backend.generation else { return }
-            let settings = status == 200 ? (json as? [String: Any])?["notify"] as? [String: Any] : nil
-            let allowed = events.filter { self.allowedBySettings($0, settings) }
-            if allowed.count < events.count {
-                logLine("\(events.count - allowed.count) event(s) not notified (turned off in the settings)")
-            }
-            if !allowed.isEmpty { self.deliver(allowed) }
+        apiRequest("/api/messages?after=\(lastMessageId)") { [weak self] json, status, _ in
+            guard let self = self else { return }
+            self.messagesInFlight = false
+            guard gen == self.backend.generation, status == 200, let answer = json as? [String: Any] else { return }
+            self.take(answer)
         }
     }
 
-    func pollEvents() {
-        guard backend.state == .ready, !eventsInFlight, !terminating else { return }
-        eventsInFlight = true
+    func take(_ answer: [String: Any]) {
+        let messages = (answer["messages"] as? [[String: Any]] ?? []).filter { intValue($0["id"]) > lastMessageId }
+        openMessages = answer["open"] as? [[String: Any]] ?? []
+        guard let newest = messages.map({ intValue($0["id"]) }).max() else { return }
+        lastMessageId = newest
+        deliver(messages)
+    }
+
+    /// Before the backend stops: what it held back for a summary, or because a wave of reclaims was not over yet, is told now.
+    func lastWords(_ done: @escaping () -> Void) {
+        guard backend.state == .ready, notificationsUsable else { done(); return }
         let gen = backend.generation
-        if lastEventId == nil {
-            fetchBaseline(after: 0, gen: gen, pages: 0)
-        } else {
-            fetchNewEvents(gen: gen, pages: 0)
+        apiRequest("/api/messages?after=\(lastMessageId)", timeout: 1) { [weak self] json, status, _ in
+            if let self = self, gen == self.backend.generation {
+                if status == 200, let answer = json as? [String: Any] { self.take(answer) }
+                for (i, m) in self.openMessages.prefix(kMaxNotificationsPerBatch).enumerated() {
+                    self.postNotification(id: "scpanel.open.\(self.messagesSince).\(i)", title: m["title"] as? String ?? kAppName,
+                                          body: m["body"] as? String ?? "", job: m["job"] as? String)
+                }
+                self.openMessages = []
+            }
+            done()
         }
     }
 
-    /// Find the newest event id so that events from before this launch are not replayed.
-    func fetchBaseline(after: Int, gen: Int, pages: Int) {
-        apiRequest("/api/events?after=\(after)&limit=\(kBaselinePageSize)") { [weak self] json, status, _ in
-            guard let self = self else { return }
-            guard gen == self.backend.generation, status == 200,
-                  let events = (json as? [String: Any])?["events"] as? [[String: Any]]
-            else {
-                self.eventsInFlight = false
-                return
-            }
-            let newest = events.map { intValue($0["id"]) }.max() ?? after
-            if events.count >= kBaselinePageSize && pages < 200 {
-                self.fetchBaseline(after: max(after, newest), gen: gen, pages: pages + 1)
-            } else {
-                self.lastEventId = max(after, newest)
-                self.eventsInFlight = false
-                logLine("event baseline: id \(max(after, newest))")
-            }
+    func deliver(_ messages: [[String: Any]]) {
+        logLine("\(messages.count) message(s)" + (notificationsUsable ? "" : " (not shown: notifications off)"))
+        let shown = messages.count > kMaxNotificationsPerBatch ? kMaxNotificationsPerBatch - 1 : messages.count
+        for m in messages.prefix(shown) {
+            postNotification(id: "scpanel.message.\(messagesSince).\(intValue(m["id"]))", title: m["title"] as? String ?? kAppName,
+                             body: m["body"] as? String ?? "", job: m["job"] as? String)
         }
-    }
-
-    func fetchNewEvents(gen: Int, pages: Int) {
-        let after = lastEventId ?? 0
-        apiRequest("/api/events?after=\(after)&limit=\(kEventsPageSize)") { [weak self] json, status, _ in
-            guard let self = self else { return }
-            guard gen == self.backend.generation, status == 200,
-                  let events = (json as? [String: Any])?["events"] as? [[String: Any]]
-            else {
-                self.eventsInFlight = false
-                return
-            }
-            var newest = after
-            var wanted: [[String: Any]] = []
-            for event in events {
-                let id = intValue(event["id"])
-                guard id > after else { continue }
-                newest = max(newest, id)
-                if self.shouldNotify(event) { wanted.append(event) }
-            }
-            self.lastEventId = newest
-            if !wanted.isEmpty {
-                logLine("\(wanted.count) new event(s) to notify")
-                self.deliverRespectingSettings(wanted)
-            }
-            if events.count >= kEventsPageSize && pages < 10 {
-                self.fetchNewEvents(gen: gen, pages: pages + 1)
-            } else {
-                self.eventsInFlight = false
-            }
-        }
-    }
-
-    func deliver(_ events: [[String: Any]]) {
-        for event in events {
-            logLine("event #\(intValue(event["id"])) \(event["level"] as? String ?? "?")/\(event["kind"] as? String ?? "?")"
-                    + (notificationsUsable ? "" : " (not shown: notifications off)"))
-        }
-        let shownCount = events.count > kMaxNotificationsPerBatch ? kMaxNotificationsPerBatch - 1 : events.count
-        for event in events.prefix(shownCount) {
-            let title = event["title"] as? String ?? kAppName
-            let body = event["body"] as? String ?? ""
-            postNotification(id: "scpanel.event.\(intValue(event["id"]))", title: title, body: body,
-                             job: event["job"] as? String)
-        }
-        if events.count > shownCount {
-            postNotification(id: "scpanel.batch.\(intValue(events.last?["id"]))",
-                             title: "另有 \(events.count - shownCount) 条新事件",
-                             body: "打开面板的“事件”页查看全部。", job: nil)
+        if messages.count > shown {
+            postNotification(id: "scpanel.batch.\(messagesSince).\(intValue(messages.last?["id"]))",
+                             title: "另有 \(messages.count - shown) 条", body: "打开面板的“事件”页查看全部。", job: nil)
         }
     }
 
@@ -1228,14 +1366,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     // ------------------------------------------------------------ window and web view
 
-    func createWindow() {
+    /// What the page needs to know about the window, and the parts of the page that move it: an
+    /// element with data-drag, or the top strip of the pages that this program shows itself.
+    static let shellScript = """
+    (() => {
+      const post = (m) => window.webkit.messageHandlers.shell.postMessage(m);
+      const root = document.documentElement;
+      root.dataset.shell = 'mac';
+      if (GLASS) root.dataset.glass = '1';
+      window.addEventListener('mousedown', (e) => {
+        if (e.button !== 0 || e.defaultPrevented || !(e.target instanceof Element)) return;
+        const t = e.target.closest('[data-drag], a, button, input, select, textarea, label, [role=button], [data-nodrag]');
+        if (t ? !t.hasAttribute('data-drag') : !(root.dataset.plain && e.clientY < 52)) return;
+        post(e.detail === 2 ? 'zoom' : 'drag');
+      });
+    })();
+    """
+
+    func makeWebView(_ frame: NSRect) -> WKWebView {
         let config = WKWebViewConfiguration()
-        // Each launch gets a new port and token, so nothing is worth keeping on disk.
-        config.websiteDataStore = .nonPersistent()
+        config.websiteDataStore = webStore
         config.applicationNameForUserAgent = "SLAIPanel/\(appVersion)"
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
-
-        let wv = WKWebView(frame: NSRect(x: 0, y: 0, width: 1280, height: 820), configuration: config)
+        let wv = WKWebView(frame: frame, configuration: config)
+        // A page without a background of its own lets the material of the window show through.
+        // Where WebKit no longer offers that, the page keeps its opaque colours.
+        let glass = wv.responds(to: NSSelectorFromString("_setDrawsBackground:"))
+        if glass { wv.setValue(false, forKey: "drawsBackground") }
+        let content = wv.configuration.userContentController
+        content.addUserScript(WKUserScript(
+            source: AppDelegate.shellScript.replacingOccurrences(of: "GLASS", with: glass ? "true" : "false"),
+            injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        content.add(self, name: "shell")
         wv.navigationDelegate = self
         wv.uiDelegate = self
         wv.allowsBackForwardNavigationGestures = false
@@ -1247,17 +1409,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             wv.isInspectable = true
         }
         #endif
+        return wv
+    }
 
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 820),
-                         styleMask: [.titled, .closable, .miniaturizable, .resizable],
+    func createWindow() {
+        let bounds = NSRect(x: 0, y: 0, width: 1360, height: 860)
+        let wv = makeWebView(bounds)
+        let zoom = UserDefaults.standard.double(forKey: kZoomKey)
+        if zoom >= 0.6 && zoom <= 2 { wv.pageZoom = CGFloat(zoom) }
+
+        let backdrop = NSVisualEffectView(frame: bounds)
+        backdrop.material = .sidebar
+        backdrop.blendingMode = .behindWindow
+        backdrop.state = .followsWindowActiveState
+        wv.autoresizingMask = [.width, .height]
+        backdrop.addSubview(wv)
+
+        // The page reaches up to the top edge and draws the bar itself. The empty toolbar gives
+        // the bar its height of 52 points and puts the three window buttons in the middle of it.
+        let w = NSWindow(contentRect: bounds,
+                         styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                          backing: .buffered, defer: false)
         w.title = demoMode ? "\(kAppName)（演示数据）" : kAppName
+        w.titleVisibility = .hidden
+        w.titlebarAppearsTransparent = true
+        w.titlebarSeparatorStyle = .none
+        w.toolbar = NSToolbar(identifier: "SLAIPanelBar")
+        w.toolbarStyle = .unified
         w.isReleasedWhenClosed = false
         w.delegate = self
-        w.contentMinSize = kMinContentSize
+        w.contentMinSize = minimumContentSize(zoom: wv.pageZoom, on: nil)
         w.tabbingMode = .disallowed
         w.collectionBehavior.insert(.fullScreenPrimary)
-        w.contentView = wv
+        w.contentView = backdrop
         if !w.setFrameUsingName(kFrameName) { w.center() }
         // A saved frame is restored as it was, even below the minimum (for example one saved
         // by an older version).
@@ -1265,7 +1449,94 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         w.setFrameAutosaveName(kFrameName)
         window = w
         webView = wv
+        // A drag begins with the click that the page reports, which is over by the time the
+        // report arrives.
+        NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+            self?.lastMouseDown = event
+            return event
+        }
         showPlaceholder()
+    }
+
+    // WKScriptMessageHandler: the few things the page asks of its window.
+
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.frameInfo.isMainFrame, let view = message.webView else { return }
+        let mini = view === miniView
+        if let what = message.body as? String {
+            guard !mini, let w = window else { return }
+            if what == "drag" {
+                guard NSEvent.pressedMouseButtons & 1 == 1, let event = lastMouseDown, event.window === w,
+                      !w.styleMask.contains(.fullScreen) else { return }
+                w.performDrag(with: event)
+            } else if what == "zoom" {
+                // What a double click on a title bar does is a system setting.
+                switch UserDefaults.standard.string(forKey: "AppleActionOnDoubleClick") {
+                case "Minimize": w.performMiniaturize(nil)
+                case "None": break
+                default: w.performZoom(nil)
+                }
+            } else if what == "print" {
+                printPage(nil)
+            }
+            return
+        }
+        guard let ask = message.body as? [String: Any], let url = view.url, isPanelURL(url) else { return }
+        if let theme = ask["theme"] as? String {
+            let appearance = theme == "light" ? NSAppearance(named: .aqua)
+                : theme == "dark" ? NSAppearance(named: .darkAqua) : nil
+            window?.appearance = appearance
+            miniPopover.appearance = appearance
+        }
+        if mini, let height = ask["height"] as? NSNumber {
+            let h = min(kMiniHeights.upperBound, max(kMiniHeights.lowerBound, CGFloat(truncating: height).rounded(.up)))
+            if abs(miniPopover.contentSize.height - h) >= 1 {
+                miniPopover.contentSize = NSSize(width: kMiniWidth, height: h)
+            }
+        }
+        if mini, let hash = ask["open"] as? String {
+            miniPopover.performClose(nil)
+            showMainWindow()
+            goTo(hash)
+        }
+    }
+
+    /// Show a page of the panel ("#spot"). The address is only ever data for the script.
+    func goTo(_ hash: String) {
+        guard hash.hasPrefix("#"), hash.count <= 300 else { return }
+        guard let wv = webView, let url = wv.url, isPanelURL(url), !wv.isLoading else {
+            pendingHash = hash
+            return
+        }
+        pendingHash = nil
+        wv.callAsyncJavaScript("window.location.hash = to", arguments: ["to": hash], in: nil, in: .page)
+    }
+
+    /// The page keeps the corner free that the window buttons cover; with a zoomed page that is
+    /// a different number of its own pixels. In full screen there are none.
+    func placeTrafficLights() {
+        guard let w = window, let wv = webView else { return }
+        let full = w.styleMask.contains(.fullScreen)
+        let zoom = wv.pageZoom > 0 ? wv.pageZoom : 1
+        wv.callAsyncJavaScript("""
+            const r = document.documentElement;
+            r.style.setProperty('--lights-w', w + 'px');
+            r.style.setProperty('--lights-h', h + 'px');
+            r.toggleAttribute('data-full', full);
+            """, arguments: ["w": full ? 0 : Double((88 / zoom).rounded()), "h": Double((52 / zoom).rounded()), "full": full],
+            in: nil, in: .page)
+    }
+
+    func windowWillEnterFullScreen(_ notification: Notification) { window?.toolbar?.isVisible = false }
+
+    func windowDidEnterFullScreen(_ notification: Notification) { placeTrafficLights() }
+
+    func windowWillExitFullScreen(_ notification: Notification) { window?.toolbar?.isVisible = true }
+
+    /// Once more: what was set on the way out does not outlast the way out.
+    func windowDidExitFullScreen(_ notification: Notification) {
+        window?.toolbar?.isVisible = true
+        placeTrafficLights()
     }
 
     func showMainWindow() {
@@ -1289,9 +1560,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     func pageShell(_ inner: String) -> String {
         return """
-        <!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><style>
+        <!DOCTYPE html><html lang="zh-CN" data-plain="1"><head><meta charset="utf-8"><style>
         :root { color-scheme: light dark; }
-        body { font: 14px/1.6 -apple-system, "PingFang SC", sans-serif; margin: 0; display: flex;
+        body { font: 14px/1.6 -apple-system, "PingFang SC", sans-serif; margin: 0; display: flex; cursor: default;
                align-items: center; justify-content: center; min-height: 100vh; background: Canvas; color: CanvasText; }
         main { max-width: 640px; padding: 32px; }
         h1 { font-size: 20px; margin: 0 0 12px; }
@@ -1299,7 +1570,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         .muted { opacity: .7; }
         pre { white-space: pre-wrap; word-break: break-all; font: 12px/1.5 ui-monospace, Menlo, monospace;
               background: rgba(127,127,127,.12); padding: 12px; border-radius: 8px; max-height: 280px; overflow: auto; }
-        .spin { width: 28px; height: 28px; border: 3px solid rgba(127,127,127,.3); border-top-color: #2f6fe0;
+        .spin { width: 28px; height: 28px; border: 3px solid rgba(127,127,127,.3); border-top-color: #d6418f;
                 border-radius: 50%; animation: s 1s linear infinite; margin-bottom: 16px; }
         @keyframes s { to { transform: rotate(360deg); } }
         </style></head><body><main>\(inner)</main></body></html>
@@ -1391,27 +1662,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        if let url = webView.url, isPanelURL(url) { logLine("panel page loaded") }
+        guard let url = webView.url, isPanelURL(url), webView === self.webView else { return }
+        logLine("panel page loaded")
+        placeTrafficLights()
+        if let hash = pendingHash { goTo(hash) }
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        handleLoadError(error)
+        handleLoadError(error, webView)
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        handleLoadError(error)
+        handleLoadError(error, webView)
     }
 
-    func handleLoadError(_ error: Error) {
+    func handleLoadError(_ error: Error, _ webView: WKWebView) {
         let ns = error as NSError
         // Cancelled loads and loads turned into downloads are not failures.
         if ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled { return }
         if ns.domain == "WebKitErrorDomain" && (ns.code == 102 || ns.code == 204) { return }
         logLine("page load failed: \(ns.domain) \(ns.code)")
+        if webView === miniView {
+            miniGeneration = 0
+            return
+        }
         if backend.state == .ready { showLoadErrorPage(error) }
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        if webView === miniView {
+            miniPopover.performClose(nil)
+            dropMini()
+            return
+        }
         logLine("web content process ended; reloading")
         if backend.state == .ready { loadPanel(force: true) }
     }
@@ -1531,6 +1814,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         appMenu.addItem(menuItem("退出 \(kAppName)", #selector(quitApp(_:)), key: "q"))
         addSubmenu(appMenu, to: main)
 
+        let fileMenu = NSMenu(title: "文件")
+        fileMenu.addItem(menuItem("把这一页存为 PDF…", #selector(savePDF(_:)), key: "s"))
+        fileMenu.addItem(menuItem("打印…", #selector(printPage(_:)), key: "p"))
+        addSubmenu(fileMenu, to: main)
+
         let editMenu = NSMenu(title: "编辑")
         editMenu.addItem(firstResponderItem("撤销", Selector(("undo:")), key: "z"))
         editMenu.addItem(firstResponderItem("重做", Selector(("redo:")), key: "z", modifiers: [.command, .shift]))
@@ -1549,7 +1837,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         viewMenu.addItem(menuItem("放大", #selector(zoomIn(_:)), key: "="))
         viewMenu.addItem(menuItem("缩小", #selector(zoomOut(_:)), key: "-"))
         viewMenu.addItem(.separator())
+        viewMenu.addItem(menuItem("大屏", #selector(showBoard(_:)), key: "d", modifiers: [.command, .shift]))
         viewMenu.addItem(menuItem("在浏览器中打开", #selector(openInBrowser(_:)), key: "b"))
+        viewMenu.addItem(.separator())
+        // AppKit adds an entry of its own when there is none, but with a key that many keyboards lack.
+        viewMenu.addItem(firstResponderItem("进入全屏幕", #selector(NSWindow.toggleFullScreen(_:)), key: "f",
+                                            modifiers: [.command, .control]))
         addSubmenu(viewMenu, to: main)
 
         let windowMenu = NSMenu(title: "窗口")

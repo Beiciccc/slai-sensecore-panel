@@ -1,0 +1,198 @@
+/* 大屏, read from five metres. Drawn for a television of 192 × 108 units (--u, 10 px in 1920 × 1080), and the same picture on every other
+ * screen. Nothing that is meant to be read is smaller than 3.6 units, but the names of the workspace and of the account.
+ * It does not touch the size of the text of the page, because the controls and the tooltips are read from close by. */
+
+.board { --u: min(100vw / 192, 100vh / 108); --hair: max(1px, .1 * var(--u)); position: fixed; inset: 0; overflow: hidden; background: var(--win0); font-size: calc(3.6 * var(--u)); line-height: 1.25; }
+html[data-full] .board { --lights-h: 0px; }
+.bd { position: absolute; inset: 0; }
+.bd:not(.is-awake, :has(.bd-keys:hover)) { cursor: none; }
+/* Everything stands a little beside its place, in turn on every side, so that nothing burns in. */
+.bd-in { position: absolute; inset: 0; display: flex; flex-direction: column; padding: 0 calc(4.4 * var(--u)) calc(3 * var(--u)); transform: translate(calc(var(--dx, 0) * var(--u)), calc(var(--dy, 0) * var(--u))); transition: transform 6s linear; }
+.bd-top { flex: none; display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr) calc(74 * var(--u)) calc(46 * var(--u)); column-gap: calc(3.2 * var(--u)); height: calc(38 * var(--u)); padding: max(4.2 * var(--u), var(--lights-h)) 0 calc(2.8 * var(--u)); }
+/* What is said in words and changes with the scene: the old is gone before the new one comes, or both would be read at once. */
+.bd-hero, .bd-rows { position: absolute; inset: 0; opacity: 0; transition: opacity .12s; }
+:is(.bd-hero, .bd-rows).is-on { opacity: 1; transition: opacity .35s .14s; }
+.board b { font-weight: 640; font-variant-numeric: tabular-nums; }
+/* The marks that close a phrase take half their width, as in print. */
+.bd-cap, .bd-plate, .bd-place, .bd-late, .bd-rows { font-feature-settings: "halt"; }
+
+/* ------------------------------------------------------------- the figure */
+
+.bd-heroes { position: relative; min-width: 0; }
+.bd-hero { display: flex; flex-direction: column; justify-content: space-between; white-space: nowrap; }
+.bd-figure { flex: 1; display: flex; flex-direction: column; justify-content: flex-end; min-height: 0; margin-bottom: calc(2.6 * var(--u)); container-type: size; }
+.bd-figure.has-comma { margin-bottom: calc(4.2 * var(--u)); }                  /* its tail hangs into the gap */
+/* --n is the width of the figure in its own size. A span that is not as high as the room stands on the words that go on with it. */
+.bd-figure p { display: flex; align-items: baseline; font-size: min(100cqh / .72, 100cqw / var(--n)); }
+.bd-figure :is(b, span) { line-height: .72; }
+.board .bd-figure b { margin-left: -.045em; font-weight: 600; font-variant-numeric: proportional-nums; letter-spacing: -.055em; }
+.bd-figure span { margin-left: .14em; font-size: .42em; font-weight: 640; }
+.bd-cap { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: calc(2 * var(--u)); color: var(--ink-2); }
+.bd-cap b { color: var(--ink); font-size: calc(4.4 * var(--u)); line-height: 1.2; }
+.board .is-nil, .pulse-bed.is-none .num { font-stretch: 100%; }                      /* a 0 alone would read as a letter */
+
+/* Nothing has been read: there is only a word, and why. */
+.is-mute .bd-top { flex: 1; grid-template: auto minmax(0, 1fr) / minmax(0, 1fr); height: auto; }
+.bd-mute { align-self: center; order: 1; font-feature-settings: "halt"; }
+.bd-mute b { display: block; font-size: calc(20 * var(--u)); font-weight: 660; line-height: 1.2; }
+.bd-mute p { margin-top: calc(1.4 * var(--u)); color: var(--ink-2); font-size: calc(5 * var(--u)); }
+
+/* ------------------------------------------------------------- the clusters */
+
+.board .panel { border-radius: calc(.6 * var(--u)); }
+.bd-sky { display: grid; grid-auto-rows: minmax(0, 1fr); gap: calc(1 * var(--u)); }
+.bd-plate { display: flex; flex-direction: column; justify-content: center; gap: calc(1.5 * var(--u)); padding: 0 calc(2.4 * var(--u)); color: var(--ink-2); white-space: nowrap; }
+.bd-plate > div { display: grid; grid-template-columns: calc(28.2 * var(--u)) calc(12.4 * var(--u)) minmax(0, 1fr); align-items: baseline; }
+.bd-plate .is-first { grid-column: 1 / 3; color: var(--ink); font-size: calc(4.2 * var(--u)); font-weight: 660; line-height: 1.1; }
+.bd-plate .mood { align-items: baseline; color: var(--ink); font-size: calc(4.2 * var(--u)); font-weight: 660; line-height: 1.1; }
+.bd-plate .mood .ic { align-self: center; width: .94em; height: .94em; }
+.bd-plate .bd-wait { grid-column: 3; }
+.bd-plate .bd-wait b { color: var(--ink); }
+.bd-plate .is-advice { color: var(--ink); font-weight: 600; }
+/* The only one has the height of both, and its word twice the size. More than two are lines. */
+.has-1 .bd-plate { gap: calc(1.8 * var(--u)); font-size: calc(4.4 * var(--u)); }
+.has-1 .bd-plate > div { display: flex; flex-wrap: wrap; gap: calc(3 * var(--u)) 1em; }
+.has-1 .bd-plate :is(.mood, .is-first) { flex: 1 0 100%; gap: .16em; font-size: calc(9 * var(--u)); line-height: 1; }
+.bd-sky:is(.has-4, .has-5) { gap: calc(.6 * var(--u)); }
+.bd-sky:is(.has-4, .has-5) :is(.mood, .is-first) { font-size: calc(3.8 * var(--u)); }
+
+/* Nothing of mine runs, waits, or did so within a day: the clusters have the place of the picture. */
+.is-bare .bd-top { grid-template-columns: minmax(0, 1fr) calc(46 * var(--u)); }
+.bd-places { flex: 1; display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: calc(1.2 * var(--u)); min-height: 0; }
+.bd-place { display: flex; flex-direction: column; justify-content: space-between; padding: calc(4 * var(--u)) calc(4.4 * var(--u)); color: var(--ink-2); font-size: calc(4.4 * var(--u)); white-space: nowrap; }
+.bd-place > p:first-child { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 1em; }
+.bd-place > p:first-child b { color: var(--ink); font-size: calc(7 * var(--u)); }
+.bd-place div p { display: flex; align-items: baseline; gap: calc(2.4 * var(--u)); color: var(--ink); font-size: calc(9 * var(--u)); font-weight: 640; line-height: 1; }
+.board .bd-place .num { margin: calc(3 * var(--u)) 0 0 -.03em; font-size: calc(26 * var(--u)); font-weight: 600; font-variant-numeric: proportional-nums; line-height: .74; letter-spacing: -.05em; }
+.bd-place .is-advice { min-height: 1.25em; color: var(--ink); font-size: calc(5.4 * var(--u)); font-weight: 620; }
+
+/* ------------------------------------------------------------- the clock and the list under it */
+
+.bd-side { display: flex; flex-direction: column; min-width: 0; }
+.bd-clock > div { display: flex; align-items: baseline; justify-content: space-between; color: var(--ink-2); white-space: nowrap; }
+.board .bd-clock b { order: 2; color: var(--ink); font-size: calc(7.4 * var(--u)); font-weight: 600; font-variant-numeric: proportional-nums; line-height: .76; }
+/* The account at the right end, the workspace before it. A workspace whose name has no room wraps out of sight. */
+.bd-whose { display: flex; flex-flow: row-reverse wrap; gap: 0 .9em; height: 1.2em; margin-top: calc(1.8 * var(--u)); overflow: hidden; color: var(--ink-2); font-size: calc(2.4 * var(--u)); line-height: 1.2; white-space: nowrap; }
+.bd-lists { position: relative; flex: 1; margin-top: calc(1.8 * var(--u)); }
+/* Its rows share their columns. */
+.bd-rows { display: grid; grid: auto-flow minmax(0, 1fr) / calc(3.2 * var(--u)) auto minmax(0, 1fr); column-gap: calc(1.4 * var(--u)); color: var(--ink-2); white-space: nowrap; }
+.bd-rows.is-now { grid-template-columns: calc(3.2 * var(--u)) auto auto minmax(0, 1fr); }
+.bd-rows.is-next { grid-template-columns: auto minmax(0, 1fr); }
+.bd-rows.is-next.is-few { grid-template-columns: calc(2.4 * var(--u)) auto auto minmax(0, 1fr); }
+.bd-rows li { grid-column: 1 / -1; display: grid; grid-template-columns: subgrid; align-items: center; }
+.bd-rows .row-own { display: flex; align-items: center; gap: calc(.5 * var(--u)); }
+.bd-rows .row-own b { margin-right: calc(.6 * var(--u)); }
+.bd-rows b { color: var(--ink); }
+.bd-rows time { font-variant-numeric: tabular-nums; }
+.bd-rows .row-mark { display: grid; }
+.bd-rows .row-mark .ic { width: calc(3.2 * var(--u)); height: calc(3.2 * var(--u)); }
+.bd-rows :is(.is-wave, .is-taken) .row-mark { color: var(--crit); }
+.bd-rows .is-failed .row-mark { color: var(--ink); }
+.bd-rows .sw { width: calc(1.5 * var(--u)); height: calc(1.5 * var(--u)); border-radius: calc(.2 * var(--u)); }
+.bd-rows .sw.is-hollow { width: calc(2.4 * var(--u)); height: calc(2.4 * var(--u)); border-width: calc(.3 * var(--u)); }
+
+/* ------------------------------------------------------------- the picture */
+
+/* charts/pulse.js reads its unit from the size of the text here. */
+.pulse { position: relative; flex: 1; display: block; min-height: 0; padding: 0; font-size: calc(10 * var(--u)); }
+.pulse > *, .pulse-bed, .pulse-name, .pulse :is(.tile, .hole) { position: absolute; top: 0; left: 0; }
+.pulse-beds, .pulse > .cv { width: 100%; height: 100%; }
+.pulse-bed { right: calc(2.6 * var(--u)); display: grid; grid-template-columns: var(--digits) minmax(0, 1fr); column-gap: calc(1.4 * var(--u)); align-items: center; padding-left: calc(3 * var(--u)); transition: top .9s var(--ease), height .9s var(--ease); }
+.pulse-bed > i { position: absolute; inset: 0 0 0 var(--from); border-radius: calc(.3 * var(--u)); background: var(--well); box-shadow: inset 0 0 0 var(--hair) var(--basin-edge), 0 var(--hair) 0 var(--line); }
+html[data-theme="dark"] .board { --basin-edge: #050506; }
+html[data-theme="light"] .board { --basin-edge: #c6c7c1; }
+.pulse-bed .num { text-align: right; font-size: max(3.6 * var(--u), min(5.8 * var(--u), var(--low) * .8)); font-weight: 600; line-height: .74; }
+.pulse-bed.is-none .num { color: var(--ink-3); font-size: calc(3.6 * var(--u)); }
+.pulse-bed > div { width: calc(var(--from) - var(--digits) - 5.4 * var(--u)); padding-left: calc(2.5 * var(--u)); overflow: hidden; font-size: calc(3.6 * var(--u)); line-height: 1.12; }
+.pulse-bed.is-low > div { text-overflow: ellipsis; white-space: nowrap; }
+.pulse-bed:not(.is-low) > div { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow-wrap: anywhere; }
+.pulse-bed span { font-weight: 580; }
+.pulse-bed span::before { content: ""; position: absolute; width: calc(1.6 * var(--u)); height: calc(1.6 * var(--u)); margin: calc(1.2 * var(--u)) 0 0 calc(-2.5 * var(--u)); border-radius: calc(.2 * var(--u)); background: var(--c); }
+.pulse-bed small { color: var(--ink-2); font-size: inherit; font-weight: 450; font-variant-numeric: tabular-nums; }
+
+/* A line above the picture. What has no room beside the rest of its own line, a sign or a word, goes to one above, which is not seen. */
+.pulse-head { right: 0; height: calc(7.4 * var(--u)); transition: opacity .35s; }
+.pulse-head.is-out { opacity: 0; transition: opacity .1s; }
+.pulse-note { position: absolute; bottom: calc(.8 * var(--u)); left: 0; display: flex; align-items: baseline; gap: 0 calc(2.6 * var(--u)); height: calc(5.8 * var(--u)); font-size: calc(3.6 * var(--u)); line-height: calc(5.8 * var(--u)); white-space: nowrap; color: var(--ink-2); }
+.pulse-note > span { display: flex; align-items: baseline; gap: calc(.9 * var(--u)); }
+.pulse-note b { color: var(--ink); }
+.pulse-note .ic { align-self: center; width: 1em; height: 1em; stroke-width: 2.2; }
+.pulse-note .is-wave .ic { color: var(--crit); }
+.pulse-note .is-idle { color: var(--ink); font-weight: 600; }
+.pulse-note .is-idle .num { font-size: calc(4.8 * var(--u)); line-height: 0; }
+.pulse-note .is-idle .ic { width: 1.2em; height: 1.2em; color: var(--warn); }
+.pulse:not(.is-tall) .is-day > span { flex-wrap: wrap; align-content: flex-end; height: 100%; max-width: calc(var(--from) - 3 * var(--u)); overflow: hidden; }
+
+.pulse .tile { border-radius: var(--rad); font-variant-numeric: proportional-nums; background: var(--sheen), var(--b); box-shadow: inset 0 var(--hair) 0 rgba(255, 255, 255, .13); transition: translate .9s var(--ease), width .9s var(--ease), height .9s var(--ease), background-color .6s; }
+.pulse .tile::after { content: none; }
+.pulse .tile:is(.is-off, .is-none) { background: var(--none); box-shadow: inset 0 0 0 var(--hair) var(--line); }
+.pulse .tile.is-none:not(.is-said) { background: linear-gradient(var(--ink-4), var(--ink-4)) 50% 50% / 26% max(1.5px, .24 * var(--u)) no-repeat, var(--none); }
+.pulse .tile .ic { width: calc(var(--h) * .68); height: calc(var(--h) * .68); max-width: none; max-height: none; }
+.pulse .tile.is-lost { background: transparent; box-shadow: inset 0 0 0 var(--hair) var(--line-2); }
+.pulse .tile.is-lost .ic { color: var(--crit); }
+.pulse .hole { border-radius: var(--rad); box-shadow: inset 0 0 0 max(1px, .15 * var(--u)) var(--c); opacity: .8; transition: opacity .9s; }
+.pulse[data-scene="next"] .hole { opacity: 1; }
+/* What comes in from the right is seen only over the plate. */
+.pulse.is-moving .pulse-next { clip-path: polygon(0 0, var(--edge) 0, var(--edge) 100vh, 0 100vh); }
+.pulse.is-still :is(.tile, .hole, .pulse-bed) { transition: none; }
+.pulse.is-moving .tile { transition: translate 1.3s cubic-bezier(.65, 0, .35, 1), width 1.3s cubic-bezier(.65, 0, .35, 1), height 1.3s cubic-bezier(.65, 0, .35, 1); }
+.pulse .tile.is-arriving { transition: translate 1.8s var(--ease), width .8s, height .8s; }
+.pulse .tile.is-coming { animation: pulse-come .9s var(--ease); }
+.pulse .tile.is-gone { animation: pulse-go .9s var(--ease) both; }
+.pulse .tile.is-taken { background: var(--sheen), var(--crit); }
+.pulse .tile.is-taken > * { visibility: hidden; }
+@keyframes pulse-come { from { opacity: 0; transform: translateX(130%) scale(.6); } }
+@keyframes pulse-go { to { opacity: 0; transform: translateX(-200%) scale(.8); } }
+
+/* What cells and outlines say. --h is the height of a cell, --fit the size its figure has room for. */
+.pulse .tile:not(.is-said) > b { font-size: calc(3.6 * var(--u)); }
+.pulse .is-said { display: flex; flex-direction: column; align-items: flex-start; justify-content: center; gap: calc(var(--h) * .08); padding: 0 calc(1.4 * var(--u)); overflow: hidden; font-size: calc(3.6 * var(--u)); font-weight: 560; line-height: 1.1; letter-spacing: 0; text-align: left; white-space: nowrap; }
+.pulse .is-said > span { display: flex; align-items: center; gap: calc(1.4 * var(--u)); }
+.pulse .is-said .ic { width: min(3.6 * var(--u), var(--h) * .9); height: min(3.6 * var(--u), var(--h) * .9); }
+.pulse .is-said .num { font-size: var(--fit); font-weight: 600; font-variant-numeric: inherit; line-height: .8; }
+.pulse .is-off.is-said { color: var(--ink); }
+.pulse .is-said:is(.is-lost, .is-none) { color: var(--ink-2); }
+.pulse-name { font-size: calc(3.6 * var(--u)); line-height: calc(4.4 * var(--u)); white-space: nowrap; transition: opacity .3s; }
+.pulse.is-moving .pulse-name { opacity: 0; transition: opacity .1s; }
+
+/* When cards are taken back the ground under the plates turns red, and is dark again a few seconds later. */
+.bd-loss { position: absolute; inset: 0; background: var(--crit); opacity: 0; animation: bd-loss 6.5s ease-in-out; }
+@keyframes bd-loss { 16%, 30% { opacity: .34; } 100% { opacity: 0; } }
+
+/* A screen that stands upright: the plates lie below the figure and the clock. */
+@media screen and (max-aspect-ratio: 1/1) {
+  .board { --u: min(100vw / 108, 100vh / 176); }
+  .bd-top { grid: auto-flow dense calc(34 * var(--u)) auto / minmax(0, 1fr) calc(46 * var(--u)); gap: calc(3.6 * var(--u)) calc(3.2 * var(--u)); height: auto; padding: max(5 * var(--u), var(--lights-h)) 0 calc(3 * var(--u)); }
+  .bd-sky { grid: auto-flow calc(15 * var(--u)) / repeat(auto-fit, minmax(min(100%, 70 * var(--u)), 1fr)); grid-column: 1 / -1; }
+  .bd-sky.has-1 { grid-auto-rows: calc(24 * var(--u)); }
+  .bd-sky:is(.has-3, .has-4, .has-5) { grid-auto-rows: calc(8 * var(--u)); }
+  .bd-cap { flex-direction: column; }                       /* always two lines, or the figure would change its size with the words */
+  .bd-mute b { font-size: calc(19 * var(--u)); }            /* five characters in one line */
+  .bd-places { grid-auto-flow: row; }
+  .bd-place div p { font-size: calc(12 * var(--u)); }
+  .board .bd-place .num { font-size: calc(35 * var(--u)); }
+}
+/* There the name of a project stands below its count, and the notes in two lines. */
+.pulse.is-tall .pulse-head { height: calc(12.8 * var(--u)); }
+.pulse.is-tall .pulse-bed { grid-template-columns: auto minmax(0, 1fr); align-content: center; row-gap: calc(1.2 * var(--u)); }
+.pulse.is-tall .pulse-bed .num { font-variant-numeric: proportional-nums; }
+.pulse.is-tall .pulse-bed.is-low > div { width: auto; margin-right: calc(100% - var(--from)); }
+.pulse.is-tall .pulse-bed:not(.is-low) > div { display: contents; }
+.pulse.is-tall .pulse-bed:not(.is-low) span { grid-area: 2 / 1 / 3 / 3; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; width: calc(var(--from) - 4 * var(--u)); padding-left: calc(2.5 * var(--u)); overflow: hidden; overflow-wrap: anywhere; font-size: calc(3.6 * var(--u)); line-height: 1.12; }
+.pulse.is-tall .pulse-bed:not(.is-low) small { font-size: calc(3.6 * var(--u)); }
+
+/* ------------------------------------------------------------- old data */
+
+.bd.is-late :is(.pulse, .bd-sky) { filter: saturate(.18) brightness(.7); }
+html[data-theme="light"] .bd.is-late :is(.pulse, .bd-sky) { filter: saturate(.18) opacity(.55); }
+.board .is-late .bd-figure b { color: var(--ink-4); }
+.bd-late { display: grid; grid-template-columns: auto minmax(0, 1fr); align-content: center; column-gap: calc(1.8 * var(--u)); flex: 1; }
+.bd-late .ic { width: calc(6 * var(--u)); height: calc(6 * var(--u)); color: var(--warn); }
+.bd-late b { display: block; font-size: calc(4.4 * var(--u)); white-space: nowrap; }
+.bd-late span { color: var(--ink-2); }
+
+/* ------------------------------------------------------------- the controls */
+
+.bd-keys { position: absolute; left: 50%; bottom: 2rem; z-index: 60; display: flex; align-items: center; gap: .4rem; padding: .7rem; border-radius: .4rem; background: var(--pop); box-shadow: var(--float); font-size: 1.3rem; opacity: 0; transform: translate(-50%, 1.6rem); transition: opacity .25s, transform .25s var(--ease); pointer-events: none; }
+.bd.is-awake .bd-keys, .bd-keys:is(:hover, :has(:focus-visible)) { opacity: 1; transform: translate(-50%, 0); pointer-events: auto; }
+.bd-keys i { width: 1px; height: 2rem; margin: 0 .3rem; background: var(--line-2); }

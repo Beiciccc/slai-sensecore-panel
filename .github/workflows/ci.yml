@@ -33,6 +33,10 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
+      - name: The front-end tests need Node
+        # tests/test_web.py checks the modules and draws every page in Node; without Node it skips that part.
+        run: node --version
+
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
 
@@ -52,11 +56,6 @@ jobs:
           # Node composition and GPU figures: sampled in the demo where there is a pseudo-terminal
           # (Linux, macOS), reported as unsupported on Windows.
           python -c "import json, os, sys; s = json.load(open(sys.argv[1], encoding='utf-8', errors='replace')); m = s['node_mix']['running']; g = s['gpu']; assert m['nodes'] > 0 and {1, 2, 4, 8} <= {r['gpus'] for r in m['by_gpus']}, m; assert (g['summary']['gpus'] > 0 and g['round']['sampled'] > 0) if os.name == 'posix' else g['reason'] == 'unsupported', g" "$RUNNER_TEMP/snapshot.json"
-
-      - name: Check front-end syntax
-        run: |
-          node --check scpanel/web/app.js
-          node --check scpanel/web/charts.js
 
   macos-app:
     name: macOS app bundle

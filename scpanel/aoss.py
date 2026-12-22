@@ -3,20 +3,30 @@
 AOSS is SenseCore's S3-compatible object storage. ``sco`` has no command for it, so the
 panel lists the configured buckets itself: ListObjectsV2 over HTTPS, signed with AWS
 Signature Version 4 (implemented here with hmac and hashlib), 1000 keys per page. Sizes
-are summed per bucket and per top-level folder. Every request counts against the tenant's
-monthly request budget, so scans are rare (``aoss.poll_seconds``, 30 minutes by default),
-at most ``aoss.max_pages`` pages long (the totals of a capped scan are lower bounds), and
-the page's "scan now" button works at most once a minute.
+are summed per bucket and per top-level folder.
+
+Every request counts against the tenant's monthly request budget, so a bucket is listed
+rarely and in small steps. One listing from the first key to the last is a *pass*. It is
+done in *rounds* of at most ``aoss.max_pages`` requests with a pause in between; a round goes
+on where the last one stopped, also after an error or a restart of the panel. The numbers
+shown are those of the last complete pass, so they do not move while the next one is under
+way; only as long as there has never been a complete one they are lower bounds. A pass
+begins every ``aoss.poll_seconds`` (30 minutes by default), less often for a large bucket
+(see PAGE_PACE), and when somebody presses "scan now", at most once a minute.
 
 The AccessKey is read from a credentials file in the AWS shared-credentials format, written
 by the user with ``python3 -m scpanel aoss-key``. Its values never go into config.json, the
 snapshot, the log, an exception or an error message: the page only learns whether the file
 exists and can be read. Errors carry a kind and a hint written here, never the server's
 text (a SignatureDoesNotMatch reply quotes the AccessKey ID and the string that was signed).
+Of the objects themselves the panel keeps the names of the top-level folders and, while a
+pass is unfinished, the first and the last key listed (in the database, to go on in the right
+place; never shown).
 """
 
 import codecs
 import configparser
+import copy
 import hashlib
 import hmac
 import http.client
@@ -61,9 +71,26 @@ TICK = 10
 FOLDER_LIMIT = 50
 GROWTH_DAYS = 7
 DAY = 86400.0
-# A scan that another copy of the panel started and has not finished is shown as running for
-# at most this long; after that the copy is assumed to have died mid-scan.
+# Seconds between two rounds of a pass.
+ROUND_PAUSE = 60
+# A round that another copy of the panel started and has not finished is shown as running for
+# at most this long; after that the copy is assumed to have died in the middle of it.
 RUNNING_GRACE = 1800
+# A round also ends after this long, well within RUNNING_GRACE: on a slow line with a large
+# ``max_pages`` the other buckets get their turn, and little is lost when the panel quits.
+ROUND_SECONDS = 600
+# After a pass over a large bucket the next one waits longer than the interval, so that on
+# average a bucket costs no more than ``max_pages`` requests per ``poll_seconds``. 40 per half
+# an hour are one per 45 seconds, some 58,000 a month. Settings that allow less than one request
+# per PAGE_PACE seconds (29,000 a month) count as if they allowed that: with a long interval the
+# numbers of a large bucket would else be weeks old.
+PAGE_PACE = 90
+# An unfinished pass that has not moved for this long begins again: its first folders would be
+# much older than its last. Longer than the longest interval (a day), after which a round that
+# failed is tried again.
+PASS_KEEP = 2 * DAY
+# The layout of an unfinished pass in the database (see new_pass).
+PASS_FORMAT = 1
 # A start time further in the future than this means the clock was set back since: an
 # interval measured from it would be off by the whole skew, so it is not used.
 CLOCK_TOLERANCE = 300
@@ -125,6 +152,7 @@ ERROR_LABELS = {
     "tls": "证书校验失败",
     "rate_limited": "请求过于频繁",
     "server": "服务端错误",
+    "cut_off": "列举中断",
     "parse": "无法解析",
 }
 
@@ -191,57 +219,65 @@ def hint_for(kind, status=None, code=None, host=None, command=None, virtual=Fals
     where = host or "AOSS 地址"
     cmd = command or DEFAULT_KEY_COMMAND
     if kind == "no_credentials":
-        return ("没有找到 AOSS 凭据。请在终端运行 %s，按提示输入 AccessKey ID 和 Secret"
-                "（输入时不显示）；面板会在 10 秒内发现新写入的凭据。" % cmd)
+        return ("没有找到 AOSS 凭据。请在终端运行 %s，按提示输入 AccessKey ID 和 Secret，输入时不显示。"
+                "面板会在 10 秒内发现新写入的凭据。" % cmd)
     if kind == "bad_credentials":
-        return ("AOSS 凭据文件的格式不对（应为 AWS 凭据文件的格式，保存为 UTF-8 文本），或者 AccessKey 里有空格、"
-                "换行这类字符。请重新运行 %s 写一次。" % cmd)
+        return ("AOSS 凭据文件的格式不对，要和 AWS 凭据文件的一样，保存为 UTF-8 文本。AccessKey 里有空格、"
+                "换行这类字符时也会这样。请重新运行 %s 写一次。" % cmd)
     if kind == "denied":
-        return ("AOSS 拒绝了列举请求（%s）。常见原因是租户设置了“禁止公网读，允许公网写”：从你的电脑（公网）"
-                "列不出桶里的对象，只有在平台内用内网地址才能看到；也可能是这个 AccessKey 没有这个桶的读权限。"
-                "需要在电脑上看到用量时，请联系租户管理员放开公网读，或者确认 AccessKey 的权限；"
-                "换了 AccessKey 后，面板会自动用新的 AccessKey 重新扫描（离上次扫描开始至少 5 分钟），想马上看结果可以按“立即扫描”。"
-                % (code or ("HTTP %d" % status if status else "AccessDenied")))
+        return ("AOSS 不让列出这个桶，回答是 %s。可能是学院只允许在平台内网里读，也可能是这个 AccessKey 没有读权限。"
+                "请问学院的管理员。" % (code or ("HTTP %d" % status if status else "AccessDenied")))
     if kind == "invalid_key":
-        return "AOSS 不认识这个 AccessKey ID（可能填错了或已停用）。请检查后重新运行 %s。" % cmd
+        return "AOSS 不认识这个 AccessKey ID，可能填错了，或者已经停用。请检查后重新运行 %s。" % cmd
     if kind == "signature":
-        return ("请求签名不对：AccessKey Secret 可能填错了（重新运行 %s），"
-                "或者本机时间不准（请打开系统的自动校时）。" % cmd)
+        return ("请求的签名不对。AccessKey Secret 可能填错了，请重新运行 %s。"
+                "也可能是本机时间不准，请打开系统的自动校时。" % cmd)
     if kind == "clock_skew":
-        return "本机时间和 AOSS 服务器相差太多，签名被拒绝。请打开系统的自动设置时间，校准后会自动重试。"
+        return "本机时间和 AOSS 服务器相差太多，签名被拒绝。请打开系统的自动校时，校准后会自动再试。"
     if kind == "region":
-        return "签名里的区域和服务器要求的不一致。请检查设置里的“AOSS 区域”（例如 cn-sh-01b）。"
+        return "签名里的区域和服务器要求的不一致。请检查“设置 → 对象存储”里的“区域”，例如 cn-sh-01b。"
     if kind == "no_bucket":
-        return "这个存储桶不存在。请检查桶名，以及 AOSS 地址是不是这个桶所在的站点。"
+        return "这个存储桶不存在。请检查桶名，也看看“设置 → 对象存储”里的“地址”是不是这个桶所在的站点。"
     if kind == "redirect":
-        return "AOSS 要求改用别的地址访问这个桶（HTTP %s），请检查 AOSS 地址和区域。" % (status or "3xx")
+        return ("AOSS 要求改用别的地址访问这个桶，回答是 HTTP %s。请检查“设置 → 对象存储”里的“地址”和“区域”。"
+                % (status or "3xx"))
     if kind == "unreachable":
-        text = ("连不上 %s：请检查网络。内网地址（aoss-internal 开头）只能在平台内使用，"
-                "在自己的电脑上请用公网地址 %s。" % (where, PUBLIC_ENDPOINT))
+        text = ("连不上 %s，请检查网络。aoss-internal 开头的内网地址只能在平台内使用，在自己的电脑上请用公网地址 %s。"
+                % (where, PUBLIC_ENDPOINT))
         if virtual and dns:
-            text += ("这个“桶名.地址”形式的域名解析不了时，可以在设置里打开“用路径方式访问桶”再试"
-                     "（只用 AOSS 地址本身的域名）。")
+            text += ("“桶名.地址”这样的域名解析不了时，可以在“设置 → 对象存储”里打开“用路径方式访问”再试，"
+                     "那样只用地址本身的域名。")
         return text
     if kind == "timeout":
-        return "请求 %s 超过 %d 秒没有完成，可能是网络慢或地址不通；会按扫描间隔自动重试。" % (where, REQUEST_TIMEOUT)
+        return "请求 %s 超过 %d 秒没有完成，可能是网络慢，或者地址不通。会按扫描间隔自动再试。" % (where, REQUEST_TIMEOUT)
     if kind == "tls":
         text = "和 %s 的 TLS 证书校验失败。" % where
         if virtual:
-            text += "证书可能不覆盖“桶名.地址”形式的域名，可以在设置里打开“用路径方式访问桶”再试；"
-        return text + ("所在网络的代理拦截 HTTPS，或者本机 Python 没有可用的根证书时也会这样"
-                       "（python.org 安装的 Python 请运行它的 Install Certificates.command，或者设置环境变量 SSL_CERT_FILE）。")
+            text += "证书可能不包括“桶名.地址”这样的域名，可以在“设置 → 对象存储”里打开“用路径方式访问”再试。"
+        return text + ("所在网络的代理拦截 HTTPS，或者本机 Python 没有可用的根证书时也会这样。"
+                       "python.org 安装的 Python 请运行它的 Install Certificates.command，或者设置环境变量 SSL_CERT_FILE。")
     if kind == "rate_limited":
-        return "AOSS 要求放慢请求（%s），会按扫描间隔自动重试；也可以把扫描间隔调大。" % (code or "HTTP %s" % (status or 503))
+        return ("AOSS 要求放慢请求，回答是 %s。会按扫描间隔自动再试，也可以把“多久扫描一次”调大。"
+                % (code or "HTTP %s" % (status or 503)))
     if kind == "parse":
-        return "AOSS 的返回内容无法解析（不是 ListObjectsV2 的结果）。请检查 AOSS 地址是不是 S3 接口的地址。"
+        return "AOSS 的返回内容不是 ListObjectsV2 的结果，读不懂。请检查“设置 → 对象存储”里的“地址”是不是 S3 接口的地址。"
     if kind == "server":
-        return "AOSS 返回了错误（%s），会按扫描间隔自动重试。" % (code or ("HTTP %d" % status if status else "内部错误"))
+        return ("AOSS 出错了，回答是 %s。会按扫描间隔自动再试。"
+                % (code or ("HTTP %d" % status if status else "内部错误")))
+    if kind == "cut_off":
+        return ("AOSS 说后面还有对象，但接不上已经列到的位置，这一遍没有列完。会按扫描间隔从头再列。"
+                "每次都这样时，请把“一个桶最多列几页”调大，让一轮就能列完。")
     return kind
 
 
 def _ps_quote(text):
     """``text`` as one PowerShell argument (single quotes take everything literally)."""
     return "'" + text.replace("'", "''") + "'"
+
+
+def shell_command(path, windows=None):
+    """How a line that runs the program ``path`` begins in a terminal, in PowerShell on Windows."""
+    return "& " + _ps_quote(path) if (os.name == "nt" if windows is None else windows) else shlex.quote(path)
 
 
 def key_command(data_dir=None, frozen=None, windows=None, executable=None, environ=None):
@@ -266,8 +302,8 @@ def key_command(data_dir=None, frozen=None, windows=None, executable=None, envir
     if frozen:
         exe = executable or sys.executable
         if windows:
-            return "& %s %s" % (quote(ntpath.join(ntpath.dirname(exe), "scpanel.exe")), " ".join(args))
-        return "%s %s" % (quote(exe), " ".join(args))
+            exe = ntpath.join(ntpath.dirname(exe), "scpanel.exe")
+        return "%s %s" % (shell_command(exe, windows), " ".join(args))
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     return "cd %s%s%s -m scpanel %s" % (quote(root), "; " if windows else " && ", "py" if windows else "python3",
                                          " ".join(args))
@@ -444,7 +480,7 @@ def load_credentials(path, profile="default", command=None):
         text, _ = read_credentials_text(path)
     except FileNotFoundError:
         raise AossError("no_credentials", "没有找到 AOSS 凭据文件 %s。请在终端运行 %s，"
-                        "按提示输入 AccessKey ID 和 Secret（输入时不显示）；面板会在 10 秒内发现它。"
+                        "按提示输入 AccessKey ID 和 Secret，输入时不显示。面板会在 10 秒内发现它。"
                         % (path, cmd)) from None
     except CredentialsFileError as e:
         if e.reason == "too_large":
@@ -454,7 +490,7 @@ def load_credentials(path, profile="default", command=None):
         raise AossError("bad_credentials", "AOSS 凭据文件 %s 不是 UTF-8 文本。请把它另存为 UTF-8，"
                         "或者重新运行 %s 写一次。" % (path, cmd)) from None
     except OSError:
-        raise AossError("no_credentials", "AOSS 凭据文件 %s 读不了（权限不够，或者不是普通文件）。"
+        raise AossError("no_credentials", "AOSS 凭据文件 %s 读不了，权限不够，或者不是普通文件。"
                         "请重新运行 %s。" % (path, cmd)) from None
     parser = _parser()
     try:
@@ -756,7 +792,7 @@ class AossClient:
                  timeout=REQUEST_TIMEOUT, clock=time.time, command=None):
         parts = urllib.parse.urlsplit(endpoint)
         if parts.scheme not in ("https", "http") or not parts.hostname:
-            raise AossError("unreachable", "AOSS 地址不对：%s" % endpoint)
+            raise AossError("unreachable", "地址不对：%s。请检查“设置 → 对象存储”。" % endpoint)
         self.scheme = parts.scheme
         self.host = parts.hostname.lower()
         self.port = parts.port
@@ -780,14 +816,17 @@ class AossClient:
             return self._netloc(self.host), "/" + bucket
         return self._netloc(bucket + "." + self.host), "/"
 
-    def list_page(self, bucket, prefix="", token=None, max_keys=PAGE_KEYS):
-        """One page of ListObjectsV2; raises AossError."""
+    def list_page(self, bucket, prefix="", token=None, max_keys=PAGE_KEYS, start_after=None):
+        """One page of ListObjectsV2: the first one, the one ``token`` leads to, or the one that
+        begins after the key ``start_after``. Raises AossError."""
         netloc, path = self.request_target(bucket)
         params = [("list-type", "2"), ("max-keys", str(max_keys)), ("encoding-type", "url")]
         if prefix:
             params.append(("prefix", prefix))
         if token:
             params.append(("continuation-token", token))
+        elif start_after:
+            params.append(("start-after", start_after))
         when = amz_date(self.clock())
         headers = {"host": netloc, "x-amz-date": when, "x-amz-content-sha256": EMPTY_SHA256}
         auth = authorization(self.credentials, "GET", path, params, headers, self.region, when)
@@ -844,7 +883,7 @@ class AossClient:
             return self._error("tls", host=host, virtual=virtual)
         if isinstance(reason, (OSError, http.client.HTTPException, str)):
             return self._error("unreachable", host=host, virtual=virtual, dns=isinstance(reason, socket.gaierror))
-        return AossError("server", "请求 AOSS 时出错（%s）。" % type(reason).__name__)
+        return AossError("server", "请求 AOSS 时出错：%s。" % type(reason).__name__)
 
 
 # --------------------------------------------------------------- processes
@@ -916,48 +955,214 @@ def folder_of(key, prefix=""):
     return rest[:i + 1] if i >= 0 else ""
 
 
-def folder_rows(folders, limit=FOLDER_LIMIT):
-    """``(rows, other)``: the ``limit`` largest folders, and the rest summed up (or None)."""
-    ranked = sorted(folders.items(), key=lambda kv: (-kv[1][0], -kv[1][1], kv[0]))
-    rows = [{"name": n, "bytes": b, "objects": o} for n, (b, o) in ranked[:limit]]
+def _largest_first(folders):
+    """The items of ``{name: [bytes, objects]}``, sorted as the page lists them."""
+    return sorted(folders.items(), key=lambda kv: (-kv[1][0], -kv[1][1], kv[0]))
+
+
+def folder_rows(folders, limit=FOLDER_LIMIT, growing=()):
+    """``(rows, other)``: the ``limit`` largest folders, and the rest summed up (or None).
+
+    ``truncated`` marks the folders in ``growing``: their numbers are lower bounds."""
+    ranked = _largest_first(folders)
+    rows = [{"name": n, "bytes": b, "objects": o, "truncated": n in growing} for n, (b, o) in ranked[:limit]]
     rest = ranked[limit:]
     other = None
     if rest:
         other = {"folders": len(rest), "bytes": sum(v[0] for _, v in rest),
-                 "objects": sum(v[1] for _, v in rest)}
+                 "objects": sum(v[1] for _, v in rest), "truncated": bool(growing)}
     return rows, other
 
 
-def scan_bucket(client, bucket, prefix="", max_pages=20, stop=None):
-    """List a bucket (or one folder of it) page by page and sum the sizes.
+def new_pass(now, conn=None, cred=None):
+    """A pass over a bucket that has listed nothing yet: a plain dict, so that the database can
+    keep it between two rounds.
 
-    Stops after ``max_pages`` pages: the result is then ``truncated`` and its totals are
-    lower bounds. Raises AossError if a page fails (``cancelled`` when ``stop`` is set)."""
-    folders = {}
-    total = objects = pages = 0
-    token = None
-    truncated = False
-    while True:
+    ``first`` and ``after`` are the first and the last key listed; ``token`` and ``after`` say
+    where to go on. ``ordered`` stays true while the keys come in ascending order, as S3
+    promises. ``folders`` maps the top-level folders to [bytes, objects]; ``rest`` ([folders,
+    bytes, objects]) holds those _fold summed up. ``conn`` and ``cred`` are the settings and the
+    key file it was listed with."""
+    return {"v": PASS_FORMAT, "conn": conn, "cred": cred, "started_at": now, "updated_at": now,
+            "token": None, "first": "", "after": "", "ordered": True, "rounds": 0, "pages": 0, "requests": 0,
+            "duration_s": 0.0, "bytes": 0, "objects": 0, "folders": {}, "rest": [0, 0, 0]}
+
+
+def _growing(p, prefix):
+    """The folders of an unfinished pass that may still grow: the one it has reached, and the
+    files at the top level, whose names lie between those of the folders. All of them when
+    the keys come in no order."""
+    return {"", folder_of(p["after"], prefix)} if p["ordered"] else set(p["folders"])
+
+
+def _fold(p, prefix, limit=FOLDER_LIMIT):
+    """Sum up the folders of a pass that cannot get into the result any more, so that a bucket
+    with very many of them fills neither the memory nor the database.
+
+    A folder the pass has left behind does not grow. Once ``limit`` such folders are larger it
+    ends up in ``other``, whatever follows."""
+    if not p["ordered"] or len(p["folders"]) <= limit + 2:
+        return
+    growing, rest = _growing(p, prefix), p["rest"]
+    done = {n: v for n, v in p["folders"].items() if n not in growing}
+    for name, (size, objects) in _largest_first(done)[limit:]:
+        del p["folders"][name]
+        rest[0] += 1
+        rest[1] += size
+        rest[2] += objects
+
+
+def _add_page(p, page, prefix):
+    """Add a page of the listing to the pass and move its position to the end of it."""
+    for key, size in page["objects"]:
+        if key == p["after"]:
+            continue  # a server may begin a page with the last key of the one before
+        if key < p["after"]:
+            p["ordered"] = False
+        p["first"] = p["first"] or key
+        p["after"] = key
+        entry = p["folders"].setdefault(folder_of(key, prefix), [0, 0])
+        entry[0] += size
+        entry[1] += 1
+        p["bytes"] += size
+        p["objects"] += 1
+    p["pages"] += 1
+    p["token"] = page["token"] if page["token"] != p["token"] else None  # the same one leads nowhere new
+    _fold(p, prefix)
+
+
+def _leads_on(p, page):
+    """Whether a page brings the pass forward. In a listing in order one that begins before the
+    last key does not, nor one that holds nothing but that key and promises more; in any other
+    listing one that begins with the first key again."""
+    if not page["objects"]:
+        return True
+    first, last = page["objects"][0][0], page["objects"][-1][0]
+    if not p["ordered"]:
+        return first != p["first"]
+    return first >= p["after"] and (last != p["after"] or not page["truncated"])
+
+
+def _next_page(client, bucket, prefix, p):
+    """Ask for the page after the position of the pass ``p``: one request. Raises AossError.
+
+    The continuation token leads there, but it may have expired since the last round: then the
+    server refuses it or starts again at the first key. In that case this returns None, and the
+    next request goes on after the last key instead, which does not expire but takes a listing
+    in order. ``cut_off`` when that does not lead on either."""
+    token, after = p["token"], p["after"] if p["ordered"] else ""
+    if p["pages"] and not (token or after):
+        raise AossError("cut_off")
+    try:
+        page = client.list_page(bucket, prefix, token, start_after=after)
+    except AossError as e:
+        if not p["pages"] or e.kind != "server" or not 400 <= (e.status or 0) < 500:
+            raise
+        page = None  # 400 InvalidArgument and the like: it does not take this position
+    if page is not None and _leads_on(p, page):
+        return page
+    if not token:
+        raise AossError("cut_off")
+    p["token"] = None
+    return None
+
+
+def scan_round(client, bucket, prefix, p, max_requests, stop=None, time_up=None):
+    """List the next pages of the pass ``p`` with at most ``max_requests`` requests and add
+    them to it. True when that was the end of the bucket.
+
+    Pages are added as a whole: after an AossError (``cancelled`` when ``stop`` is set) ``p``
+    holds everything up to the last good page, and the next round can go on from there."""
+    sent, pages, objects = client.requests, p["pages"], p["objects"]
+    while client.requests - sent < max(1, max_requests):
         if stop is not None and stop.is_set():
             raise AossError("cancelled", "面板正在退出")
-        page = client.list_page(bucket, prefix, token)
-        pages += 1
-        for key, size in page["objects"]:
-            entry = folders.setdefault(folder_of(key, prefix), [0, 0])
-            entry[0] += size
-            entry[1] += 1
-            total += size
-            objects += 1
+        if time_up is not None and time_up():
+            break
+        page = _next_page(client, bucket, prefix, p)
+        if page is None:
+            continue
+        _add_page(p, page, prefix)
         if not page["truncated"]:
-            break
-        nxt = page["token"]
-        if not nxt or nxt == token or pages >= max(1, max_pages):
-            truncated = True  # capped, or the server gave no way on: what was listed is a lower bound
-            break
-        token = nxt
-    rows, other = folder_rows(folders)
-    return {"total_bytes": total, "objects": objects, "truncated": truncated, "pages": pages,
-            "folders": rows, "folders_total": len(folders), "other": other}
+            return True
+    if p["pages"] > pages and p["objects"] == objects:
+        raise AossError("cut_off")  # a whole round of empty pages: this would never end
+    return False
+
+
+def pass_result(p, prefix="", complete=True):
+    """What the pass ``p`` has found, in the shape of ``scan`` in the snapshot. Unless it is
+    ``complete`` the totals are lower bounds, and so are the folders that may still grow."""
+    rows, other = folder_rows(p["folders"], growing=() if complete else _growing(p, prefix))
+    folders, size, objects = p["rest"]
+    if folders:
+        other = other or {"folders": 0, "bytes": 0, "objects": 0}
+        other = {"folders": other["folders"] + folders, "bytes": other["bytes"] + size,
+                 "objects": other["objects"] + objects, "truncated": not complete}
+    started = min(p["started_at"], p["updated_at"])  # the clock may have been set back since it began
+    return {"started_at": started, "finished_at": p["updated_at"], "duration_s": p["duration_s"],
+            "requests": p["requests"], "rounds": p["rounds"], "pages": p["pages"], "total_bytes": p["bytes"],
+            "objects": p["objects"], "truncated": not complete, "folders": rows,
+            "folders_total": len(p["folders"]) + folders, "other": other}
+
+
+def _complete(scan):
+    return bool(scan) and not scan.get("truncated")
+
+
+def _site(scan):
+    """The endpoint of a result; the internal address of a region holds the same buckets as the
+    public one."""
+    return (scan.get("endpoint") or "").replace("//" + INTERNAL_HOST_PREFIX, "//aoss.")
+
+
+def _surer(old, new):
+    """The one of two results of a bucket to show (either may be None): the complete one, else
+    the one that lists more objects. A result from another site gives way to any new one."""
+    if not old or not new:
+        return new or old
+    if _complete(new) or _site(old) != _site(new):
+        return new
+    return old if _complete(old) or (old.get("objects") or 0) > new["objects"] else new
+
+
+def _in_shape(scan):
+    """A stored result as the page gets it. Those of 0.4.0 say neither how many rounds they
+    took (one) nor which folders are lower bounds (in a capped scan it may be any)."""
+    if not scan or "rounds" in scan:
+        return scan
+    cut = bool(scan.get("truncated"))
+    folders = [dict(f, truncated=cut) for f in scan.get("folders") or []]
+    other = dict(scan["other"], truncated=cut) if scan.get("other") else None
+    return dict(scan, rounds=1, folders=folders, other=other)
+
+
+def _pass_view(p, prefix, scan):
+    """How far an unfinished pass has got, for the page; never the key it stopped at. ``scan``
+    are the numbers shown: those of a complete pass tell how much there is to list."""
+    if p is None:
+        return None
+    share = p["objects"] / scan["objects"] if _complete(scan) and scan["objects"] else None
+    return {"started_at": p["started_at"], "updated_at": p["updated_at"], "rounds": p["rounds"], "pages": p["pages"],
+            "requests": p["requests"], "objects": p["objects"], "bytes": p["bytes"],
+            "at": folder_of(p["after"], prefix) if p["ordered"] else None,
+            "progress": round(min(share, 0.99), 3) if share is not None else None}
+
+
+def pass_interval(a, pages):
+    """Seconds from the start of a pass over ``pages`` pages to the start of the next: the
+    configured interval, longer for a large bucket (see PAGE_PACE)."""
+    per_page = min(PAGE_PACE, a["poll_seconds"] / max(1, a["max_pages"]))
+    return max(a["poll_seconds"], int(pages * per_page))
+
+
+def _unfinished(rec, conn):
+    """The unfinished pass in the stored record of a bucket. None as well when it was listed with
+    other connection settings: another account or site may have another bucket of that name."""
+    p = rec.get("pass")
+    if not isinstance(p, dict) or p.get("v") != PASS_FORMAT or p.get("conn") != conn:
+        return None
+    return p
 
 
 def _month(t):
@@ -972,15 +1177,21 @@ def settings(cfg):
 
 
 class AossScanner:
-    """Scans the configured buckets on a thread of its own.
+    """Scans the configured buckets on a thread of its own, one round of a bucket at a time.
 
-    A bucket is due ``aoss.poll_seconds`` after its last attempt started, at once when it
-    was never scanned or the connection settings changed, and sooner after an attempt that
-    failed because of the key or its permissions once a new key is written (see
-    CREDENTIAL_KINDS). The state (last attempt and last good scan of each bucket) is kept in
-    the database, so a restart does not scan again before the interval is up, and a second
-    copy of the panel on the same data directory sees the scans of the first one instead of
-    repeating them.
+    An unfinished pass goes on ROUND_PAUSE after its last round ended. The next pass is due
+    ``aoss.poll_seconds`` after the last one started (later for a large bucket, see
+    pass_interval), and a round that failed is tried again after the same interval. A bucket
+    is due at once when it was never scanned or the connection settings changed, and sooner
+    after an attempt that failed because of the key or its permissions once a new key is
+    written (see CREDENTIAL_KINDS).
+
+    The state of each bucket is kept in the database: ``attempt`` (the last round, good or
+    not), ``pass`` (the unfinished pass, see new_pass) and ``ok`` (the result of the last
+    complete pass; until there is one, of the last pass that could not be finished). So a
+    restart neither scans before the interval is up nor lists a page twice, and a second
+    copy of the panel on the same data directory goes on where the first one stopped instead
+    of repeating its scans.
     """
 
     def __init__(self, cfg_store, store, data_dir=None, clock=time.time, monotonic=time.monotonic,
@@ -1005,6 +1216,7 @@ class AossScanner:
         self._manual_mono = None  # self.monotonic() of the last press of "scan now"
         self._manual_pending = False
         self._state = None
+        self._unsaved = False  # the state in memory is newer than the one in the database
         self.key_command = key_command(data_dir)
         # Digests of keys, memory only, salted per process; never stored or shown. _tried: the
         # key each spec's last known attempt signed with, spec -> (attempt start, digest), for
@@ -1012,8 +1224,11 @@ class AossScanner:
         # file holds now, ((path, profile, file signature), digest). _key_seen: ((path,
         # profile), digest, mtime_ns) with the mtime of the oldest version of the file this
         # process found that key in, every version it has read since holding the same key.
+        # _pass_keys: the key of the last pass this process listed, spec -> (its start, digest).
         self._key_salt = os.urandom(16)
         self._tried = {}
+        self._pass_keys = {}
+        self._own = {}  # the last round this process ran, spec -> (its start, connection settings)
         self._key_cache = None
         self._key_seen = None
 
@@ -1058,13 +1273,15 @@ class AossScanner:
         now = self.clock()
         due = [spec for spec in a["buckets"] if manual or self._due_at(cfg, spec, state, now) <= now]
         if due:
-            self.run_scan(due, manual=manual)
+            self.run_scan(due, manual=manual, check=True)
 
     # -------------------------------------------------------------- state
 
     def _load(self, force=False):
         with self._lock:
-            if self._state is not None and not force:
+            # What could not be saved counts all the same: the older state in the database
+            # would send this process back to list the same pages again and again.
+            if self._state is not None and (self._unsaved or not force):
                 return self._state
         try:
             state = self.store.kv_get(STATE_KEY) or {}
@@ -1088,7 +1305,9 @@ class AossScanner:
             state[spec] = rec
             try:
                 self.store.kv_set(STATE_KEY, state)
+                self._unsaved = False
             except Exception as e:
+                self._unsaved = True
                 log.warning("cannot save the AOSS state: %s", type(e).__name__)
             self._state = state
 
@@ -1124,7 +1343,7 @@ class AossScanner:
         return running
 
     def _due_at(self, cfg, spec, state, now=None):
-        """When ``spec`` should be scanned next (0 means now)."""
+        """When the next round of ``spec`` should start (0 means now)."""
         now = self.clock() if now is None else now
         a = settings(cfg)
         rec = state.get(spec) or {}
@@ -1136,11 +1355,26 @@ class AossScanner:
         started = max(att_started, running.get("started_at") or 0)
         if not started:
             return 0.0
-        if att and att.get("conn") != self._conn(cfg):
-            return 0.0  # another endpoint, region or key file: the old result says nothing
+        conn = self._conn(cfg)
+        if att and att.get("conn") != conn:
+            # Another endpoint, region or key file: the old result says nothing. But when this
+            # process has listed with these settings already, that attempt is from another copy of
+            # the panel that still runs with other ones, and "now" would mean in turns for ever.
+            with self._lock:
+                own = self._own.get(spec)
+            same = own is not None and own[1] == conn and own[0] <= now + CLOCK_TOLERANCE
+            return own[0] + a["poll_seconds"] if same else 0.0
         due = started + a["poll_seconds"]
-        # The last attempt (no newer one is running) failed because of the key.
-        if started == att_started and (att.get("error") or {}).get("kind") in CREDENTIAL_KINDS:
+        if started != att_started:
+            return due  # a round is running; when it ends, this is worked out again
+        finished = att.get("finished_at") if _number(att.get("finished_at")) else started
+        if _unfinished(rec, conn) is None:  # that attempt ended a pass, or listed nothing
+            begun = att.get("pass_started_at")
+            begun = min(started, begun) if _number(begun) else started
+            due = max(begun + pass_interval(a, att.get("pass_pages") or 0), finished + ROUND_PAUSE)
+        elif not att.get("error"):
+            return finished + ROUND_PAUSE
+        if (att.get("error") or {}).get("kind") in CREDENTIAL_KINDS:  # it failed because of the key
             if att.get("requests"):
                 self._learn_key(cfg, spec, att, att_started)
             if att.get("cred") != self._cred_sig(cfg):  # and the key file was written since
@@ -1183,35 +1417,43 @@ class AossScanner:
         """Digest of the key the file holds now, None when none can be read."""
         return self._observe_key(cfg)[0]
 
+    def _key_of(self, cfg, read):
+        """Digest of the key that the version ``read`` of the file (a file signature) held, None
+        when this process cannot tell.
+
+        It is the key the file holds now when the file is still that version, or when this
+        process found this key in a version written no later than that one and in every version
+        it has read since."""
+        current, sig = self._observe_key(cfg)
+        if current is None or read == sig:
+            return current
+        with self._lock:
+            seen = self._key_seen
+        if (isinstance(read, list) and len(read) == 2 and _number(read[0]) and seen is not None
+                and seen[:2] == ((credentials_path(cfg, self.data_dir), settings(cfg)["profile"]), current)
+                and seen[2] <= read[0]):
+            return current
+        return None
+
     def _learn_key(self, cfg, spec, att, att_started):
         """Note in _tried which key the attempt ``att`` of ``spec`` signed with, when another
         copy of the panel on this data directory made it (or this process before a restart).
 
-        That is the key the file holds now when the file is still the version that attempt
-        read, or when this process found this key in a version written no later than that one
-        and in every version it has read since. Otherwise the key stays unknown, and any
-        rewrite of the file counts as a new key (_key_changed). A version that held another
-        key for less than one TICK can be missed; then a new key waits for the interval here,
-        but the copy that made the attempt still knows its key."""
+        When that cannot be told (see _key_of) the key stays unknown, and any rewrite of the
+        file counts as a new key (_key_changed). A version that held another key for less than
+        one TICK can be missed; then a new key waits for the interval here, but the copy that
+        made the attempt still knows its key."""
         with self._lock:
             tried = self._tried.get(spec)
         if tried is not None and tried[0] >= att_started:
             return  # known already, or a newer attempt of this process is
-        current, sig = self._observe_key(cfg)
-        if current is None:
+        digest = self._key_of(cfg, att.get("cred"))
+        if digest is None:
             return
-        read = att.get("cred")
         with self._lock:
-            seen = self._key_seen
-        same = read == sig or (
-            isinstance(read, list) and len(read) == 2 and _number(read[0]) and seen is not None
-            and seen[:2] == ((credentials_path(cfg, self.data_dir), settings(cfg)["profile"]), current)
-            and seen[2] <= read[0])
-        if same:
-            with self._lock:
-                tried = self._tried.get(spec)
-                if tried is None or tried[0] < att_started:
-                    self._tried[spec] = (att_started, current)
+            tried = self._tried.get(spec)
+            if tried is None or tried[0] < att_started:
+                self._tried[spec] = (att_started, digest)
 
     def _key_changed(self, cfg, spec, att_started):
         """Whether the file now holds another key than the attempt of ``spec`` that started at
@@ -1228,7 +1470,8 @@ class AossScanner:
     # --------------------------------------------------------------- scans
 
     def request_scan(self):
-        """The page's "scan now" button; at most once per MANUAL_MIN_INTERVAL seconds."""
+        """The page's "scan now" button: a round of every bucket at once, which goes on with its
+        unfinished pass or begins a new one. At most once per MANUAL_MIN_INTERVAL seconds."""
         a = settings(self.cfg_store.get())
         if not a["enabled"]:
             return {"ok": False, "reason": "disabled"}
@@ -1247,10 +1490,20 @@ class AossScanner:
         self._wake.set()
         return {"ok": True, "started": True, "running": False}
 
-    def run_scan(self, specs=None, manual=False):
-        """Scan ``specs`` (default: every configured bucket) one after another, synchronously.
+    def _still_free(self, cfg, spec, manual):
+        """Whether the round of ``spec`` is still to be done when its turn comes: another copy of
+        the panel may have done it, or be at it, since the buckets before it began."""
+        state, now = self._load(force=True), self.clock()
+        if manual:
+            return self._live_running(spec, state.get(spec) or {}, now) is None
+        return self._due_at(cfg, spec, state, now) <= now
 
-        Returns ``{spec: result or error info}``, or None when skipped."""
+    def run_scan(self, specs=None, manual=False, check=False):
+        """One round of each of ``specs`` (default: every configured bucket), one after another,
+        synchronously. With ``check`` those are left out that are not _still_free.
+
+        Returns ``{spec: result or error info}``, or None when skipped. The result of a pass
+        that is not finished yet is ``truncated``."""
         cfg = self.cfg_store.get()
         a = settings(cfg)
         if not a["enabled"]:
@@ -1270,7 +1523,8 @@ class AossScanner:
             for spec in specs:
                 if self._stop.is_set():
                     break
-                out[spec] = self._scan_one(cfg, a, spec, creds, cred_error, conn, cred_sig, manual)
+                if not check or self._still_free(cfg, spec, manual):
+                    out[spec] = self._scan_one(cfg, a, spec, creds, cred_error, conn, cred_sig, manual)
         finally:
             with self._lock:
                 self._running = False
@@ -1283,62 +1537,120 @@ class AossScanner:
         return out
 
     def _scan_one(self, cfg, a, spec, creds, cred_error, conn, cred_sig, manual):
-        bucket, prefix = split_spec(spec)
-        started = self.clock()
-        t0 = self.monotonic()
+        """One round of ``spec``: list some pages and save how far it got. Returns the numbers so
+        far, or the error info; None when the panel is quitting."""
+        started, t0 = self.clock(), self.monotonic()
         with self._lock:
             self._current = spec
+            self._own[spec] = (started, conn)
         self._update(spec, lambda r: r.update(running={"started_at": started, "pid": os.getpid(), "host": HOST_ID}))
+        p = self._pass_to_list(cfg, spec, creds, conn, cred_sig, started)
+        listed = p["pages"]
+        done, error, requests = self._list_pages(a, spec, p, creds, cred_error)
+        finished, duration = self.clock(), round(self.monotonic() - t0, 2)
+        self._count_requests(finished, requests)
+        p.update(requests=p["requests"] + requests, duration_s=round(p["duration_s"] + duration, 2))
+        if p["pages"] > listed:
+            p.update(rounds=p["rounds"] + 1, updated_at=finished, cred=cred_sig)
+        kind = error.kind if error is not None else None
+        attempt = None
+        if kind != "cancelled":
+            attempt = {"started_at": started, "finished_at": finished, "duration_s": duration, "manual": bool(manual),
+                       "requests": requests, "conn": conn, "cred": cred_sig,
+                       "pass_started_at": p["started_at"], "pass_pages": p["pages"],
+                       "error": error.info(finished) if error is not None else None}
+        result = self._scan_view(a, spec, p, done)
+        ended = done or kind == "cut_off"
+        if ended:
+            self._record(spec, result)
+        self._save_round(spec, p, attempt, result if ended else None)
+        digest = self._key_digest(creds) if creds is not None else None
+        with self._lock:
+            if digest is not None:
+                self._pass_keys[spec] = (p["started_at"], digest)
+            if attempt is not None:
+                self._tried[spec] = (started, digest)
+        if attempt is None:
+            return None
+        if error is not None:
+            log.warning("AOSS scan of %s failed (%s)", spec, kind)
+            return attempt["error"]
+        log.info("AOSS %s: %d objects in %d pages%s", spec, p["objects"], p["pages"], "" if done else " so far")
+        return result
+
+    def _save_round(self, spec, p, attempt, result):
+        """Save how a round ended: ``attempt`` (None when the panel is quitting) and the pass, or
+        its ``result`` when it is over."""
+        def save(rec):
+            rec.pop("running", None)
+            rec.pop("pass", None)
+            if result is not None:
+                rec["ok"] = _surer(rec.get("ok"), result)
+            elif p["pages"]:
+                rec["pass"] = p
+            if attempt is not None:
+                rec["attempt"] = attempt
+        self._update(spec, save)
+
+    def _pass_to_list(self, cfg, spec, creds, conn, cred_sig, now):
+        """The pass the next round of ``spec`` works on: a copy of the unfinished one, or a new
+        one when there is none, when it lay still for too long or when the key changed."""
+        p = _unfinished(self._load().get(spec) or {}, conn)
+        if p is not None and (creds is None or (now - p["updated_at"] <= PASS_KEEP
+                                                and self._same_key(cfg, spec, p, creds))):
+            return copy.deepcopy(p)
+        return new_pass(now, conn, cred_sig)
+
+    def _same_key(self, cfg, spec, p, creds):
+        """Whether the pass ``p`` is listed with the AccessKey ``creds``. With another one it
+        begins again: that may belong to another account, and so may what it lists. A key
+        that is not known (see _key_of) counts as another one."""
+        with self._lock:
+            known = self._pass_keys.get(spec)
+        own = known is not None and known[0] == p["started_at"]
+        return (known[1] if own else self._key_of(cfg, p["cred"])) == self._key_digest(creds)
+
+    def _list_pages(self, a, spec, p, creds, cred_error):
+        """Go on with the pass ``p`` for one round: ``(done, error, requests sent)``."""
+        bucket, prefix = split_spec(spec)
+        t0 = self.monotonic()
         client = None
-        result = error = None
+        done, error = False, None
         try:
             if creds is None:
                 raise cred_error
             client = AossClient(a["endpoint"], a["region"], creds, a["path_style"], opener=self.opener,
                                 clock=self.clock, command=self.key_command)
-            result = scan_bucket(client, bucket, prefix, a["max_pages"], self._stop)
+            done = scan_round(client, bucket, prefix, p, a["max_pages"], self._stop,
+                              lambda: self.monotonic() - t0 >= ROUND_SECONDS)
         except AossError as e:
             error = e
         except Exception as e:  # a bug: keep the thread alive, and the message out of the log
             log.warning("AOSS scan of %s failed: %s", spec, _where(e))
-            error = AossError("server", "扫描时出现内部错误（%s），详情见 panel.log。" % type(e).__name__)
-        requests = client.requests if client is not None else 0
-        finished = self.clock()
-        duration = round(self.monotonic() - t0, 2)
-        self._count_requests(finished, requests)
-        if error is not None and error.kind == "cancelled":
-            self._update(spec, lambda r: r.pop("running", None))
-            return None
-        attempt = {"started_at": started, "finished_at": finished, "duration_s": duration, "manual": bool(manual),
-                   "requests": requests, "conn": conn, "cred": cred_sig,
-                   "error": error.info(finished) if error is not None else None}
-        good = None
-        if result is not None:
-            good = dict(result, started_at=started, finished_at=finished, duration_s=duration, requests=requests,
-                        endpoint=a["endpoint"], max_pages=a["max_pages"])
-            try:
-                self.store.add_aoss_sample(started, spec, result["total_bytes"], result["objects"],
-                                           result["truncated"])
-                good["growth_bytes_per_day"] = self._growth(spec, finished)
-            except Exception as e:
-                log.warning("cannot save the AOSS sample: %s", type(e).__name__)
-            log.info("AOSS %s: %d objects in %d pages%s", spec, result["objects"], result["pages"],
-                     " (capped)" if result["truncated"] else "")
-        else:
-            log.warning("AOSS scan of %s failed (%s)", spec, error.kind)
+            error = AossError("server", "扫描时出现内部错误：%s。详情见 panel.log。" % type(e).__name__)
+            p.update(new_pass(self.clock(), p["conn"], p["cred"]))  # half a page may be in it: begin again
+        return done, error, client.requests if client is not None else 0
 
-        def save(rec):
-            rec.pop("running", None)
-            rec["attempt"] = attempt
-            if good is not None:
-                rec["ok"] = good
-        self._update(spec, save)
-        with self._lock:
-            self._tried[spec] = (started, self._key_digest(creds) if creds is not None else None)
-        return good if good is not None else attempt["error"]
+    def _scan_view(self, a, spec, p, complete):
+        """The numbers of the pass ``p`` as the snapshot shows them (``scan`` of a bucket)."""
+        return dict(pass_result(p, split_spec(spec)[1], complete), endpoint=a["endpoint"],
+                    max_pages=a["max_pages"], growth_bytes_per_day=None)
+
+    def _record(self, spec, result):
+        """Add the totals of a pass that ended to the history, and the growth to ``result``.
+        Lower bounds count only as long as there has never been a complete pass."""
+        if result["truncated"] and _complete((self._load().get(spec) or {}).get("ok")):
+            return
+        try:
+            self.store.add_aoss_sample(result["started_at"], spec, result["total_bytes"], result["objects"],
+                                       result["truncated"])
+            if not result["truncated"]:
+                result["growth_bytes_per_day"] = self._growth(spec, result["finished_at"])
+        except Exception as e:
+            log.warning("cannot save the AOSS sample: %s", type(e).__name__)
 
     def _growth(self, spec, now):
-        """Bytes per day over the last week, from complete (not capped) scans only."""
+        """Bytes per day over the last week, from complete passes only."""
         samples = [(s["t"], s["bytes"]) for s in self.store.aoss_samples_since(now - GROWTH_DAYS * DAY, spec)
                    if not s["truncated"]]
         g = growth_per_day(samples)
@@ -1380,13 +1692,16 @@ class AossScanner:
         month = _month(now)
         requests = {"month": month, "requests": int(req.get("requests") or 0) if req.get("month") == month else 0}
         host = urllib.parse.urlsplit(a["endpoint"]).hostname or ""
+        conn = self._conn(cfg)
         buckets, next_at = [], None
         for spec in a["buckets"]:
-            view = self._bucket_view(spec, state.get(spec) or {}, now, a, running and current == spec)
+            view = self._bucket_view(spec, state.get(spec) or {}, now, a, conn, running and current == spec)
             buckets.append(view)
             if a["enabled"]:
-                due = self._due_at(cfg, spec, state, now)
+                due = max(self._due_at(cfg, spec, state, now), now)
                 next_at = due if next_at is None else min(next_at, due)
+                if view["state"] != "running":
+                    view["next_at"] = due
         manual_ready = None
         if manual_mono is not None:
             left = MANUAL_MIN_INTERVAL - (self.monotonic() - manual_mono)
@@ -1402,41 +1717,50 @@ class AossScanner:
             "poll_seconds": a["poll_seconds"],
             "max_pages": a["max_pages"],
             "page_keys": PAGE_KEYS,
+            "round_pause": ROUND_PAUSE,
             "manual_min_interval": MANUAL_MIN_INTERVAL,
             "manual_ready_at": manual_ready,
             "running": running,
-            "next_scan_at": max(next_at, now) if next_at is not None and not running else None,
+            "next_scan_at": next_at if not running else None,
             "credentials": cred,
             "requests_month": requests,
             "buckets": buckets,
         }
 
-    def _bucket_view(self, spec, rec, now, a, scanning):
+    def _bucket_view(self, spec, rec, now, a, conn, scanning):
         bucket, prefix = split_spec(spec)
         att = rec.get("attempt") or {}
-        good = rec.get("ok")
         err = att.get("error")
-        # A scan another copy of the panel started and has not finished (see _live_running).
+        p = _unfinished(rec, conn)
+        so_far = self._scan_view(a, spec, p, False) if p is not None else None
+        scan = _surer(_in_shape(rec.get("ok")), so_far)
+        # A round another copy of the panel started and has not finished (see _live_running).
         elsewhere = not scanning and self._live_running(spec, rec, now) is not None
         if scanning or elsewhere:
             state = "running"
         elif err:
             state = "error"
-        elif good:
+        elif scan:
             state = "ok"
         else:
             state = "pending"
-        stale = bool(good) and now - (good.get("finished_at") or 0) > 3 * a["poll_seconds"] + 600
+        every = pass_interval(a, scan["pages"] if _complete(scan) else 0)
+        stale = bool(scan) and now - (scan.get("finished_at") or 0) > 3 * every + 600
         return {"spec": spec, "bucket": bucket, "prefix": prefix, "state": state, "scanning": bool(scanning),
-                "elsewhere": bool(elsewhere), "scan": good, "error": err, "stale": stale,
-                "last_attempt_at": att.get("started_at"), "last_requests": att.get("requests")}
+                "elsewhere": bool(elsewhere), "scan": scan, "pass": _pass_view(p, prefix, scan), "error": err,
+                "stale": stale, "last_attempt_at": att.get("started_at"), "last_requests": att.get("requests"),
+                "every_seconds": every, "next_at": None}
 
     def history(self, cfg, since, max_points=600):
-        """``{spec: [{"t", "bytes", "objects", "truncated"}]}`` for the configured buckets."""
-        out = {}
+        """``{spec: [{"t", "bytes", "objects", "truncated"}]}`` for the configured buckets: a
+        point per complete pass. Lower bounds only as long as there has never been one."""
+        out, state = {}, self._load()
         for spec in settings(cfg)["buckets"]:
             pts = [{"t": s["t"], "bytes": s["bytes"], "objects": s["objects"], "truncated": s["truncated"]}
                    for s in self.store.aoss_samples_since(since, spec)]
+            complete = [s for s in pts if not s["truncated"]]
+            if complete or _complete((state.get(spec) or {}).get("ok")):
+                pts = complete
             out[spec] = _downsample(pts, max_points)
         return out
 
@@ -1447,11 +1771,11 @@ class AossScanner:
             return []
         items = []
         if not a["buckets"]:
-            return [{"name": "AOSS", "ok": False, "warn": True, "detail": "已启用，但还没有填写要扫描的存储桶"}]
+            return [{"name": "AOSS", "ok": False, "warn": True, "detail": "打开了扫描，但还没有填存储桶"}]
         try:
             creds = self._credentials(cfg)
             items.append({"name": "AOSS 凭据", "ok": True,
-                          "detail": "演示模式" if self.demo else "已读取 %s（profile %s）" % (
+                          "detail": "演示模式" if self.demo else "读到了 %s 里的 [%s]" % (
                               credentials_path(cfg, self.data_dir), a["profile"])})
         except AossError as e:
             items.append({"name": "AOSS 凭据", "ok": False, "warn": True, "detail": e.hint})
@@ -1463,10 +1787,9 @@ class AossScanner:
             name = "AOSS 存储桶 %s" % spec
             try:
                 client.list_page(bucket, prefix, max_keys=1)
-                items.append({"name": name, "ok": True, "detail": "可以列出对象（%s）" % a["endpoint"]})
+                items.append({"name": name, "ok": True, "detail": "在 %s 列得出对象" % a["endpoint"]})
             except AossError as e:
-                items.append({"name": name, "ok": False, "warn": True,
-                              "detail": "%s：%s" % (ERROR_LABELS.get(e.kind, e.kind), e.hint)})
+                items.append({"name": name, "ok": False, "warn": True, "detail": e.hint})
         self._count_requests(self.clock(), client.requests)
         return items
 

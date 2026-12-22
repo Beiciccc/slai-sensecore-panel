@@ -1,24 +1,30 @@
 import copy
 import csv
+import datetime
 import http.client
 import io
 import json
 import os
 import socket
+import sqlite3
 import stat
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
+from urllib.parse import quote
 
 import _util  # noqa: F401
 
-from scpanel import __version__, model
+from scpanel import __version__, analytics, model
+from scpanel import config as config_mod
 from scpanel import server as server_mod
 from scpanel.collector import Collector
 from scpanel.config import ConfigStore
 from scpanel.demo import FakeSco
+from scpanel.logs import IDLE
 from scpanel.server import CSP, PanelApp, PanelHTTPServer, build_summary, make_server, to_csv
 from scpanel.store import Store
 
@@ -49,6 +55,7 @@ class ServerTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.httpd.shutdown()
         cls.httpd.server_close()
+        cls.app.close()
         cls.collector.stop()
         cls.store.close()
         cls.tmp.cleanup()
@@ -56,7 +63,7 @@ class ServerTests(unittest.TestCase):
     def cookie_name(self):
         return "scpanel_t_%d" % self.port
 
-    def request(self, method, path, token=False, cookie=False, host=None, body=None, headers=None):
+    def request(self, method, path, token=False, cookie=False, host=None, body=None, headers=None, raw=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
         h = {"Host": host or "127.0.0.1:%d" % self.port}
         if token:
@@ -68,6 +75,7 @@ class ServerTests(unittest.TestCase):
             h["Content-Type"] = "application/json"
             h["Content-Length"] = str(len(body))
         h.update(headers or {})
+        body = raw if raw is not None else body
         conn.putrequest(method, path, skip_host=True)
         for k, v in h.items():
             conn.putheader(k, v)
@@ -110,11 +118,11 @@ class ServerTests(unittest.TestCase):
 
     def test_cookie_is_port_specific(self):
         for name in ("scpanel_t", "scpanel_t_1", "scpanel_t_%d0" % self.port):
-            resp, _ = self.request("GET", "/static/app.js",
+            resp, _ = self.request("GET", "/static/js/main.js",
                                    headers={"Cookie": "%s=%s" % (name, self.app.cookie_secret)})
             self.assertEqual(resp.status, 401, name)
         # Another instance's cookie next to ours does not get in the way.
-        resp, _ = self.request("GET", "/static/app.js", headers={"Cookie": "scpanel_t_1=other; %s=%s" % (
+        resp, _ = self.request("GET", "/static/js/main.js", headers={"Cookie": "scpanel_t_1=other; %s=%s" % (
             self.cookie_name(), self.app.cookie_secret)})
         self.assertEqual(resp.status, 200)
 
@@ -122,12 +130,12 @@ class ServerTests(unittest.TestCase):
         own = "%s=%s" % (self.cookie_name(), self.app.cookie_secret)
         for foreign in FOREIGN_COOKIES:
             for header in ("%s; %s" % (foreign, own), "%s; %s" % (own, foreign)):
-                for path in ("/static/app.js", "/", "/api/export?what=users&fmt=json"):
+                for path in ("/static/js/main.js", "/", "/api/export?what=users&fmt=json"):
                     resp, _ = self.request("GET", path, headers={"Cookie": header})
                     self.assertEqual(resp.status, 200, (header, path))
-            resp, _ = self.request("GET", "/static/app.js", headers={"Cookie": foreign})
+            resp, _ = self.request("GET", "/static/js/main.js", headers={"Cookie": foreign})
             self.assertEqual(resp.status, 401, foreign)
-        resp, _ = self.request("GET", "/static/app.js", headers={"Cookie": '%s="%s"' % (
+        resp, _ = self.request("GET", "/static/js/main.js", headers={"Cookie": '%s="%s"' % (
             self.cookie_name(), self.app.cookie_secret)})
         self.assertEqual(resp.status, 200)
 
@@ -141,6 +149,48 @@ class ServerTests(unittest.TestCase):
         self.assertIn("backfill", snap["sources"]["jobs_recent"])
         resp, _ = self.request("GET", "/api/snapshot", cookie=True)
         self.assertEqual(resp.status, 200)
+
+    def test_snapshot_that_has_not_changed(self):
+        self.collector.run_cycle(backfill="skip")
+        snap = self.get_json("/api/snapshot")
+        same = self.get_json("/api/snapshot?since=%r" % snap["generated_at"])
+        self.assertEqual(same, {"unchanged": True, "generated_at": snap["generated_at"]})
+        for since in ("", "0", "nan", "x", "%r" % (snap["generated_at"] + .5)):
+            self.assertEqual(self.get_json("/api/snapshot?since=" + since)["generated_at"], snap["generated_at"], since)
+        # JavaScript writes a whole number without its decimals.
+        with mock.patch.object(self.collector, "snapshot", return_value=dict(snap, generated_at=1796675400.0)):
+            self.assertEqual(self.get_json("/api/snapshot?since=1796675400")["unchanged"], True)
+
+    def test_a_collection_that_stopped_is_news(self):
+        self.collector.run_cycle(backfill="skip")
+        snap = self.get_json("/api/snapshot")
+        since = "/api/snapshot?since=%r" % snap["generated_at"]
+        self.assertEqual((snap["stopped"], self.get_json(since).get("unchanged")), (False, True))
+        status = self.get_json("/api/summary")
+        with mock.patch.object(self.collector, "clock", return_value=snap["generated_at"] + 3600):
+            late = self.get_json(since)
+            self.assertEqual((late["generated_at"], late["stopped"]), (snap["generated_at"], True))
+            self.assertTrue(all(s["stale"] for s in late["sources"].values()))
+            self.assertEqual(self.get_json("/api/summary")["status"], "stale")
+        # A round that failed says why at once, not only after a while.
+        with mock.patch.object(self.collector, "_round", side_effect=sqlite3.OperationalError("disk I/O error")):
+            self.assertRaises(sqlite3.OperationalError, self.collector.run_cycle)
+        late, after = self.get_json(since), self.get_json("/api/summary")
+        self.assertEqual((late["alerts"][0]["kind"], late["alerts"][0]["body"]),
+                         ("collect_error", "磁盘读写出错。页面上是之前取到的数。"))
+        self.assertEqual((status["status"], after["status"], after["alerts"]), ("ok", "stale", status["alerts"] + 1))
+        self.collector.run_cycle(backfill="skip")
+        self.assertEqual(self.get_json("/api/summary")["status"], "ok")
+
+    def test_snapshot_carries_the_settings_of_the_page(self):
+        self.cfg.update({"ui": {}})
+        snap = self.get_json("/api/snapshot")
+        self.assertEqual((snap["config"]["ui"], snap["config"]["logs_enabled"]), ({}, True))
+        self.request("POST", "/api/config", token=True, body={"ui": {"theme": "dark"}})
+        again = self.get_json("/api/snapshot")
+        self.assertEqual((again["generated_at"], again["config"]["ui"]), (snap["generated_at"], {"theme": "dark"}))
+        self.assertNotIn("ui", self.collector.snapshot()["config"])
+        self.cfg.update({"ui": {}})
 
     def test_wrong_host(self):
         for host in ("evil.example.com", "127.0.0.1:1", "localhost", "evil.example.com:%d" % self.port):
@@ -266,7 +316,7 @@ class ServerTests(unittest.TestCase):
 
     def test_launch_code_does_not_open_the_api(self):
         code = self.app.issue_launch_code()
-        for path in ("/api/snapshot?c=%s" % code, "/static/app.js?c=%s" % code):
+        for path in ("/api/snapshot?c=%s" % code, "/static/js/main.js?c=%s" % code):
             resp, _ = self.request("GET", path)
             self.assertEqual(resp.status, 401, path)
         resp, _ = self.request("POST", "/api/refresh", token=code)
@@ -425,10 +475,10 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(s["title"], "▶%d ⏳%d" % (ws["running_jobs"], ws["queued_jobs"]))
         self.assertEqual(json.loads(json.dumps(s))["mine"], None)
 
-    def test_possibly_idle_gpus_do_not_raise_the_menu_bar_alert(self):
+    def test_cards_that_do_nothing_do_not_raise_the_menu_bar_alert(self):
         from scpanel.desktop import core
         snap = copy.deepcopy(self.collector.snapshot())
-        idle = {"kind": "gpu_idle", "level": "warn", "title": "显卡可能空闲", "body": "x", "job": "pt-a"}
+        idle = {"kind": "gpu_idle", "level": "warn", "title": "有卡没在算", "body": "x", "job": "pt-a"}
         snap["alerts"] = [idle, dict(idle, job="pt-b")]
         s = build_summary(snap)
         self.assertEqual((s["alerts"], s["gpu_idle"]), (0, 2))
@@ -442,8 +492,7 @@ class ServerTests(unittest.TestCase):
     def test_history_and_waits(self):
         h = self.get_json("/api/history?hours=24")
         self.assertEqual(h["hours"], 24)
-        self.assertGreaterEqual(len(h["points"]), 2)
-        p = h["points"][0]
+        p = h["points"][-1]
         self.assertEqual(set(p), {"t", "ws", "mine", "c", "afs_used"})
         self.assertEqual(set(p["ws"]), {"rj", "rg", "qj", "qg"})
         self.assertEqual(set(p["mine"]), {"rj", "rg", "qj", "qg", "res_g"})
@@ -467,6 +516,15 @@ class ServerTests(unittest.TestCase):
         resp, _ = self.request("GET", "/api/jobs?scope=weird", token=True)
         self.assertEqual(resp.status, 400)
 
+    def test_jobs_have_their_project(self):
+        projects = {p["id"] for p in self.get_json("/api/snapshot")["projects"]}
+        for scope in ("active", "recent"):
+            jobs = self.get_json("/api/jobs?scope=" + scope)["jobs"]
+            self.assertTrue({j["project"] for j in jobs if j["mine"]} <= projects, scope)
+            self.assertEqual({j["project"] for j in jobs if not j["mine"]}, {None}, scope)
+        mine = next(j for j in self.collector.snapshot()["jobs"] if j["mine"])
+        self.assertEqual(self.get_json("/api/job?name=" + mine["name"])["job"]["project"], mine["project"])
+
     def test_job_detail(self):
         snap = self.get_json("/api/snapshot")
         running = next(j for j in snap["jobs"] if j["phase"] == "running")
@@ -486,6 +544,290 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(resp.status, 400, name)
         self.assertEqual(len(self.sco.calls), calls)
 
+    # ---------------------------------------------------------- statistics
+
+    def table(self, answer):
+        return [dict(zip(answer["fields"], row)) for row in answer["rows"]]
+
+    def test_runs(self):
+        mine = self.get_json("/api/runs")
+        self.assertEqual(set(mine), {"now", "from", "to", "scope", "fields", "rows", "waves", "projects", "truncated"})
+        self.assertEqual((mine["scope"], mine["to"] - mine["from"], mine["truncated"]), ("mine", 86400, False))
+        self.assertNotIn("user", mine["fields"])
+        every = self.get_json("/api/runs?scope=all&hours=24")
+        self.assertEqual(every["fields"], list(analytics.RUN_FIELDS))
+        rows = self.table(every)
+        self.assertEqual({r["key"] for r in rows if r["user"] == self.cfg.get()["user_name"]},
+                         {r["key"] for r in self.table(mine)})
+        self.assertGreater(len(rows), len(mine["rows"]))
+        self.assertTrue({r["project"] for r in rows if r["project"]} <= {p["id"] for p in every["projects"]})
+
+    def test_others_may_be_hidden(self):
+        me = self.cfg.get()["user_name"]
+        self.cfg.update({"show_other_users": False})
+        try:
+            rows = self.table(self.get_json("/api/runs?scope=all"))
+            self.assertEqual({r["user"] for r in rows}, {me})
+            theirs = next(j for j in self.collector.snapshot()["jobs"] if not j["mine"])
+            resp, _ = self.request("GET", "/api/job/history?key=" + quote(model.job_key(theirs)), token=True)
+            self.assertEqual(resp.status, 404)
+        finally:
+            self.cfg.update({"show_other_users": True})
+
+    def test_series(self):
+        for by in ("project", "cluster", "quota"):
+            out = self.get_json("/api/series?hours=6&by=" + by)
+            self.assertEqual(set(out), {"now", "from", "to", "step", "by", "scope", "t", "groups", "queued"})
+            self.assertEqual((out["by"], out["scope"], out["step"], out["t"][-1]), (by, "mine", 60, out["now"]))
+            self.assertTrue(out["groups"])
+            for g in out["groups"]:
+                self.assertEqual((set(g), len(g["values"])), ({"id", "name", "slot", "values"}, len(out["t"])))
+        every = self.get_json("/api/series?hours=6&by=cluster&scope=all")
+        self.assertEqual(every["scope"], "all")
+        resp, data = self.request("GET", "/api/series?by=project&scope=all", token=True)
+        self.assertEqual(resp.status, 400)
+        self.assertIn("mine", json.loads(data)["error"])
+
+    def test_usage_and_report(self):
+        out = self.get_json("/api/usage?days=3")
+        self.assertEqual((out["days"], len(out["daily"]), out["today"]), (3, 3, out["daily"][-1]["day"]))
+        self.assertTrue({"coverage_from", "projects", "hours", "totals", "previous"} <= set(out))
+        report = self.get_json("/api/report?days=3")
+        self.assertEqual((set(report), report["days"]), ({"days", "from", "to", "markdown"}, 3))
+        self.assertTrue(report["markdown"].startswith("# 算力小结"))
+        for u in self.collector.snapshot()["users"]:
+            self.assertNotIn(u["user"], report["markdown"])
+
+    def test_usage_and_report_of_other_days(self):
+        """A month, or the days between two dates, both of them included."""
+        today = datetime.date.fromisoformat(self.get_json("/api/usage?days=1")["today"])
+        first, last = [(today - datetime.timedelta(n)).isoformat() for n in (5, 3)]
+        month = today.isoformat()[:7]
+        for path in ("usage", "report"):
+            some = self.get_json("/api/%s?from=%s&to=%s" % (path, first, last))
+            self.assertEqual((some["days"], [datetime.date.fromtimestamp(some[k]).isoformat() for k in ("from", "to")]),
+                             (3, [first, last]))
+            self.assertEqual(self.get_json("/api/%s?month=%s" % (path, month))["days"], today.day)
+            for words in ("month=2026-13", "month=x", "month=2099-01", "from=" + first, "to=" + last,
+                          "from=%s&to=%s" % (last, first), "from=2020-01-01&to=" + last, "from=x&to=y"):
+                resp, data = self.request("GET", "/api/%s?%s" % (path, words), token=True)
+                self.assertEqual((resp.status, bool(json.loads(data)["error"])), (400, True), (path, words))
+            for words in ("month=9999-12", "month=2099-01", "from=9999-12-31&to=9999-12-31"):  # no day comes after the first
+                resp, data = self.request("GET", "/api/%s?%s" % (path, words), token=True)
+                self.assertEqual((resp.status, json.loads(data)["error"]), (400, "这些天还没到"), (path, words))
+            for words in ("month=", "from=&to="):  # an empty field of a form asks for nothing
+                self.assertEqual(self.get_json("/api/%s?days=2&%s" % (path, words))["days"], 2, (path, words))
+
+    def test_spot_and_forecast(self):
+        out = self.get_json("/api/spot")
+        self.assertEqual((set(out), out["hours"]), ({"hours", "now", "clusters", "waves", "submit"}, 72))
+        for c in out["clusters"]:
+            self.assertIn("first_day_h", c)
+        named = [c for c in out["clusters"] if c["name"] == out["submit"]["cluster"]][0]
+        self.assertEqual(named["first_day_h"], max(c["first_day_h"] or 0 for c in out["clusters"]))
+        ahead = self.get_json("/api/forecast")
+        self.assertEqual(set(ahead), {"now", "jobs", "whatif", "supply"})
+        self.assertTrue(ahead["whatif"])
+
+    def test_matrix(self):
+        self.collector.gpu.run_round()
+        out = self.get_json("/api/gpu/matrix")
+        self.assertEqual(set(out), {"now", "from", "step", "n", "cards"})
+        self.assertGreaterEqual(out["n"] * out["step"], 6 * 3600)
+        self.assertTrue(all(len(c["util"]) == len(c["mem"]) == out["n"] and c["ended"] is None for c in out["cards"]))
+        snap = self.collector.snapshot()
+        # A job that is being recovered or stopped still has its cards, and part of a card (MIG) has a row as well.
+        held = sum(j["gpus"] + j["mig"] for j in snap["jobs"] if j["mine"] and j["started"])
+        self.assertEqual(len(out["cards"]), held)
+        # One that is over counts when the panel has looked at its cards.
+        since = snap["generated_at"] - 3e4
+        over = next(j for j in snap["recent"] if j["mine"] and j["started"] and (j["completed"] or 0) > since)
+        key = model.job_key(over)
+        self.store.add_gpu_samples(over["completed"] - 60, [(key + "|w0", 0, key, 70, 50, 60, 500)])
+        ended = self.get_json("/api/gpu/matrix?hours=24&all=1")["cards"]
+        self.assertEqual((len(ended), [c["job"] for c in ended if c["ended"]]), (held + 1, [over["name"]]))
+        # What only the page of the cards needs has to be asked for.
+        more = self.get_json("/api/gpu/matrix?more=1")
+        self.assertEqual(len(more["cards"]), held)
+        self.assertLess(set(out["cards"][0]), set(more["cards"][0]))
+
+    def test_one_figure_everywhere(self):
+        """What several pages show is the same number, whichever endpoint it comes from."""
+        self.collector.gpu.run_round()
+        self.collector.rebuild_snapshot()
+        snap = self.collector.snapshot()
+        mine, all_, me = snap["summary"]["mine"], snap["summary"]["ws"], self.cfg.get()["user_name"]
+        cards = self.get_json("/api/gpu/matrix")["cards"]
+        spot = {c["name"]: c for c in self.get_json("/api/spot")["clusters"]}
+        self.assertGreater(mine["running_gpus"], 50)
+        for scope, block in (("mine", mine), ("all", all_)):
+            last = self.get_json("/api/series?by=cluster&scope=" + scope)
+            self.assertEqual((sum(g["values"][-1] for g in last["groups"]), last["queued"][-1]),
+                             (block["running_gpus"], block["queued_gpus"]), scope)
+            runs = self.table(self.get_json("/api/runs?hours=1&scope=" + scope))
+            self.assertEqual(sum(r["gpus"] for r in runs if r["started"] and r["ended"] is None), block["running_gpus"])
+        self.assertEqual(sum(1 for c in cards if c["gpus"]), mine["running_gpus"])
+        self.assertEqual(sum(p["running_gpus"] for p in snap["projects"]), mine["running_gpus"])
+        self.assertEqual(snap["node_mix"]["running"]["gpus"], mine["running_gpus"])
+        self.assertEqual(next(u["running_gpus"] for u in snap["users"] if u["user"] == me), mine["running_gpus"])
+        for c in snap["clusters"]:
+            if c["name"] in spot:
+                self.assertEqual((spot[c["name"]]["running_gpus"], spot[c["name"]]["queued_gpus"]),
+                                 (c["running_gpus"], c["queued_gpus"]), c["name"])
+        # The notice about cards that do nothing counts those that the wall marks.
+        idle = [c for c in cards if c["state"] in ("idle", "stall")]
+        told = [i["metric"] for i in snap["insights"] if i["kind"] == "idle_cards"]
+        self.assertEqual(told, ["%d 张" % len(idle)] if idle else [])
+
+    def test_job_history(self):
+        me = self.cfg.get()["user_name"]
+        job = next(j for j in self.collector.snapshot()["recent"] if j["mine"])
+        out = self.get_json("/api/job/history?key=" + quote(model.job_key(job)))
+        self.assertEqual(set(out), {"job", "cards", "events", "siblings"})
+        self.assertEqual({k: out["job"][k] for k in ("name", "uid", "user", "project")},
+                         {"name": job["name"], "uid": job["uid"], "user": me, "project": job["project"]})
+        self.assertIn(model.job_key(job), [r["key"] for r in self.table(out["siblings"])])
+        for key in ("", "pt-demo", ":x", "../a:b", "pt-a:b%0A", "pt-a:" + "b" * 101, "--debug:x"):
+            resp, data = self.request("GET", "/api/job/history?key=" + key, token=True)
+            self.assertEqual((resp.status, json.loads(data)["error"]), (400, "key 要写成任务名、冒号和 uid，例如 pt-demo0001:1a2b3c"), key)
+        resp, _ = self.request("GET", "/api/job/history?key=pt-nothing1:u1", token=True)
+        self.assertEqual(resp.status, 404)
+
+    def test_how_far_back(self):
+        days = self.cfg.get()["retention_days"]
+        for hours, want in (("99999", days * 24), ("0", 1), ("-5", 1), ("x", None), ("", None)):
+            for path, usual, seen in (("runs", 24, lambda a: (a["to"] - a["from"]) / 3600.0),
+                                      ("series", 24, lambda a: (a["to"] - a["from"]) / 3600.0),
+                                      ("spot", 72, lambda a: a["hours"]), ("history", 24, lambda a: a["hours"])):
+                got = seen(self.get_json("/api/%s?hours=%s" % (path, hours)))
+                self.assertAlmostEqual(got, want or usual, delta=.2, msg=(path, hours))
+        for n, want in (("9999", 400), ("0", 1), ("", 14)):
+            self.assertEqual(self.get_json("/api/usage?days=" + n)["days"], want)
+        self.assertEqual(self.get_json("/api/report?days=9999")["days"], 400)
+
+    def test_arguments_that_make_no_sense(self):
+        for path in ("runs?scope=ours", "series?by=user", "series?scope=x", "gpu/matrix?all=yes", "gpu/matrix?more=2",
+                     "jobs?scope=mine"):
+            resp, data = self.request("GET", "/api/" + path, token=True)
+            self.assertEqual(resp.status, 400, path)
+            self.assertIn("只能是", json.loads(data)["error"])
+
+    def test_statistics_need_the_token(self):
+        for path in ("runs", "series", "usage", "spot", "forecast", "report", "gpu/matrix", "job/history", "logs/read"):
+            self.assertEqual(self.request("GET", "/api/" + path)[0].status, 401, path)
+        for path in ("logs/open", "logs/close"):
+            self.assertEqual(self.request("POST", "/api/" + path, cookie=True, body={"name": "pt-a"})[0].status, 403, path)
+
+    def test_new_rules_show_in_the_next_answer(self):
+        rules = self.cfg.get()["projects"]
+        self.assertGreater(len(self.get_json("/api/runs")["projects"]), 1)
+        body = {"projects": [{"id": "all", "name": "全部", "prefixes": sorted({p for r in rules for p in r["prefixes"]})}]}
+        with mock.patch.object(self.collector, "wake"):
+            resp, data = self.request("POST", "/api/config", token=True, body=body)
+            self.assertEqual(resp.status, 200, data)
+            for answer in (self.get_json("/api/runs"), self.get_json("/api/snapshot")):
+                self.assertIn("all", [p["id"] for p in answer["projects"]])
+                self.assertNotIn(rules[0]["id"], [p["id"] for p in answer["projects"]])
+            self.request("POST", "/api/config", token=True, body={"projects": rules})
+        self.assertIn(rules[0]["id"], [p["id"] for p in self.get_json("/api/runs")["projects"]])
+
+    # ---------------------------------------------------------------- logs
+
+    def post(self, path, body):
+        resp, data = self.request("POST", path, token=True, body=body)
+        return resp.status, json.loads(data)
+
+    def test_logs(self):
+        jobs = self.collector.snapshot()["jobs"]
+        mine = [j for j in jobs if j["mine"] and j["phase"] == "running"]
+        status, opened = self.post("/api/logs/open", {"name": mine[0]["name"]})
+        self.assertEqual((status, set(opened), opened["name"]), (200, {"id", "name", "state", "until"}, mine[0]["name"]))
+        lines, after, deadline = [], 0, time.monotonic() + 20
+        while not lines and time.monotonic() < deadline:
+            out = self.get_json("/api/logs/read?id=%s&after=%d" % (opened["id"], after))
+            self.assertEqual(set(out), {"id", "state", "error", "until", "first", "next", "lines", "dropped", "partial"})
+            lines, after = lines + out["lines"], out["next"]
+            time.sleep(.02)
+        self.assertGreater(len(lines), 5)
+        # At most two at a time, and only my own. The reader of the one that had to go hears why.
+        for job in mine[1:3]:
+            self.assertEqual(self.post("/api/logs/open", {"name": job["name"]})[0], 200)
+        gone = self.get_json("/api/logs/read?id=%s&after=%d" % (opened["id"], after))
+        self.assertEqual((gone["state"], gone["lines"], gone["next"]), ("closed", [], after))
+        self.assertIn("又打开了别的日志", gone["error"])
+        theirs = next(j for j in jobs if not j["mine"] and j["phase"] == "running")
+        self.assertEqual(self.post("/api/logs/open", {"name": theirs["name"]})[0], 404)
+        for body in ({}, {"name": 5}, {"name": "../x"}, ["pt-a"]):
+            self.assertEqual(self.post("/api/logs/open", body)[0], 400, body)
+        opened = self.post("/api/logs/open", {"name": mine[1]["name"]})[1]
+        self.assertEqual(self.post("/api/logs/close", {"id": opened["id"]}), (200, {"ok": True}))
+        resp, data = self.request("GET", "/api/logs/read?id=%s" % opened["id"], token=True)
+        self.assertEqual((resp.status, json.loads(data)["kind"]), (404, "closed"))
+        self.assertEqual(self.post("/api/logs/close", None)[0], 200)
+        # Switched off: what is open is closed at once.
+        with mock.patch.object(self.collector, "wake"):
+            self.post("/api/config", {"logs": {"enabled": False}})
+            self.assertEqual(self.app.logs._sessions, {})
+            status, refused = self.post("/api/logs/open", {"name": mine[0]["name"]})
+            self.assertEqual((status, refused["kind"]), (409, "disabled"))
+            self.assertEqual(self.get_json("/api/snapshot")["config"]["logs_enabled"], False)
+            self.post("/api/config", {"logs": {"enabled": True}})
+
+    def test_logs_that_nobody_asks_for_any_more(self):
+        name = next(j["name"] for j in self.collector.snapshot()["jobs"] if j["mine"] and j["phase"] == "running")
+        account = self.cfg.get()["user_name"]
+        with mock.patch.object(self.collector, "wake"):
+            for user in ("L900000009", account):  # another account: what is open is closed at once
+                self.assertEqual(self.post("/api/logs/open", {"name": name})[0], 200)
+                self.assertEqual(self.post("/api/config", {"user_name": user})[0], 200)
+                self.assertEqual(self.app.logs._sessions, {}, user)
+        now = [0.0]
+        app = PanelApp(self.cfg, self.store, self.collector, self.sco)
+        self.addCleanup(app.close)
+        app.logs.clock = lambda: now[0]
+        app.logs.open(name)
+        for now[0], left in ((IDLE - 1, 1), (IDLE, 0)):  # and what nobody reads after the next round
+            self.collector.on_round()
+            self.assertEqual(len(app.logs._sessions), left)
+
+    def test_log_of_a_run_that_is_over(self):
+        snap = self.collector.snapshot()
+        name = next(j["name"] for j in snap["jobs"] if j["mine"] and j["phase"] == "running")
+        opened = self.post("/api/logs/open", {"name": name})[1]
+        path, deadline = "/api/logs/read?id=%s" % opened["id"], time.monotonic() + 20
+        while not self.get_json(path)["lines"] and time.monotonic() < deadline:
+            time.sleep(.02)
+        over = dict(snap, jobs=[j for j in snap["jobs"] if j["name"] != name])
+        with mock.patch.object(self.collector, "snapshot", lambda: over):
+            self.post("/api/logs/close", {"id": opened["id"]})
+            self.collector.on_round()
+            status, opened = self.post("/api/logs/open", {"name": name})
+            self.assertEqual((status, opened["state"]), (200, "ended"))
+            out = self.get_json("/api/logs/read?id=%s" % opened["id"])
+        self.assertEqual((out["state"], len(out["lines"]), out["error"]), ("ended", 200, None))
+        self.assertAlmostEqual(out["until"], time.time(), delta=60)
+        self.assertEqual(out["until"], opened["until"])
+
+    def other_store(self):
+        """An empty store in the place of the usual one, for this test."""
+        store = Store(":memory:")
+        self.addCleanup(store.close)
+        patch = mock.patch.object(self.app, "store", store)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return store
+
+    def test_a_long_history_is_thinned_out(self):
+        store, now = self.other_store(), time.time()
+        with store._writing() as db:
+            db.executemany("INSERT INTO history (t, data) VALUES (?, ?)", [
+                (now - 30 * i, json.dumps({"t": now - 30 * i, "ws": {"rg": i}})) for i in range(6000)])
+        for hours, most, least in ((24, 600, 590), (48, 600, 590), (1, 120, 110)):
+            points = self.get_json("/api/history?hours=%d" % hours)["points"]
+            self.assertTrue(least <= len(points) <= most, (hours, len(points)))
+            self.assertEqual(points[-1], {"t": now, "ws": {"rg": 0}})  # the newest one is always there
+            self.assertEqual([p["t"] for p in points], sorted({p["t"] for p in points}))
+
     def test_events(self):
         events = self.get_json("/api/events?after=0&limit=5")["events"]
         self.assertLessEqual(len(events), 5)
@@ -494,12 +836,107 @@ class ServerTests(unittest.TestCase):
             later = self.get_json("/api/events?after=%d" % events[-1]["id"])["events"]
             self.assertTrue(all(e["id"] > events[-1]["id"] for e in later))
 
+    def test_events_back_in_time(self):
+        store = self.other_store()
+        for i in range(10):
+            store.add_event(1000 + i, "info", "job_running", "第 %d 件" % i, job="pt-demo0001")
+        rows = {e["id"]: e for e in self.get_json("/api/events")["events"]}
+        self.assertEqual(len(rows), 10)
+
+        def before(value, more=""):
+            events = self.get_json("/api/events?before=%s%s" % (value, more))["events"]
+            self.assertEqual(events, [rows[e["id"]] for e in events])  # the same rows as going forward
+            return [e["id"] for e in events]
+
+        newest = max(rows)
+        self.assertEqual(before(newest, "&limit=3"), [newest - 1, newest - 2, newest - 3])
+        self.assertEqual(before(newest - 3, "&limit=500"), list(range(newest - 4, newest - 10, -1)))
+        for none in (min(rows), 0, -5, "-" + "9" * 30):
+            self.assertEqual(before(none), [])
+        for nonsense in ("abc", "1e3", "9" * 30, "%00", "1;DROP"):  # as in every address: what is no number does not count
+            self.assertEqual(before(nonsense, "&limit=2"), [newest, newest - 1], nonsense)
+        for both in ("before=5&after=0", "after=5&before=5", "before=x&after=y"):
+            resp, data = self.request("GET", "/api/events?" + both, token=True)
+            self.assertEqual((resp.status, json.loads(data)["error"]), (400, "after 和 before 只能用一个"))
+
+    def test_events_without_the_runs(self):
+        """What the panel says of itself is one in a hundred: the page must not read all others to find it."""
+        store = self.other_store()
+        kinds = ["job_failed", "source_error", "job_running", "jobless", "afs_high", "job_finished", "source_recovered"]
+        ids = [store.add_event(1000 + i, "info", kind, kind) for i, kind in enumerate(kinds * 3)]
+        own = [e["id"] for e in self.get_json("/api/events?limit=500")["events"] if not e["kind"].startswith("job_")]
+        self.assertEqual((len(ids), len(own)), (21, 12))
+
+        def asked(args):
+            d = self.get_json("/api/events?" + args)
+            self.assertEqual(set(d), {"events", "more"})
+            return [e["id"] for e in d["events"]], d["more"]
+        self.assertEqual(asked("runs=0"), (own, False))
+        self.assertEqual(asked("runs=0&limit=12"), (own, False))
+        self.assertEqual(asked("runs=0&limit=11"), (own[:11], True))
+        self.assertEqual(asked("runs=0&limit=5&after=%d" % own[2]), (own[3:8], True))
+        self.assertEqual(asked("runs=0&limit=5&before=%d" % own[5]), (own[4::-1], False))
+        self.assertEqual(asked("runs=0&limit=4&before=%d" % own[5]), (own[4:0:-1], True))
+        self.assertEqual([more for _, more in (asked("limit=20"), asked("limit=21"), asked("runs=1&limit=3"),
+                                               asked("before=0"))], [True, False, True, False])
+
+    def test_errors_are_for_people(self):
+        """In Chinese, and with what would be right."""
+        def said(method, path, status, **kw):
+            resp, data = self.request(method, path, **dict({"token": True}, **kw))
+            text = json.loads(data)["error"]
+            self.assertEqual(resp.status, status, (path, text))
+            self.assertRegex(text, "[\u4e00-\u9fff]")
+            return text
+        self.assertEqual(said("GET", "/api/none", 404), "没有这个地址")
+        self.assertEqual(said("POST", "/api/none", 404), "没有这个地址")
+        self.assertEqual(said("GET", "/api/job?name=A_b", 400), "任务名不对，只能有小写字母、数字和连字符")
+        self.assertEqual(said("GET", "/api/export?fmt=xml", 400), "fmt 只能是 csv 或 json")
+        self.assertEqual(said("GET", "/api/export?what=all", 400), "what 只能是 active、recent、users 或 clusters")
+        self.assertEqual(said("GET", "/api/events?runs=no", 400), "runs 只能是 1 或 0")
+        self.assertEqual(said("POST", "/api/config", 400, body=[1]), "设置的格式不对，应该是一组名字和值")
+        self.assertEqual(said("POST", "/api/logs/open", 400, body={"name": 3}), "任务名不对，只能有小写字母、数字和连字符")
+        self.assertEqual(said("GET", "/api/snapshot", 401, token=False), "要从应用菜单或命令行打印的链接打开面板")
+        self.assertEqual(said("GET", "/api/snapshot", 403, host="example.com"), "不让从这个地址访问面板")
+        self.assertEqual(said("POST", "/api/refresh", 403, headers={"Origin": "http://example.com"}), "不让别的网页改面板")
+        # By this word the page knows that its token is out of date.
+        self.assertIn("Token", said("POST", "/api/refresh", 403, token=False))
+        self.assertEqual(said("POST", "/api/config", 413, headers={"Content-Length": "70000"}), "请求太大，最多 64 KB")
+
+    def test_what_was_lent(self):
+        store, now, me = self.other_store(), time.time(), self.cfg.get()["user_name"]
+        self.assertEqual({k: v for k, v in self.get_json("/api/pool/history").items() if k in ("coverage_from", "pairs", "hours")},
+                         {"coverage_from": None, "pairs": [], "hours": 24})
+
+        def run(name, user=me, gpus=1):
+            return {"name": name, "uid": "u", "user": user, "phase": "running", "gpus": gpus, "created": now - 90000,
+                    "started": now - 90000, "updated": now}
+
+        store.upsert_jobs([run("pt-1", gpus=2), run("pt-2"), run("pt-3", "L900000002"), run("pt-4")])
+        store.kv_set("ws:pool_lines", {"line-x": "longctx", "line-y": "gone"})
+        store.add_lending([("", "", "", now - 36000, now, 1)] + [
+            (job, owner, line, now - 7200, now - 3600, 0) for job, owner, line in (
+                ("pt-1", "agent", "rm"), ("pt-2", "rm", "line-x"), ("pt-3", "agent", "rm"), ("pt-4", "line-y", "agent"))])
+        got = self.get_json("/api/pool/history?hours=12")
+        self.assertEqual((got["hours"], got["coverage_from"]), (12, now - 36000))
+        self.assertLess(abs(got["now"] - now), 30)
+        # The lines of the snapshot by their projects, one without a file by what it was, and one whose project is
+        # gone by its own name. Cards of others never count.
+        self.assertEqual([(p["from"], p["to"], p["gpu_hours"]) for p in got["pairs"]],
+                         [("agent", "rm", 2.0), ("line-y", "agent", 1.0), ("rm", "longctx", 1.0)])
+        self.assertEqual({len(p["course"]) for p in got["pairs"]}, {48})
+        self.assertEqual(self.get_json("/api/pool/history?hours=1")["pairs"], [])
+        with mock.patch.object(self.collector, "snapshot", lambda: dict(self.collector._snapshot, pool=None)):
+            self.assertEqual(len(self.get_json("/api/pool/history")["pairs"]), 3)
+        for nonsense in ("hours=x", "hours=-1", "hours=1e9", "hours=99999999999"):
+            self.assertIn(self.get_json("/api/pool/history?" + nonsense)["hours"], (24, 1, 336))
+
     def test_config_get_and_post(self):
         cfg = self.get_json("/api/config")
         self.assertEqual(cfg["workspace"], "demo-ws")
         resp, data = self.request("POST", "/api/config", token=True, body={"poll_seconds": 5})
         self.assertEqual(resp.status, 400)
-        self.assertIn("任务轮询间隔", json.loads(data)["error"])
+        self.assertTrue(json.loads(data)["error"].startswith(config_mod._LABELS["poll_seconds"]))
         resp, data = self.request("POST", "/api/config", token=True, body={"bogus": 1})
         self.assertEqual(resp.status, 400)
         resp, data = self.request("POST", "/api/config", token=True, body=["x"])
@@ -514,6 +951,39 @@ class ServerTests(unittest.TestCase):
         resp, _ = self.request("POST", "/api/config", body={"poll_seconds": 60}, cookie=True)
         self.assertIn(resp.status, (401, 403))
         self.assertEqual(self.cfg.get()["poll_seconds"], 45)
+
+    def test_what_makes_no_sense(self):
+        """A mistake of the client is answered as one, and leaves nothing behind."""
+        def post(body):
+            resp, data = self.request("POST", "/api/config", token=True, headers={"Content-Length": str(len(body))},
+                                      raw=body)
+            return resp.status, json.loads(data)["error"]
+        before = self.cfg.get()
+        for body in (b"[" * 60000, b'{"ui": ' + b"[" * 60000, b"{", b"\xff"):
+            self.assertEqual(post(body), (400, "请求体不是合法的 JSON"))
+        half = b'"x\\ud83d"'
+        for body in (b'{"projects": [{"name": %s, "prefixes": ["agent-"]}]}' % half, b'{"ui": {"note": %s}}' % half,
+                     b'{"aoss": {"credentials_file": %s}}' % half, b'{%s: 1}' % half,
+                     b'{"poll_seconds": "%s"}' % (b"9" * 5000), b'{"notify": {"queue_long_minutes": "%s"}}' % (b"9" * 5000),
+                     b'{"ui": {"n": %s}}' % (b"9" * 5000)):
+            status, error = post(body)
+            self.assertEqual((status, bool(error)), (400, True), body[:40])
+        self.assertEqual(self.get_json("/api/config"), before)
+        self.assertEqual(ConfigStore(self.cfg.path, demo=True).get(), before)
+        for method in ("GET", "POST"):
+            self.assertEqual(self.request(method, "http://[::1", token=True)[0].status, 400)
+
+    def test_requests_without_a_path(self):
+        for line, status in ((b"\x16\x03\x01\xff\xfe \x01\x02", b"400"), (b"GET / HTTP/9.9", b"505"),
+                             (b"GET /" + b"x" * 70000 + b" HTTP/1.1", b"414")):
+            errors = []
+            with mock.patch.object(self.httpd, "handle_error", lambda *args: errors.append(sys.exc_info()[1])):
+                with socket.create_connection(("127.0.0.1", self.port), timeout=30) as conn:
+                    conn.sendall(line + b"\r\n\r\n")
+                    conn.shutdown(socket.SHUT_WR)
+                    answer = b"".join(iter(lambda: conn.recv(65536), b""))
+            self.assertIn(status, answer.split(b"\n")[0] + answer[:400], line[:20])
+            self.assertEqual(errors, [], line[:20])
 
     def test_config_post_wakes_collector(self):
         with mock.patch.object(self.app.collector, "wake") as wake:
@@ -537,7 +1007,8 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(resp.status, 200, data)
             self.assertEqual(self.get_json("/api/config")["ui"], {"theme": "light"})
             for bad in ({"Theme": "x"}, {"theme": {"a": 1}}, {"theme": ["a"]}, {"theme": None},
-                        {"theme": "x" * 65}, {"theme": "a\nb"}, {"k%d" % i: 1 for i in range(25)}, "dark"):
+                        {"theme": "x" * (config_mod.UI_MAX_STR + 1)}, {"theme": "a\nb"},
+                        {"k%d" % i: 1 for i in range(config_mod.UI_MAX_KEYS + 1)}, "dark"):
                 resp, data = self.request("POST", "/api/config", token=True, body={"ui": bad})
                 self.assertEqual(resp.status, 400, bad)
                 self.assertIn("error", json.loads(data))
@@ -563,7 +1034,7 @@ class ServerTests(unittest.TestCase):
                     resp, data = self.request("POST", "/api/config", token=True, body={"sco_path": bad})
                     self.assertEqual(resp.status, 400, bad)
                     msg = json.loads(data)["error"]
-                    self.assertTrue(msg.startswith("sco 路径"), msg)  # shown next to that field
+                    self.assertTrue(msg.startswith(config_mod._LABELS["sco_path"]), msg)  # shown next to that field
                     self.assertIn("先退出面板", msg)
                     self.assertIn("config.json", msg)
                     self.assertEqual(self.cfg.get()["sco_path"], before)
@@ -598,8 +1069,8 @@ class ServerTests(unittest.TestCase):
         resp, _ = self.request("GET", "/api/export?what=secrets&fmt=csv", token=True)
         self.assertEqual(resp.status, 400)
 
-    def export_csv(self, what):
-        resp, data = self.request("GET", "/api/export?what=%s&fmt=csv" % what, token=True)
+    def export_csv(self, what, more=""):
+        resp, data = self.request("GET", "/api/export?what=%s&fmt=csv%s" % (what, more), token=True)
         self.assertEqual(resp.status, 200)
         return list(csv.reader(io.StringIO(data.decode("utf-8").lstrip("\ufeff"))))
 
@@ -607,14 +1078,84 @@ class ServerTests(unittest.TestCase):
         # Active jobs come from memory and recent ones from the database; both use one order.
         active, recent = self.export_csv("active"), self.export_csv("recent")
         self.assertGreater(len(recent), 1)
-        self.assertEqual(active[0], list(model.JOB_FIELDS))
-        self.assertEqual(recent[0], list(model.JOB_FIELDS))
+        columns = list(model.JOB_FIELDS) + ["project", "serving"]
+        self.assertEqual(active[0], columns)
+        self.assertEqual(recent[0], columns)
         for what in ("active", "recent", "users"):
             rows = self.export_csv(what)
             col = rows[0].index("mine")
             self.assertTrue({r[col] for r in rows[1:]} <= {"true", "false"}, what)
         resp, data = self.request("GET", "/api/export?what=recent&fmt=json", token=True)
-        self.assertEqual(list(json.loads(data)[0]), list(model.JOB_FIELDS))
+        self.assertEqual(list(json.loads(data)[0]), columns)
+        # A list without a job still has its columns.
+        self.other_store()
+        empty = dict(self.collector.snapshot(), jobs=[], recent=[])
+        with mock.patch.object(self.collector, "snapshot", lambda: empty):
+            self.assertEqual([self.export_csv(what) for what in ("active", "recent")], [[columns], [columns]])
+            _, data = self.request("GET", "/api/export?what=recent&fmt=json", token=True)
+            self.assertEqual(data, b"[]")
+
+    def ended_runs(self, store, n, every):
+        """``n`` runs of mine that ended one after the other, the last one half a minute ago."""
+        now, me = time.time(), self.cfg.get()["user_name"]
+        store.upsert_jobs([model.refresh(dict(
+            {f: None for f in model.JOB_FIELDS}, name="pt-x%05d" % i, uid="u%d" % i, display_name="agent-x-%d" % i,
+            user=me, quota="SPOT", state="FAILED", phase="failed", gpus=1, nodes=1, created=now - 30 - every * i - 900,
+            started=now - 30 - every * i - 600, completed=now - 30 - every * i, updated=now), now, me) for i in range(n)])
+
+    def test_export_of_all_that_ended(self):
+        """Not only the few hundred that the snapshot has."""
+        store = self.other_store()
+        self.ended_runs(store, 1700, 60)  # one a minute: more than a day
+        store.upsert_jobs([dict(store.get_job("pt-x00000"), name="pt-live", phase="running", completed=None)])
+        for more, want in (("", 1440), ("&hours=1", 60), ("&hours=0", 60), ("&hours=99999", 1700), ("&hours=x", 1440)):
+            with mock.patch.object(store, "ended_since", wraps=store.ended_since) as read:
+                rows = self.export_csv("recent", more)[1:]
+            self.assertEqual([r[0] for r in rows], ["pt-x%05d" % i for i in range(want)], more)
+            self.assertEqual(read.call_count, want // 500 + 2)  # page by page
+        head = self.export_csv("recent")[0]
+        row = dict(zip(head, rows[0]))
+        self.assertEqual((row["project"], row["serving"], row["run_s"], row["mine"], row["maybe_preempted"]),
+                         ("agent", "", "600.0", "true", "true"))
+        _, data = self.request("GET", "/api/export?what=recent&fmt=json", token=True)
+        text, rows = data.decode("utf-8"), json.loads(data)
+        self.assertEqual(text, json.dumps(rows, ensure_ascii=False, indent=1))
+        self.assertEqual((len(rows), set(map(tuple, rows))), (1440, {tuple(head)}))
+        # What only the snapshot knows is there for the runs in it, and empty for older ones.
+        known = dict(self.collector.snapshot(), recent=[dict(rows[0], note="x", more={"a": 1}), dict(rows[2], note="y")])
+        with mock.patch.object(self.collector, "snapshot", lambda: known):
+            rows = self.export_csv("recent")
+            _, data = self.request("GET", "/api/export?what=recent&fmt=json", token=True)
+        self.assertEqual(rows[0], head + ["note", "more.a"])
+        self.assertEqual([r[-2:] for r in rows[1:5]], [["x", "1"], ["", ""], ["y", ""], ["", ""]])
+        self.assertEqual([(r["note"], r["more"]) for r in json.loads(data)[:3]], [("x", {"a": 1}), (None, None), ("y", None)])
+
+    def test_an_export_that_breaks_off(self):
+        store = self.other_store()
+        self.ended_runs(store, 700, 60)
+        read, calls = store.ended_since, []
+
+        def fails(at):
+            def ended_since(*args):
+                calls.append(args)
+                if len(calls) >= at:
+                    raise sqlite3.OperationalError("disk I/O error")
+                return read(*args)
+            return ended_since
+
+        for fmt in ("csv", "json"):
+            # Nothing has been sent yet: an error like any other.
+            with mock.patch.object(store, "ended_since", fails(1)), self.assertLogs("scpanel.server", "ERROR"):
+                resp, data = self.request("GET", "/api/export?what=recent&fmt=" + fmt, token=True)
+            self.assertEqual((resp.status, json.loads(data)), (500, {"error": "面板自己出错了，原因写在它的日志里"}))
+            del calls[:]
+            # In the middle the file can only say itself that it is not whole.
+            with mock.patch.object(store, "ended_since", fails(2)), self.assertLogs("scpanel.server", "ERROR"):
+                resp, data = self.request("GET", "/api/export?what=recent&fmt=" + fmt, token=True)
+            del calls[:]
+            self.assertEqual((resp.status, data.count(b"HTTP/")), (200, 0))
+            self.assertTrue(data.decode("utf-8").endswith("\n中断了，后面的没有读到\n"))
+            self.assertIn(b"pt-x00499", data)
 
     def test_to_csv(self):
         text = to_csv([{"a": True, "b": None, "c": "=1+1"}, {"d": False}], fields=("d", "a"))
@@ -627,7 +1168,34 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(set(d["checks"][0]) - {"warn"}, {"name", "ok", "detail"})
         resp, data = self.request("POST", "/api/notify-test", token=True)
         self.assertEqual(resp.status, 200)
-        self.assertTrue(json.loads(data)["ok"])
+        self.assertEqual(json.loads(data), {"ok": True, "sent": False, "method": "none"})
+
+    def test_a_link_for_the_browser(self):
+        """The browser that a shell opens gets a code that works once, not the token."""
+        self.assertEqual(self.request("POST", "/api/launch-link")[0].status, 403)
+        self.assertEqual(self.request("POST", "/api/launch-link", cookie=True)[0].status, 403)
+        resp, data = self.request("POST", "/api/launch-link", token=True)
+        url = json.loads(data)["url"]
+        self.assertEqual(resp.status, 200)
+        self.assertTrue(url.startswith("http://127.0.0.1:%d/?c=" % self.port), url)
+        self.assertNotIn(self.app.token, url)
+        path = url[url.index("/?"):]
+        self.assertEqual([self.request("GET", path)[0].status for _ in range(2)], [200, 401])
+
+    def test_messages(self):
+        """What a shell shows that has no notifier of its own here. This is the demo: only the test of the settings."""
+        self.collector.tell("任务跑完", "eval-1 跑了 2 小时")
+        noted, stored = self.collector.messages()["messages"], self.store.recent_events(500)
+        self.request("POST", "/api/notify-test", token=True)
+        d = self.get_json("/api/messages?after=%d" % noted[-1]["id"])
+        self.assertEqual(set(d), {"messages", "open"})
+        last = noted[-1]["id"] + 1
+        self.assertEqual([{k: v for k, v in m.items() if k != "t"} for m in d["messages"]],
+                         [{"id": last, "title": "测试通知", "body": "这是一条测试通知，通知功能正常。", "job": None}])
+        self.assertEqual(self.get_json("/api/messages?after=%d" % last)["messages"], [])
+        self.assertEqual({m["title"] for m in self.get_json("/api/messages?after=x")["messages"]}, {"测试通知"})
+        self.assertEqual(self.store.recent_events(500), stored)  # it is no event, and nothing to look after
+        self.assertIn(self.request("GET", "/api/messages")[0].status, (401, 403))
 
     def test_gpu_endpoints(self):
         snap = self.get_json("/api/snapshot")
@@ -713,7 +1281,7 @@ class ServerTests(unittest.TestCase):
         resp, data = self.request("POST", "/api/config", token=True,
                                   body={"aoss": {"endpoint": "https://s3.example.com"}})
         self.assertEqual(resp.status, 400)
-        self.assertTrue(json.loads(data)["error"].startswith("AOSS 地址"))
+        self.assertTrue(json.loads(data)["error"].startswith(config_mod._LABELS["aoss.endpoint"]))
         self.assertEqual(self.cfg.get()["aoss"]["endpoint"], "https://aoss.cn-sh-01b.sensecoreapi-oss.cn")
 
     def test_busy_port_falls_back(self):
@@ -772,7 +1340,7 @@ class PeerUidTests(unittest.TestCase):
 
 class LaunchCodeTests(unittest.TestCase):
     def setUp(self):
-        self.app = PanelApp(None, None, None, None)
+        self.app = PanelApp(None, None, mock.Mock(), None)
 
     def test_single_use(self):
         code = self.app.issue_launch_code()

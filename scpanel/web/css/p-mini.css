@@ -1,0 +1,138 @@
+/* 小窗: 340 to 440 px wide, on the material of the popover. Plates begin 1rem from its edge, and their text another 1rem further in.
+ * js/pages/mini.js knows the heights that are set here, and gives what they leave to the cards. */
+
+.mini { position: fixed; inset: 0; overflow: hidden auto; scrollbar-width: none; font-size: 1.25rem; line-height: 1.3; }
+.mini::-webkit-scrollbar { display: none; }
+.mn { display: grid; grid-template-columns: minmax(0, 1fr); gap: .5rem; max-width: 44rem; margin: 0 auto; padding: 0 1rem 1rem; }
+.mn a { border-radius: .2rem; -webkit-user-select: none; user-select: none; }
+.mn a:focus-visible { outline-offset: 1px; }
+.mn .panel { padding: 0 .8rem; }
+.mn b { font-weight: 640; font-variant-numeric: tabular-nums; }
+
+/* ------------------------------------------------------------- the figures */
+
+/* They stand on the material: nothing here is fainter than --ink-2. */
+.mn-top { position: relative; display: flex; justify-content: space-between; align-items: flex-end; height: 8.3rem; padding: 0 1rem 1.2rem .9rem; white-space: nowrap; }
+.mn-lead { display: flex; align-items: flex-end; gap: 1rem; }
+.mn .mn-lead .num { font-variant-numeric: proportional-nums; }
+/* The words beside the figure and the other one need 24rem. */
+.mn-lead .num { margin-left: -.03em; font-size: min(7.6rem, (min(100vw, 44rem) - 24rem) / var(--digits) / .62); line-height: .73; font-weight: 700; letter-spacing: -.055em; }
+.is-late .mn-lead .num { color: var(--ink-4); }
+.mn .is-nil { font-stretch: 100%; }                                                  /* a 0 alone would read as a letter */
+.mn-lead span { font-size: 1.6rem; font-weight: 650; }
+.mn-lead span, .mn-next { margin-bottom: -.5rem; line-height: 1.35; }
+.mn-top small { display: block; color: var(--ink-2); font-size: 1.2rem; font-weight: 450; line-height: 1.6; }
+.mn-next { text-align: right; font-weight: 560; }
+.mn-next .num { margin-right: .5rem; font-size: 2rem; font-weight: 700; }
+.mn .live { position: absolute; top: .7rem; right: .2rem; font-size: 1.2rem; }
+.mn .live.is-word { position: static; gap: 1.1rem; height: 4rem; margin: 0 0 -.4rem -.6rem; padding: 0 .8rem; font-size: 2.6rem; }
+.live.is-word b { font-weight: 680; }
+.live.is-word .dot { width: 1.3rem; height: 1.3rem; }
+
+/* What has to be known first. */
+.mn .mn-notice { display: flex; flex-direction: row; align-items: center; gap: .8rem; height: 3.4rem; border-radius: var(--r); white-space: nowrap; }
+.mn-notice .ic { flex: none; width: 1.6rem; height: 1.6rem; color: var(--warn); }
+.mn-notice.is-critical .ic { color: var(--crit); }
+.mn-notice b { overflow: hidden; text-overflow: ellipsis; }
+
+/* ------------------------------------------------------------- the cards */
+
+/* The line above a picture. What has no room at its end is not begun. */
+.mn-head { display: flex; flex-wrap: wrap; align-items: center; column-gap: .8rem; height: 3rem; overflow: hidden; padding: 0 .2rem; color: var(--ink-2); white-space: nowrap; }
+.mn-head span { display: flex; align-items: center; gap: .3rem; height: 3rem; }
+.mn-head b { color: var(--ink); font-size: 1.35rem; }
+.mn-head .ic { width: 1.5rem; height: 1.5rem; color: var(--warn); }
+.mn-head .is-idle { color: var(--ink); }
+.mn-head .mn-share { margin-left: auto; }
+
+.mn .mn-wall { padding-bottom: .5rem; }
+.mn-layer { display: grid; grid-template-columns: var(--count) minmax(0, 1fr) calc(var(--wide) + .8rem) var(--wait); column-gap: .6rem; margin-bottom: .3rem; white-space: nowrap; }
+.mn-layer > .num { font-size: 1.8rem; line-height: 2.5rem; text-align: right; }
+.mn-layer.is-nil > .num { color: var(--ink-3); }
+.mn-name { min-width: 0; padding: .5rem 0 0 1.4rem; font-size: 1.2rem; font-weight: 560; line-height: 1.5rem; }
+.mn-name span { display: block; overflow: hidden; text-overflow: ellipsis; }
+.mn-name span::before { content: ""; position: absolute; width: .8rem; height: .8rem; margin: .35rem 0 0 -1.4rem; border-radius: .12rem; background: var(--c); }
+.mn-name small { display: none; color: var(--ink-2); font-size: 1.1rem; font-weight: 450; }
+.is-two .mn-name small { display: block; }
+/* A long name takes the line of the per cent. */
+.is-two .mn-name span:only-child { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; overflow-wrap: anywhere; }
+.mn-layer:hover .mn-name span { text-decoration: underline; text-decoration-color: var(--ink-3); text-underline-offset: .25em; }
+
+/* What waits: one outline, however many it stands for, in a column of its own at the right end. */
+.mn-wait { display: flex; align-items: center; gap: .5rem; height: 2.5rem; }
+.mn-wait:hover b { text-decoration: underline; text-decoration-color: var(--ink-3); text-underline-offset: .25em; }
+
+.mn-layer > :is(.mn-cells, .mn-lanes) { height: calc(var(--high) + .8rem); padding: .4rem; border-radius: .2rem; background: var(--well); box-shadow: var(--cut); }
+.mn-cells { display: grid; grid-template-columns: repeat(var(--n), var(--size)); grid-auto-rows: var(--size); gap: var(--gap); align-content: center; --rad: min(.24rem, var(--size) * .12); }
+.is-two .mn-cells { align-content: start; }                                          /* the first of them in the line of the name */
+.mn-cells > i { position: relative; }
+.mn .tile::after { content: none; }
+/* A figure stands in the middle of its cell, so its digits need not be equally wide. */
+.mn .tile { font-size: min(1.1rem, var(--size, 3rem) * .5); font-stretch: 92%; font-variant-numeric: proportional-nums; letter-spacing: -.02em; }
+/* The dash of a card nobody has looked at yet, in the size of its cell. */
+.mn-cells .tile.is-none { background: linear-gradient(var(--ink-4), var(--ink-4)) 50% 50% / 36% max(1px, .12rem) no-repeat, var(--none); }
+
+/* Of a handful, each card has its last hours, and at the end of them its cell with a figure and its name. */
+.mn-lanes { display: grid; grid-template-columns: minmax(0, 6fr) minmax(7.6rem, 5fr); grid-auto-rows: calc(var(--lane) - .3rem); gap: .3rem; }
+.mn .is-said { position: relative; display: flex; flex-direction: column; justify-content: center; align-items: flex-start; gap: .3rem; padding: 0 .7rem; overflow: hidden; border-radius: .24rem; text-align: left; white-space: nowrap; }
+.mn .is-said > span { display: flex; align-items: center; gap: .4rem; }
+.mn .is-said b { font-size: 1.05rem; font-weight: 520; line-height: 1.15; letter-spacing: 0; }
+.mn .is-said > b { width: 100%; overflow: hidden; }
+.mn .is-said span b { font-size: 1.4rem; font-weight: 700; font-variant-numeric: inherit; line-height: 1; letter-spacing: -.02em; }
+.mn .is-said span .num { font-size: 1.8rem; }
+.mn .is-said small { font-size: 1.05rem; font-weight: 520; line-height: 1.15; letter-spacing: 0; }
+.mn .is-said .ic { width: 1.3rem; height: 1.3rem; }
+.mn .is-flat .is-said > b { display: none; }
+.mn-lanes.is-blind { grid-template-columns: minmax(0, 1fr); }
+.mn .is-blind .is-said { flex-direction: row; justify-content: flex-start; align-items: center; gap: .8rem; }
+.mn .is-blind .is-said > span { flex: none; }
+.mn .is-flat .is-said span .num { font-size: 1.4rem; }
+.mn .is-said:is(.is-off, .is-none) { color: var(--ink); background: var(--none); }
+.mn .is-said:is(.is-off, .is-none) :is(small, b) { font-size: 1.05rem; }
+.mn .is-said:is(.is-off, .is-none) span b { font-size: 1.2rem; }
+
+/* No card at all: when the first of each project starts. */
+.is-none .mn-layer { grid-template-columns: minmax(0, 1fr) auto var(--wait); margin: 0; padding: 0 .2rem; }
+.mn .mn-wall.is-none { padding-block: .5rem; }
+.mn-when { color: var(--ink-2); line-height: 2.5rem; }
+
+/* ------------------------------------------------------------- the last day */
+
+.mn-strip { position: relative; display: block; height: 5.2rem; }
+.mn-strip::before { content: ""; position: absolute; inset: 0 0 1.6rem; border-radius: .2rem; background: var(--well); box-shadow: var(--cut); }
+.mn-strip > div { position: absolute; inset: .3rem .4rem 0; }
+.mn-lines { display: grid; grid-template-columns: 1.6rem auto auto minmax(0, 1fr); column-gap: .8rem; padding: .4rem 0; }
+.mn-line { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: center; height: 2.5rem; padding: 0 .2rem; color: var(--ink-2); white-space: nowrap; }
+.mn-line:hover { background: var(--hover); }
+.mn-line time { font-variant-numeric: tabular-nums; }
+.mn-line .row-mark { display: grid; place-items: center; }
+.mn-line .row-mark .ic { width: 1.6rem; height: 1.6rem; }
+.mn-line:is(.is-wave, .is-taken) .row-mark { color: var(--crit); }
+.mn-line.is-failed .row-mark { color: var(--ink); }
+.mn-line .row-own { display: flex; align-items: center; gap: .4rem; min-width: 0; }
+.mn-line .row-own b { min-width: 0; margin-right: .2rem; overflow: hidden; color: var(--ink); font-weight: 600; }
+.mn-line .sw { width: .8rem; height: .8rem; border-radius: .12rem; }
+
+/* ------------------------------------------------------------- the clusters */
+
+.mn .mn-sky { padding-block: .4rem; }
+.mn-cluster { display: grid; align-content: center; height: 4.2rem; padding: 0 .2rem; color: var(--ink-2); white-space: nowrap; }
+.mn-cluster.is-line { height: 2.6rem; }
+.mn-cluster:hover { background: var(--hover); }
+.mn-cluster > span { display: flex; align-items: center; gap: .8rem; min-width: 0; }
+.mn-cluster .mood { gap: .8rem; color: var(--ink); font-size: 1.5rem; font-weight: 650; }
+.mn-cluster .mood .ic { width: 1.6rem; height: 1.6rem; }
+.mn-where { overflow: hidden; text-overflow: ellipsis; }
+.mn-where.is-first { color: var(--ink); font-size: 1.5rem; font-weight: 650; }
+.mn-sky:not(.is-plain) .mn-where.is-first { margin-left: 2.4rem; }                   /* where the word of the others begins */
+.mn-long { margin-left: auto; }
+.mn-long b { color: var(--ink); font-size: 1.35rem; }
+/* What has no room beside the advice goes out of sight in a second line. */
+.mn-cluster .mn-say { flex-wrap: wrap; height: 1.6rem; margin-left: 2.4rem; overflow: hidden; }
+.is-plain .mn-cluster .mn-say { margin-left: 0; }
+.mn-say b { color: var(--ink); font-weight: 560; }
+
+/* ------------------------------------------------------------- old data, and none */
+
+.is-late :is(.mn-wall, .mn-day, .mn-sky) { filter: saturate(.2) opacity(.6); }
+.mn-ask { display: grid; justify-items: center; padding: 4rem 0; }

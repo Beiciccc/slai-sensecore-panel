@@ -1,9 +1,12 @@
-"""AOSS: SigV4 signing, ListObjectsV2 parsing and paging, error hints, the scanner, secrecy.
+"""AOSS: SigV4 signing, ListObjectsV2 parsing and paging, error hints, the scanner and its
+passes over large buckets, secrecy.
 
 No test touches the network: requests go to a fake opener, or to an HTTP server on
 127.0.0.1 started by the test itself.
 """
 
+import base64
+import bisect
 import codecs
 import configparser
 import http.client
@@ -100,15 +103,25 @@ class FakeOpener:
         return Reply(body, status)
 
 
+def query_of(req):
+    return dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(req.full_url).query))
+
+
 def pager(pages):
     """Responder serving ``pages`` (lists of objects) in order, linked by continuation tokens."""
     def respond(req):
-        q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(req.full_url).query))
+        q = query_of(req)
         i = int(q.get("continuation-token", "tok0")[3:])
         more = i + 1 < len(pages)
         return 200, page_xml(pages[i], truncated=more, token="tok%d" % (i + 1) if more else None,
                              prev=q.get("continuation-token"))
     return respond
+
+
+def listing(client, bucket, prefix="", max_pages=20, stop=None):
+    """One round of a new pass, in the shape the page gets."""
+    p = aoss.new_pass(NOW)
+    return aoss.pass_result(p, prefix, aoss.scan_round(client, bucket, prefix, p, max_pages, stop))
 
 
 class SigV4Tests(unittest.TestCase):
@@ -206,10 +219,13 @@ class AggregationTests(unittest.TestCase):
         folders = {"f%02d/" % i: [i * 10, i] for i in range(1, 61)}
         rows, other = aoss.folder_rows(folders, limit=50)
         self.assertEqual(len(rows), 50)
-        self.assertEqual(rows[0], {"name": "f60/", "bytes": 600, "objects": 60})
+        self.assertEqual(rows[0], {"name": "f60/", "bytes": 600, "objects": 60, "truncated": False})
         self.assertEqual(other, {"folders": 10, "bytes": sum(i * 10 for i in range(1, 11)),
-                                 "objects": sum(range(1, 11))})
+                                 "objects": sum(range(1, 11)), "truncated": False})
         self.assertIsNone(aoss.folder_rows({"a/": [1, 1]})[1])
+        rows, other = aoss.folder_rows(folders, limit=50, growing={"", "f59/"})
+        self.assertEqual([r["name"] for r in rows if r["truncated"]], ["f59/"])
+        self.assertTrue(other["truncated"])  # more small folders may follow
 
 
 class ClientTests(unittest.TestCase):
@@ -259,18 +275,16 @@ class ClientTests(unittest.TestCase):
     def test_pagination(self):
         pages = [[("a/%d" % i, 1) for i in range(1000)], [("b/%d" % i, 2) for i in range(1000)], [("c", 5)]]
         client, opener = self.client(pager(pages))
-        r = aoss.scan_bucket(client, "demo-bucket", "", max_pages=20)
+        r = listing(client, "demo-bucket")
         self.assertEqual((r["objects"], r["total_bytes"], r["pages"], r["truncated"]), (2001, 3005, 3, False))
         self.assertEqual([f["name"] for f in r["folders"]], ["b/", "a/", ""])
         self.assertEqual(r["folders_total"], 3)
-        tokens = [dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(q.full_url).query)).get("continuation-token")
-                  for q in opener.requests]
-        self.assertEqual(tokens, [None, "tok1", "tok2"])
+        self.assertEqual([query_of(r).get("continuation-token") for r in opener.requests], [None, "tok1", "tok2"])
 
     def test_page_cap_gives_lower_bounds(self):
-        pages = [[("a/%d" % i, 1) for i in range(1000)] for _ in range(5)]
+        pages = [[("a/%d" % (1000 * p + i), 1) for i in range(1000)] for p in range(1, 6)]
         client, opener = self.client(pager(pages))
-        r = aoss.scan_bucket(client, "demo-bucket", "", max_pages=2)
+        r = listing(client, "demo-bucket", max_pages=2)
         self.assertEqual((r["objects"], r["pages"], r["truncated"]), (2000, 2, True))
         self.assertEqual(len(opener.requests), 2)
 
@@ -279,21 +293,61 @@ class ClientTests(unittest.TestCase):
             def respond(req, token=token):
                 return 200, page_xml([("a", 1)], truncated=True, token=token)
             client, opener = self.client(respond)
-            r = aoss.scan_bucket(client, "demo-bucket", "", max_pages=10)
-            self.assertTrue(r["truncated"])
-            self.assertLessEqual(len(opener.requests), 2)
+            p = aoss.new_pass(NOW)
+            with self.assertRaises(aoss.AossError) as ctx:
+                aoss.scan_round(client, "demo-bucket", "", p, 10)
+            self.assertEqual(ctx.exception.kind, "cut_off")
+            self.assertEqual((p["objects"], p["bytes"]), (1, 1))  # what was listed is a lower bound
+            self.assertLessEqual(len(opener.requests), 3)
+
+    def test_unordered_server_that_starts_again(self):
+        pages = [[("b", 1), ("a", 1)], [("d", 1), ("c", 1)], [("f", 1), ("e", 1)]]
+        good = pager(pages)
+        self.assertEqual(listing(self.client(good)[0], "demo-bucket")["objects"], 6)
+
+        def respond(req):
+            return pager(pages[:1] * 3)(req) if "tok2" in req.full_url else good(req)
+        p = aoss.new_pass(NOW)
+        with self.assertRaises(aoss.AossError) as ctx:
+            aoss.scan_round(self.client(respond)[0], "demo-bucket", "", p, 10)
+        self.assertEqual((ctx.exception.kind, p["objects"]), ("cut_off", 4))
+
+    def test_pages_without_objects(self):
+        pages = [[("a", 1)], [], [("b", 2)]]
+        r = listing(self.client(pager(pages))[0], "demo-bucket")
+        self.assertEqual((r["objects"], r["pages"], r["truncated"]), (2, 3, False))
+        # For ever: such a pass would never end.
+        client, opener = self.client(
+            lambda req: (200, page_xml([], truncated=True, token="t%d" % len(opener.requests))))
+        with self.assertRaises(aoss.AossError) as ctx:
+            listing(client, "demo-bucket", max_pages=7)
+        self.assertEqual((ctx.exception.kind, len(opener.requests)), ("cut_off", 7))
+
+    def test_no_request_beyond_the_limit(self):
+        # Also when the token has expired and the one request allowed is spent on finding out.
+        now = [NOW]
+        bucket = FakeBucket(some_objects(3000), lambda: now[0])
+        bucket.token_life = 30
+        client, opener = self.client(bucket)
+        p = aoss.new_pass(NOW)
+        ends = []
+        for i in range(5):
+            ends.append(aoss.scan_round(client, "demo-bucket", "", p, 1))
+            self.assertEqual(len(opener.requests), i + 1)
+            now[0] += 60
+        self.assertEqual((ends, p["pages"], bucket.refused), ([False] * 4 + [True], 3, 2))
 
     def test_scan_stops_when_asked(self):
         stop = threading.Event()
         stop.set()
         client, _ = self.client(pager([[("a", 1)]]))
         with self.assertRaises(aoss.AossError) as ctx:
-            aoss.scan_bucket(client, "demo-bucket", "", stop=stop)
+            listing(client, "demo-bucket", stop=stop)
         self.assertEqual(ctx.exception.kind, "cancelled")
 
 
 class ErrorHintTests(unittest.TestCase):
-    def fail(self, responder):
+    def refused(self, responder):
         client = aoss.AossClient(ENDPOINT, "cn-sh-01b", CREDS, opener=FakeOpener(responder), clock=lambda: NOW)
         with self.assertRaises(aoss.AossError) as ctx:
             client.list_page("demo-bucket")
@@ -301,20 +355,20 @@ class ErrorHintTests(unittest.TestCase):
 
     def test_http_errors(self):
         cases = [
-            (403, error_xml("AccessDenied"), "denied", "禁止公网读"),
-            (403, b"", "denied", "禁止公网读"),
+            (403, error_xml("AccessDenied"), "denied", "请问学院的管理员"),
+            (403, b"", "denied", "请问学院的管理员"),
             (403, error_xml("SignatureDoesNotMatch"), "signature", "本机时间"),
-            (403, error_xml("RequestTimeTooSkewed"), "clock_skew", "自动设置时间"),
+            (403, error_xml("RequestTimeTooSkewed"), "clock_skew", "自动校时"),
             (403, error_xml("InvalidAccessKeyId"), "invalid_key", "aoss-key"),
-            (400, error_xml("AuthorizationHeaderMalformed"), "region", "AOSS 区域"),
+            (400, error_xml("AuthorizationHeaderMalformed"), "region", "“区域”"),
             (404, error_xml("NoSuchBucket"), "no_bucket", "桶名"),
-            (301, error_xml("PermanentRedirect"), "redirect", "AOSS 地址"),
+            (301, error_xml("PermanentRedirect"), "redirect", "“地址”"),
             (503, error_xml("SlowDown"), "rate_limited", "扫描间隔"),
             (500, error_xml("InternalError"), "server", "InternalError"),
             (502, b"<html>bad gateway</html>", "server", "HTTP 502"),
         ]
         for status, body, kind, words in cases:
-            e = self.fail(lambda req, s=status, b=body: (s, b))
+            e = self.refused(lambda req, s=status, b=body: (s, b))
             self.assertEqual(e.kind, kind, (status, body))
             self.assertIn(words, e.hint, (status, body))
             self.assertEqual(e.status, status)
@@ -334,7 +388,7 @@ class ErrorHintTests(unittest.TestCase):
         for exc, kind, words in cases:
             def respond(req, exc=exc):
                 raise exc
-            e = self.fail(respond)
+            e = self.refused(respond)
             self.assertEqual(e.kind, kind, exc)
             self.assertIn(words, e.hint, exc)
             self.assertIn("aoss.cn-sh-01b.sensecoreapi-oss.cn", e.hint)
@@ -443,7 +497,7 @@ class SecrecyTests(unittest.TestCase):
                                               "<AWSAccessKeyId>%s</AWSAccessKeyId>" % AKID))]
                     env.responder = lambda req: bodies.pop(0) if bodies else (500, b"")
                     env.scanner.run_scan()
-                    with mock.patch.object(aoss, "scan_bucket", side_effect=ValueError("boom " + SECRET)):
+                    with mock.patch.object(aoss, "scan_round", side_effect=ValueError("boom " + SECRET)):
                         env.now[0] += 4000
                         env.scanner.run_scan()
                     status = env.scanner.status(env.cfg.get(), env.now[0])
@@ -470,6 +524,7 @@ class LocalServerTests(unittest.TestCase):
     def setUpClass(cls):
         pages = [[("proj/%d" % i, 3) for i in range(1000)], [("中文 资料/a b.txt", 7)]]
         test = cls
+        test.asked = []
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -490,6 +545,7 @@ class LocalServerTests(unittest.TestCase):
                 if bucket == "locked":
                     return self.reply(403, error_xml("AccessDenied"))
                 q = dict(params)
+                test.asked.append(q)
                 i = int(q.get("continuation-token", "tok0")[3:])
                 more = i + 1 < len(pages)
                 self.reply(200, page_xml(pages[i], truncated=more, token="tok%d" % (i + 1) if more else None))
@@ -519,9 +575,17 @@ class LocalServerTests(unittest.TestCase):
                                path_style=True, opener=opener, timeout=10)
 
     def test_scan_over_http(self):
-        r = aoss.scan_bucket(self.client(), "demo-bucket", "", max_pages=5)
+        r = listing(self.client(), "demo-bucket", max_pages=5)
         self.assertEqual((r["objects"], r["total_bytes"], r["pages"], r["truncated"]), (1001, 3007, 2, False))
         self.assertEqual({f["name"] for f in r["folders"]}, {"proj/", "中文 资料/"})
+
+    def test_position_over_http(self):
+        # Whatever the key is, the server gets it as it is and finds the signature right.
+        for key in ("proj/999", "中文 资料/a b+c&d=e%20.txt", "x/\u00e9~*'()"):
+            self.client().list_page("demo-bucket", "中文 资料/", start_after=key)
+            self.assertEqual((self.asked[-1]["start-after"], self.asked[-1]["prefix"]), (key, "中文 资料/"))
+        self.client().list_page("demo-bucket", token="tok1", start_after="proj/999")
+        self.assertNotIn("start-after", self.asked[-1])  # the token is enough
 
     def test_errors_over_http(self):
         for bucket, creds, kind in (("locked", CREDS, "denied"), ("moved", CREDS, "redirect"),
@@ -549,15 +613,24 @@ class ScannerEnv:
         self.cfg.update({"aoss": settings})
         self.store = Store(os.path.join(d, "panel.db"))
         self.cred_path = os.path.join(d, aoss.CREDENTIALS_FILE)
+        self.latency = 0.0  # seconds a request takes
         self.responder = lambda req: (200, page_xml([("a/1", 10), ("b/2", 5)]))
-        self.opener = FakeOpener(lambda req: self.responder(req))
+        self.opener = FakeOpener(self.answer)
         self.scans = []
         self.scanner = self.make()
 
-    def make(self):
+    def answer(self, req):
+        self.pass_time(self.latency)
+        return self.responder(req)
+
+    def pass_time(self, seconds):
+        self.now[0] += seconds
+        self.mono[0] += seconds
+
+    def make(self, **kwargs):
         return aoss.AossScanner(self.cfg, self.store, data_dir=self.dir, clock=lambda: self.now[0],
                                 monotonic=lambda: self.mono[0], opener=self.opener,
-                                on_scan=lambda: self.scans.append(self.now[0]))
+                                on_scan=lambda: self.scans.append(self.now[0]), **kwargs)
 
     def due(self, scanner=None):
         s = scanner or self.scanner
@@ -629,7 +702,7 @@ class ScannerTests(unittest.TestCase):
         b = env.scanner.status(env.cfg.get(), env.now[0])["buckets"][0]
         self.assertEqual(b["state"], "error")
         self.assertEqual(b["error"]["kind"], "denied")
-        self.assertIn("禁止公网读", b["error"]["hint"])
+        self.assertIn("回答是 AccessDenied。", b["error"]["hint"])
         self.assertEqual(b["scan"]["total_bytes"], 15)
         self.assertEqual(b["scan"]["finished_at"], NOW)
         self.assertEqual(env.due(), [])  # a refusal is retried at the next interval, not sooner
@@ -691,6 +764,8 @@ class ScannerTests(unittest.TestCase):
         self.assertEqual([i["name"] for i in items], ["AOSS 凭据", "AOSS 存储桶 demo-bucket", "AOSS 存储桶 demo-bucket/a/"])
         self.assertEqual([i["ok"] for i in items], [True, True, False])
         self.assertTrue(items[2]["warn"])
+        self.assertEqual(items[2]["detail"], "AOSS 不让列出这个桶，回答是 AccessDenied。可能是学院只允许在平台内网里读，"
+                                             "也可能是这个 AccessKey 没有读权限。请问学院的管理员。")
         q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(env.opener.requests[0].full_url).query))
         self.assertEqual(q["max-keys"], "1")
 
@@ -716,6 +791,854 @@ class ScannerTests(unittest.TestCase):
         finally:
             env.scanner.stop()
         self.assertEqual(len(env.opener.requests), 2)
+
+
+def some_objects(n):
+    """``{key: size}`` of a bucket: eight top-level folders of different size, and files beside
+    them, whose names come before, between and after the folders."""
+    share = [f for f in range(8) for _ in range(f + 1)]
+    out = {}
+    for i in range(n - 2):
+        folder = "project-%s/" % "abcdefgh"[share[i % len(share)]]
+        out["%srun-%02d/part-%06d.pt" % (folder, i % 40, i)] = 1000 + i % 977
+    out["index.json"], out["zz-notes.txt"] = 7, 11
+    return out
+
+
+def sums(objects):
+    """``{folder: (bytes, objects)}`` of ``{key: size}``, worked out the plain way."""
+    out = {}
+    for key, size in objects.items():
+        folder = key.split("/")[0] + "/" if "/" in key else ""
+        b, o = out.get(folder, (0, 0))
+        out[folder] = (b + size, o + 1)
+    return out
+
+
+class FakeBucket:
+    """Lists a bucket as S3 does: keys in ascending order, a page of 1000 at a time, going on
+    after a token or a key. Objects can come and go between two requests."""
+
+    def __init__(self, objects, clock=lambda: NOW):
+        self.objects = dict(objects)
+        self.keys = sorted(self.objects)
+        self.clock = clock
+        self.token_life = None  # seconds a token is good for; None: for ever
+        self.forgets = False  # an old token is not refused: it leads to the first page again
+        self.start_after = True  # whether the server knows that parameter
+        self.repeats = False  # whether a page begins with the last key of the one before
+        self.trouble = {}  # {number of the request, from 1: (status, body), or an exception to raise}
+        self.asked = []  # where each request went on: after which key, "" for the first page
+        self.refused = 0  # requests with an expired token
+
+    def put(self, key, size):
+        if key not in self.objects:
+            bisect.insort(self.keys, key)
+        self.objects[key] = size
+
+    def delete(self, key):
+        del self.objects[key]
+        self.keys.remove(key)
+
+    def first(self, n):
+        """The objects of the first ``n`` keys."""
+        return {k: self.objects[k] for k in self.keys[:n]}
+
+    def __call__(self, req):
+        q = query_of(req)
+        after = q.get("start-after", "") if self.start_after else ""
+        if "continuation-token" in q:
+            issued, after = json.loads(base64.b64decode(q["continuation-token"]).decode("utf-8"))
+            if self.token_life is not None and self.clock() - issued > self.token_life:
+                if not self.forgets:
+                    self.refused += 1
+                    return 400, error_xml("InvalidArgument")
+                after = ""
+        self.asked.append(after)
+        trouble = self.trouble.get(len(self.asked))
+        if isinstance(trouble, Exception):
+            raise trouble
+        if trouble:
+            return trouble
+        prefix = q.get("prefix", "")
+        i = bisect.bisect_left(self.keys, after) if self.repeats else bisect.bisect_right(self.keys, after)
+        i = max(i, bisect.bisect_left(self.keys, prefix))
+        keys = [k for k in self.keys[i:i + int(q["max-keys"]) + 1] if k.startswith(prefix)]
+        page, more = keys[:int(q["max-keys"])], len(keys) > int(q["max-keys"])
+        token = json.dumps([self.clock(), page[-1]]) if more else ""
+        return 200, page_xml([(k, self.objects[k]) for k in page], truncated=more,
+                             token=base64.b64encode(token.encode("utf-8")).decode("ascii"))
+
+
+class PassTests(unittest.TestCase):
+    """Buckets that take several rounds: a pass goes on where it stopped, and the numbers shown
+    are those of the last complete one."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.env = None
+
+    def tearDown(self):
+        self.stop()
+        self.tmp.cleanup()
+
+    def stop(self):
+        if self.env is not None:
+            self.env.close()
+
+    def start(self, objects, buckets=("demo-bucket",), max_pages=2):
+        """A new scanner on a bucket with ``objects`` (their number, or a dict)."""
+        self.stop()
+        self.env = env = ScannerEnv(tempfile.mkdtemp(dir=self.tmp.name), buckets=buckets, max_pages=max_pages)
+        self.write_key("default", AKID)
+        env.latency = 0.5
+        env.responder = bucket = FakeBucket(objects if isinstance(objects, dict) else some_objects(objects),
+                                            lambda: env.now[0])
+        return env, bucket
+
+    def write_key(self, profile, key_id):
+        """A new version of the key file, written now by the fake clock."""
+        aoss.write_credentials(self.env.cred_path, profile, key_id, SECRET)
+        t = int(self.env.now[0] * 1e9)
+        os.utime(self.env.cred_path, ns=(t, t))
+
+    def signers(self):
+        """The AccessKey IDs that signed the requests so far."""
+        return [r.get_header("Authorization").split("Credential=")[1].split("/")[0] for r in self.env.opener.requests]
+
+    def view(self, i=0, scanner=None):
+        return (scanner or self.env.scanner).status(self.env.cfg.get(), self.env.now[0])["buckets"][i]
+
+    def history(self, spec="demo-bucket"):
+        return self.env.scanner.history(self.env.cfg.get(), 0)[spec]
+
+    def tick_for(self, seconds, scanners=None, rewrite=None):
+        """Let the scheduler look every TICK seconds, for ``seconds``; returns ``[start, end,
+        requests]`` of the rounds it ran."""
+        env, rounds = self.env, []
+        until = env.now[0] + seconds
+        while env.now[0] < until:
+            for scanner in scanners or [env.scanner]:
+                sent, t = len(env.opener.requests), env.now[0]
+                scanner._tick()
+                if len(env.opener.requests) > sent:
+                    rounds.append([t, env.now[0], len(env.opener.requests) - sent])
+            if rewrite is not None:
+                rewrite()
+            env.pass_time(aoss.TICK)
+        return rounds
+
+    def assertComplete(self, b, objects):
+        """The bucket view ``b`` shows exactly ``objects``, and nothing of it is a lower bound."""
+        scan = b["scan"]
+        self.assertEqual((scan["total_bytes"], scan["objects"], scan["truncated"]),
+                         (sum(objects.values()), len(objects), False))
+        self.assertEqual({f["name"]: (f["bytes"], f["objects"]) for f in scan["folders"]}, sums(objects))
+        self.assertFalse(any(f["truncated"] for f in scan["folders"]))
+        self.assertEqual(scan["folders_total"], len(sums(objects)))
+
+    def assertLowerBounds(self, b, objects):
+        """The bucket view ``b`` shows ``objects`` as what has been listed so far. Folders the pass
+        has left behind are complete, the one it is in and the files beside them are not."""
+        scan = b["scan"]
+        self.assertEqual((scan["total_bytes"], scan["objects"], scan["truncated"]),
+                         (sum(objects.values()), len(objects), True))
+        self.assertEqual({f["name"]: (f["bytes"], f["objects"]) for f in scan["folders"]}, sums(objects))
+        reached = max(objects).split("/")[0] + "/"
+        self.assertEqual({f["name"] for f in scan["folders"] if f["truncated"]}, {"", reached})
+        self.assertIsNone(scan["growth_bytes_per_day"])
+
+    def test_large_bucket_is_listed_in_rounds(self):
+        env, bucket = self.start(65000, max_pages=20)
+        ends = []
+        for listed, folder in ((20000, "project-e/"), (40000, "project-g/"), (60000, "project-h/")):
+            (start, end, sent), = self.tick_for(10)
+            self.assertEqual((sent, end - start), (20, 10.0))  # never more than max_pages
+            if ends:
+                self.assertTrue(aoss.ROUND_PAUSE <= start - ends[-1] <= aoss.ROUND_PAUSE + aoss.TICK)
+            ends.append(end)
+            b = self.view()
+            self.assertEqual((b["state"], b["next_at"], b["stale"]), ("ok", end + aoss.ROUND_PAUSE, False))
+            self.assertLowerBounds(b, bucket.first(listed))
+            self.assertEqual(b["pass"], {
+                "started_at": NOW, "updated_at": end, "rounds": listed // 20000, "pages": listed // 1000,
+                "requests": listed // 1000, "objects": listed, "bytes": b["scan"]["total_bytes"], "at": folder,
+                "progress": None})
+            self.assertEqual(self.history(), [])
+            self.assertEqual(self.tick_for(aoss.ROUND_PAUSE - 10), [])  # a pause before the next round
+        (start, end, sent), = self.tick_for(20)
+        self.assertEqual(sent, 5)
+        b = self.view()
+        self.assertComplete(b, bucket.objects)
+        self.assertEqual((b["state"], b["pass"], b["last_requests"]), ("ok", None, 5))
+        self.assertEqual((b["scan"]["rounds"], b["scan"]["pages"], b["scan"]["requests"], b["scan"]["duration_s"]),
+                         (4, 65, 65, 32.5))
+        self.assertEqual((b["scan"]["started_at"], b["scan"]["finished_at"]), (NOW, end))
+        self.assertEqual(len(bucket.asked), len(set(bucket.asked)))  # no page twice
+        self.assertEqual(self.history(), [{"t": NOW, "bytes": sum(bucket.objects.values()), "objects": 65000,
+                                           "truncated": False}])
+        self.assertEqual(env.store.kv_get(aoss.REQUESTS_KEY)["requests"], 65)
+        # 65 pages are more than 20 per interval allow, so the next pass comes later.
+        self.assertEqual((b["every_seconds"], b["next_at"]), (65 * 90, NOW + 65 * 90))
+        self.assertEqual(self.tick_for(NOW + 65 * 90 - 10 - env.now[0]), [])
+        self.assertEqual(self.tick_for(20)[0][2], 20)
+        self.assertEqual(bucket.asked[65], "")
+
+    def test_numbers_stand_still_while_the_next_pass_runs(self):
+        env, bucket = self.start(5000)
+        self.tick_for(300)
+        first, objects = self.view()["scan"], dict(bucket.objects)
+        self.assertComplete(self.view(), objects)
+        self.assertIsNone(first["growth_bytes_per_day"])
+        env.pass_time(6 * 3600)
+        for key in bucket.keys[:300]:  # the bucket changes: files go in one folder, and come in another
+            bucket.delete(key)
+        for i in range(1500):
+            bucket.put("project-h/new/%05d" % i, 10 ** 6)
+        for progress, listed in ((0.4, 2000), (0.8, 4000), (0.99, 6000)):
+            self.assertEqual(self.tick_for(10)[0][2], 2)
+            b = self.view()
+            self.assertEqual((b["scan"], b["state"]), (first, "ok"))
+            self.assertEqual((b["pass"]["progress"], b["pass"]["at"]),
+                             (progress, bucket.keys[listed - 1].split("/")[0] + "/"))
+            self.assertEqual(len(self.history()), 1)
+            self.assertEqual(self.tick_for(aoss.ROUND_PAUSE - 10), [])
+        self.assertEqual(self.tick_for(10)[0][2], 1)
+        b = self.view()
+        self.assertComplete(b, bucket.objects)
+        self.assertIsNone(b["pass"])
+        old, new = self.history()
+        self.assertEqual((new["t"], new["bytes"] - old["bytes"]),
+                         (b["scan"]["started_at"], sum(bucket.objects.values()) - sum(objects.values())))
+        per_day = (new["bytes"] - old["bytes"]) / (new["t"] - old["t"]) * 86400
+        self.assertAlmostEqual(b["scan"]["growth_bytes_per_day"], per_day, delta=1)
+
+    def test_objects_that_come_and_go_between_two_rounds(self):
+        env, bucket = self.start(5000)
+        self.tick_for(10)
+        listed = bucket.first(2000)
+        last = max(listed)
+        self.assertLowerBounds(self.view(), listed)
+        # Before the position: too late for this pass, also when it is the very key it stopped at.
+        bucket.delete(last)
+        bucket.delete(bucket.keys[0])
+        bucket.put("project-a/late", 10 ** 9)
+        # After it: as the bucket is now.
+        behind = [k for k in bucket.keys if k > last]
+        for key in behind[:700]:
+            bucket.delete(key)
+        bucket.put(last + "-next", 5)
+        bucket.put("project-z/new", 6)
+        self.tick_for(200)
+        expected = dict(listed)
+        expected.update({k: v for k, v in bucket.objects.items() if k > last})
+        self.assertEqual(len(expected), 5000 - 700 + 2)
+        self.assertComplete(self.view(), expected)
+        env.pass_time(3600)
+        self.tick_for(200)  # the next pass has it all right
+        self.assertComplete(self.view(), bucket.objects)
+
+    def test_expired_token_goes_on_after_the_last_key(self):
+        env, bucket = self.start(9000, max_pages=3)
+        bucket.token_life = 30  # shorter than the pause between two rounds
+        rounds = self.tick_for(400)
+        self.assertComplete(self.view(), bucket.objects)
+        self.assertEqual([r[2] for r in rounds], [3, 3, 3, 3])  # the refused request counts
+        self.assertEqual(bucket.refused, 3)
+        self.assertEqual(len(bucket.asked), len(set(bucket.asked)))
+        self.assertEqual(self.view()["scan"]["requests"], 12)
+        bucket.delete(bucket.keys[2999])  # a key it goes on after may be gone
+        env.pass_time(3600)
+        self.tick_for(400)
+        self.assertComplete(self.view(), bucket.objects)
+
+    def test_forgotten_token_goes_on_after_the_last_key(self):
+        env, bucket = self.start(9000, max_pages=3)
+        bucket.token_life, bucket.forgets = 30, True
+        self.tick_for(400)
+        self.assertEqual(bucket.asked.count(""), 4)  # three times it began again: not added twice
+        self.assertComplete(self.view(), bucket.objects)
+
+    def test_listing_that_cannot_go_on(self):
+        env, bucket = self.start(5000)
+        bucket.token_life, bucket.start_after = 30, False
+        rounds = self.tick_for(1790)
+        self.assertEqual([r[2] for r in rounds], [2, 2])  # the second one: refused, then the first page again
+        b = self.view()
+        self.assertEqual((b["state"], b["error"]["kind"], b["pass"]), ("error", "cut_off", None))
+        self.assertIn("一个桶最多列几页", b["error"]["hint"])
+        self.assertLowerBounds(b, bucket.first(2000))
+        self.assertEqual(self.history(), [{"t": NOW, "bytes": b["scan"]["total_bytes"], "objects": 2000,
+                                           "truncated": True}])
+        self.assertEqual(b["next_at"], NOW + 1800)  # from the beginning, at the interval
+        # Allowed to list it all in one round it gets to the end, and complete numbers stay.
+        env.cfg.update({"aoss": {"max_pages": 10}})
+        self.tick_for(20)
+        self.assertComplete(self.view(), bucket.objects)
+        self.assertEqual([p["truncated"] for p in self.history()], [False])
+        env.cfg.update({"aoss": {"max_pages": 2}})
+        env.pass_time(1800)
+        self.tick_for(100)
+        b = self.view()
+        self.assertEqual((b["error"]["kind"], b["pass"]), ("cut_off", None))
+        self.assertComplete(b, bucket.objects)
+        self.assertEqual([p["truncated"] for p in self.history()], [False])
+        self.assertEqual([p["truncated"] for p in env.store.aoss_samples_since(0)], [True, False])
+
+    def test_error_in_the_middle_of_a_pass(self):
+        timeout = urllib.error.URLError(socket.timeout("timed out"))
+        for trouble, kind in (((500, error_xml("InternalError")), "server"), (timeout, "timeout"),
+                              ((503, error_xml("SlowDown")), "rate_limited")):
+            with self.subTest(kind=kind):
+                env, bucket = self.start(9000, max_pages=3)
+                bucket.trouble = {5: trouble}  # the second page of the second round
+                rounds = self.tick_for(100)
+                self.assertEqual([r[2] for r in rounds], [3, 2])
+                b = self.view()
+                self.assertEqual((b["state"], b["error"]["kind"]), ("error", kind))
+                self.assertLowerBounds(b, bucket.first(4000))  # the page before the error counts
+                self.assertEqual((b["pass"]["pages"], b["pass"]["requests"], b["pass"]["rounds"]), (4, 5, 2))
+                self.assertEqual(b["next_at"], rounds[1][0] + 1800)  # as after every error
+                self.assertEqual(self.tick_for(rounds[1][0] + 1790 - env.now[0]), [])
+                self.assertEqual([r[2] for r in self.tick_for(100)], [3, 2])
+                b = self.view()
+                self.assertEqual((b["state"], b["error"], b["pass"]), ("ok", None, None))
+                self.assertComplete(b, bucket.objects)
+                again = [k for k in set(bucket.asked) if bucket.asked.count(k) > 1]
+                self.assertEqual(again, [bucket.keys[3999]])  # only the page that failed
+                # In a later pass the complete numbers stay, and the pass stays too.
+                env.pass_time(3600)
+                bucket.trouble = {len(bucket.asked) + 1: trouble}
+                self.tick_for(10)
+                b = self.view()
+                self.assertEqual((b["state"], b["pass"]), ("error", None))  # it listed nothing yet
+                self.assertComplete(b, bucket.objects)
+                bucket.trouble = {len(bucket.asked) + 2: trouble}
+                self.tick_for(1800)
+                b = self.view()
+                self.assertEqual((b["state"], b["pass"]["pages"], b["pass"]["progress"]), ("error", 1, 0.111))
+                self.assertComplete(b, bucket.objects)
+
+    def test_refused_in_the_middle_of_a_pass(self):
+        env, bucket = self.start(9000, max_pages=3)
+        self.tick_for(10)
+        bucket.trouble = dict.fromkeys(range(4, 7), (403, error_xml("AccessDenied")))
+        start, _, sent = self.tick_for(70)[0]
+        b = self.view()
+        self.assertEqual((sent, b["error"]["kind"], b["pass"]["pages"], b["next_at"]), (1, "denied", 3, start + 1800))
+        # The file is written again with the same key: that cures nothing, so it waits.
+        self.write_key("work", "AKIDWORK")
+        self.assertEqual(self.tick_for(600), [])
+        # Another key does, and it may belong to another account: from the beginning.
+        self.write_key("default", "AKIDOTHER")
+        bucket.trouble = {}
+        self.tick_for(10)
+        self.assertEqual((self.signers()[4:], bucket.asked[4:]),
+                         (["AKIDOTHER"] * 3, ["", bucket.keys[999], bucket.keys[1999]]))
+        self.assertLowerBounds(self.view(), bucket.first(3000))
+
+    def test_scan_now_goes_on_with_the_pass(self):
+        env, bucket = self.start(5000)
+        self.tick_for(10)
+        env.pass_time(5)
+        self.assertEqual(env.scanner.request_scan(), {"ok": True, "started": True, "running": False})
+        env.scanner._tick()  # at once, not after the pause
+        self.assertEqual(bucket.asked, ["", bucket.keys[999], bucket.keys[1999], bucket.keys[2999]])
+        self.assertEqual(self.view()["pass"]["rounds"], 2)
+        self.assertEqual(env.scanner.request_scan()["reason"], "rate_limited")
+        self.tick_for(100)
+        self.assertComplete(self.view(), bucket.objects)
+        # Nothing is under way now: a new pass, long before the interval is up.
+        self.assertTrue(env.scanner.request_scan()["started"])
+        env.scanner._tick()
+        self.assertEqual(bucket.asked[5:], ["", bucket.keys[999]])
+        self.assertEqual(self.view()["pass"]["progress"], 0.4)
+        self.assertComplete(self.view(), bucket.objects)
+        # Also after an error: it does not wait for the interval, and does not begin again.
+        bucket.trouble = {8: (500, b"")}
+        self.tick_for(80)
+        self.assertEqual(self.view()["state"], "error")
+        self.assertTrue(env.scanner.request_scan()["started"])
+        env.scanner._tick()
+        self.assertEqual(bucket.asked[7:], [bucket.keys[1999], bucket.keys[1999], bucket.keys[2999]])
+        self.assertEqual(self.view()["state"], "ok")
+
+    def test_changed_bucket_list(self):
+        env, bucket = self.start(5000)
+        self.tick_for(10)
+        env.cfg.update({"aoss": {"buckets": ["demo-archive", "demo-bucket", "demo-bucket/project-h/"]}})
+        self.tick_for(40)  # the new ones at once; the pass of the first one keeps its pause
+        self.assertEqual([self.view(i)["state"] for i in range(3)], ["ok"] * 3)
+        self.assertEqual([self.view(i)["pass"]["pages"] if self.view(i)["pass"] else 0 for i in range(3)], [2, 2, 0])
+        folder = {k: v for k, v in bucket.objects.items() if k.startswith("project-h/")}
+        self.assertEqual(self.view(2)["scan"]["objects"], len(folder))
+        self.assertEqual(sum(f["bytes"] for f in self.view(2)["scan"]["folders"]), sum(folder.values()))
+        self.assertTrue(all(f["name"].startswith("run-") for f in self.view(2)["scan"]["folders"]))
+        # Taken out in the middle of its pass and put back an hour later: it goes on.
+        env.cfg.update({"aoss": {"buckets": ["demo-archive"]}})
+        self.tick_for(300)
+        self.assertEqual(set(env.scanner.history(env.cfg.get(), 0)), {"demo-archive"})
+        env.pass_time(3600)
+        env.cfg.update({"aoss": {"buckets": ["demo-bucket"]}})
+        self.assertLowerBounds(self.view(), bucket.first(2000))
+        asked = len(bucket.asked)
+        self.tick_for(100)
+        self.assertEqual(bucket.asked[asked:], [bucket.keys[i] for i in (1999, 2999, 3999)])
+        self.assertComplete(self.view(), bucket.objects)
+
+    def test_changed_account_begins_again(self):
+        env, bucket = self.start(5000)
+        self.tick_for(300)
+        complete = self.view()["scan"]
+        env.pass_time(3600)
+        self.tick_for(10)
+        self.assertEqual(self.view()["pass"]["pages"], 2)
+        # Another key under the same name: what it lists is not added to what the first one listed.
+        self.write_key("default", "AKIDOTHER")
+        sent = len(env.opener.requests)
+        self.tick_for(70)
+        self.assertEqual(self.signers()[sent:], ["AKIDOTHER"] * 2)
+        self.assertEqual(bucket.asked[sent:], ["", bucket.keys[999]])
+        self.assertEqual(self.view()["scan"], complete)  # still the numbers of this bucket
+        # The same key in a file that was written again for another profile: it goes on.
+        self.write_key("work", "AKIDWORK")
+        self.tick_for(70)
+        self.assertEqual(self.view()["pass"]["pages"], 4)
+        # Another profile: at once, and from the beginning.
+        env.cfg.update({"aoss": {"profile": "work"}})
+        self.assertEqual((self.view()["pass"], self.view()["next_at"]), (None, env.now[0]))
+        sent = len(env.opener.requests)
+        self.tick_for(10)
+        self.assertEqual((self.signers()[sent:], bucket.asked[sent:]), (["AKIDWORK"] * 2, ["", bucket.keys[999]]))
+        self.tick_for(200)
+        self.assertComplete(self.view(), bucket.objects)
+        self.assertEqual(len(self.history()), 2)
+
+    def test_first_pass_of_another_account_or_address(self):
+        env, bucket = self.start(5000)
+        self.tick_for(10)
+        self.write_key("work", "AKIDWORK")
+        env.cfg.update({"aoss": {"profile": "work"}})
+        b = self.view()  # lower bounds of the other account are not shown as this one's
+        self.assertEqual((b["state"], b["scan"], b["pass"]), ("pending", None, None))
+        self.tick_for(200)
+        self.assertComplete(self.view(), bucket.objects)
+        # The internal address of the region leads to the same bucket: its numbers stay.
+        env.cfg.update({"aoss": {"endpoint": ENDPOINT.replace("aoss.", "aoss-internal.")}})
+        self.tick_for(10)
+        self.assertEqual((self.view()["pass"]["pages"], self.view()["pass"]["progress"]), (2, 0.4))
+        self.assertComplete(self.view(), bucket.objects)
+        # Those of another region give way as soon as there are any of this one.
+        env.cfg.update({"aoss": {"endpoint": ENDPOINT.replace("cn-sh-01b", "cn-sh-01a")}})
+        self.assertComplete(self.view(), bucket.objects)
+        self.assertEqual((self.view()["pass"], self.view()["scan"]["endpoint"]), (None, ENDPOINT))
+        self.tick_for(10)
+        self.assertLowerBounds(self.view(), bucket.first(2000))
+        self.assertEqual(self.view()["pass"]["progress"], None)
+
+    def test_restart_goes_on_where_it_stopped(self):
+        env, bucket = self.start(5000)
+        self.tick_for(10)
+        env.scanner = env.make()
+        self.assertLowerBounds(self.view(), bucket.first(2000))
+        self.assertEqual(self.tick_for(50), [])
+        self.write_key("work", "AKIDWORK")  # the running panel sees that its own key is still the same
+        self.tick_for(30)
+        env.scanner = env.make()
+        self.tick_for(100)
+        self.assertEqual(bucket.asked, [""] + [bucket.keys[i] for i in (999, 1999, 2999, 3999)])
+        self.assertComplete(self.view(), bucket.objects)
+        # The key file was written while the panel was closed: nobody knows whether it is the
+        # same account, so the pass begins again.
+        env.pass_time(3600)
+        self.tick_for(10)
+        self.write_key("work", "AKIDWORK")
+        env.scanner = env.make()
+        asked = len(bucket.asked)
+        self.tick_for(80)
+        self.assertEqual(bucket.asked[asked:], ["", bucket.keys[999]])
+
+    def test_quitting_in_the_middle_of_a_round(self):
+        env, bucket = self.start(9000, max_pages=5)
+        real = env.responder
+
+        def quit_at_the_third(req):
+            if len(bucket.asked) == 2:
+                env.scanner._stop.set()
+            return real(req)
+        env.responder = quit_at_the_third
+        self.assertEqual(env.scanner.run_scan(), {"demo-bucket": None})
+        rec = env.store.kv_get(aoss.STATE_KEY)["demo-bucket"]
+        self.assertEqual((set(rec), rec["pass"]["pages"]), ({"pass"}, 3))  # what it had listed is kept
+        env.responder = real
+        env.scanner = env.make()
+        self.assertLowerBounds(self.view(), bucket.first(3000))
+        self.assertEqual(env.due(), ["demo-bucket"])
+        self.tick_for(100)
+        self.assertEqual(bucket.asked, [""] + [bucket.keys[1000 * i - 1] for i in range(1, 9)])
+        self.assertComplete(self.view(), bucket.objects)
+        self.assertEqual(env.store.kv_get(aoss.REQUESTS_KEY)["requests"], 9)
+
+    def test_two_copies_share_a_pass(self):
+        # The desktop app and `top` on one data directory, while a tool keeps writing another
+        # profile into the key file: they take turns, and no page is listed twice.
+        env, bucket = self.start(20000)
+        copies = [env.scanner, env.make()]
+        rounds = []
+        for i in range(12):
+            rounds += self.tick_for(aoss.ROUND_PAUSE, copies[::(1, -1)[i % 2]],
+                                    lambda: self.write_key("work", "AKIDWORK"))
+        self.assertEqual([r[2] for r in rounds], [2] * 10)
+        self.assertEqual(len(bucket.asked), len(set(bucket.asked)))
+        for scanner in copies:
+            self.assertComplete(self.view(scanner=scanner), bucket.objects)
+            self.assertGreater(len(scanner._pass_keys), 0)  # each of them had its turns
+        self.assertEqual(len(self.history()), 1)
+
+    def test_two_copies_with_other_settings_do_not_take_turns(self):
+        # The profile was changed in the app while `top` still runs with the old settings.
+        env, bucket = self.start(900)
+        self.write_key("work", "AKIDWORK")
+        top = env.make()
+        top.cfg_store = ConfigStore(os.path.join(self.tmp.name, "top.json"))
+        top.cfg_store.update({"aoss": {"enabled": True, "buckets": ["demo-bucket"], "profile": "work"}})
+        env.latency = 0.1
+        self.assertEqual(len(self.tick_for(7200, [env.scanner, top])), 2 * 4)  # each at its interval
+        # A change of the settings in this process still counts at once, also back to old ones.
+        for profile, key in (("work", "AKIDWORK"), ("default", AKID)):
+            env.cfg.update({"aoss": {"profile": profile}})
+            self.assertEqual(len(self.tick_for(30)), 1)
+            self.assertEqual(self.signers()[-1], key)
+
+    def test_a_bucket_another_copy_takes_meanwhile(self):
+        env, bucket = self.start(900, buckets=("demo-bucket", "other-bucket"))
+        cfg = env.cfg.get()
+
+        def taken(**rec):
+            """What the other copy writes about the second bucket while this one lists the first."""
+            def respond(req):
+                if "//demo-bucket." in req.full_url:
+                    env.scanner._update("other-bucket", lambda r: r.update(rec))
+                hosts.append(req.full_url.split("//")[1].split(".")[0])
+                return bucket(req)
+            hosts = []
+            env.responder = respond
+            return hosts
+        mark = {"started_at": NOW, "pid": os.getppid(), "host": aoss.HOST_ID}
+        hosts = taken(running=mark)
+        env.scanner._tick()
+        self.assertEqual(hosts, ["demo-bucket"])
+        self.assertTrue(self.view(1)["elsewhere"])
+        self.assertTrue(env.scanner.request_scan()["started"])
+        env.scanner._tick()
+        self.assertEqual(hosts, ["demo-bucket"] * 2)  # nor does "scan now" list it a second time
+        env.pass_time(aoss.RUNNING_GRACE)
+        hosts = taken(running=None, attempt={"started_at": env.now[0], "conn": env.scanner._conn(cfg)})
+        env.scanner._tick()
+        self.assertEqual(hosts, ["demo-bucket"])  # it has just been done
+        hosts = taken()
+        env.scanner.run_scan()
+        self.assertEqual(hosts, ["demo-bucket", "other-bucket"])
+
+    def test_a_pass_that_lay_still_begins_again(self):
+        env, bucket = self.start(5000)
+        self.tick_for(10)
+        env.pass_time(aoss.PASS_KEEP - 100)
+        self.tick_for(10)
+        self.assertEqual(bucket.asked[2:], [bucket.keys[1999], bucket.keys[2999]])
+        env.pass_time(aoss.PASS_KEEP)
+        self.assertTrue(self.view()["stale"])
+        self.tick_for(10)
+        self.assertEqual(bucket.asked[4:], ["", bucket.keys[999]])
+        # A failed round of the longest interval does not end a pass.
+        self.assertGreater(aoss.PASS_KEEP, config_mod._AOSS_INT_RANGES["poll_seconds"][1])
+
+    def test_clock_set_back_in_the_middle_of_a_pass(self):
+        env, bucket = self.start(5000)
+        env.now[0] += 86400  # this computer's clock is a day ahead
+        self.tick_for(10)
+        env.now[0] -= 86400
+        self.assertEqual(self.view()["next_at"], env.now[0])
+        self.tick_for(100)
+        self.assertEqual(bucket.asked, [""] + [bucket.keys[i] for i in (999, 1999, 2999, 3999)])
+        self.assertComplete(self.view(), bucket.objects)
+        # The next pass counts from the round that ran on the right clock, and so does the point.
+        self.assertTrue(env.now[0] < self.view()["next_at"] < env.now[0] + 1800)
+        self.assertTrue(NOW < self.history()[0]["t"] == self.view()["scan"]["started_at"] < env.now[0])
+
+    def test_one_folder_of_a_bucket_in_rounds(self):
+        env, bucket = self.start(18000, buckets=("demo-bucket/project-h/",), max_pages=1)
+        folder = {k: v for k, v in bucket.objects.items() if k.startswith("project-h/")}
+        self.tick_for(10)
+        b = self.view()
+        reached = sorted(folder)[999].split("/")[1] + "/"
+        self.assertEqual((b["scan"]["objects"], b["pass"]["at"]), (1000, reached))
+        self.assertEqual([f["name"] for f in b["scan"]["folders"] if f["truncated"]], [reached])
+        self.tick_for(400)
+        scan = self.view()["scan"]
+        self.assertEqual((scan["objects"], scan["total_bytes"], scan["truncated"], scan["pages"]),
+                         (len(folder), sum(folder.values()), False, 4))
+        self.assertEqual((len(scan["folders"]), bucket.asked[0]), (40, ""))
+
+    def test_folders_beyond_the_limit(self):
+        # Many more top-level folders than are shown: the stored pass stays small, the result exact.
+        objects = {"%05d/%d" % (i, j): 1 + (i * 7919) % 1009 for i in range(2600) for j in range(1 + i % 3)}
+        objects["readme"] = 3
+        env, bucket = self.start(objects)
+        self.tick_for(10)
+        kept = env.store.kv_get(aoss.STATE_KEY)["demo-bucket"]["pass"]
+        self.assertLessEqual(len(kept["folders"]), aoss.FOLDER_LIMIT + 2)
+        for objects in (bucket.first(2000), bucket.objects):
+            scan = self.view()["scan"]
+            want = sorted(((-b, -o, name) for name, (b, o) in sums(objects).items()))
+            rows = [(-f["bytes"], -f["objects"], f["name"]) for f in scan["folders"]]
+            self.assertEqual(rows, want[:aoss.FOLDER_LIMIT])
+            rest = want[aoss.FOLDER_LIMIT:]
+            self.assertEqual(scan["other"], {"folders": len(rest), "bytes": -sum(w[0] for w in rest),
+                                             "objects": -sum(w[1] for w in rest), "truncated": scan["truncated"]})
+            self.assertEqual(scan["folders_total"], len(want))
+            self.tick_for(200)
+        self.assertFalse(scan["truncated"])
+
+    def test_a_page_that_repeats_the_last_key(self):
+        env, bucket = self.start(5000)
+        bucket.repeats = True
+        self.tick_for(400)
+        self.assertComplete(self.view(), bucket.objects)
+        # Also when there was nothing behind it.
+        pages = pager([[("a", 1), ("b", 2)], [("b", 2)]])
+        r = listing(aoss.AossClient(ENDPOINT, "cn-sh-01b", CREDS, opener=FakeOpener(pages)), "demo-bucket")
+        self.assertEqual((r["objects"], r["total_bytes"], r["truncated"]), (2, 3, False))
+
+    def test_round_ends_after_a_while(self):
+        env, bucket = self.start(9000, max_pages=1000)
+        env.latency = 100.0  # a line on which a page takes this long
+        self.assertLess(aoss.ROUND_SECONDS, aoss.RUNNING_GRACE)
+        (start, end, sent), = self.tick_for(10)
+        self.assertEqual((sent, end - start), (6, 600.0))
+        self.assertEqual(self.tick_for(80)[0][2], 3)
+        self.assertComplete(self.view(), bucket.objects)
+
+    def test_state_that_cannot_be_saved(self):
+        env, bucket = self.start(9000, max_pages=3)
+        real = env.store.kv_set
+
+        def full(key, value):
+            if key == aoss.STATE_KEY:
+                raise OSError("disk full")
+            real(key, value)
+        with mock.patch.object(env.store, "kv_set", side_effect=full):
+            self.tick_for(100)
+            self.assertIsNone(env.store.kv_get(aoss.STATE_KEY))
+            self.assertEqual(self.view()["pass"]["pages"], 6)  # it goes on all the same
+        self.tick_for(100)
+        self.assertEqual(len(bucket.asked), 9)
+        self.assertComplete(self.view(), bucket.objects)
+        env.scanner = env.make()
+        self.assertComplete(self.view(), bucket.objects)
+
+    def test_bug_in_the_middle_of_a_page_begins_again(self):
+        env, bucket = self.start(5000)
+        self.tick_for(10)
+        real, seen = aoss.folder_of, []
+
+        def broken(key, prefix=""):
+            seen.append(key)
+            if len(seen) == 300:
+                raise KeyError(key)
+            return real(key, prefix)
+        env.pass_time(60)
+        with mock.patch.object(aoss, "folder_of", side_effect=broken):
+            env.scanner.run_scan()  # breaks down in the middle of the third page
+        b = self.view()
+        self.assertEqual((b["state"], b["error"]["kind"], b["pass"]), ("error", "server", None))
+        self.assertEqual(b["next_at"], b["last_attempt_at"] + 1800)
+        self.tick_for(2000)
+        self.assertComplete(self.view(), bucket.objects)
+
+    def test_small_and_empty_buckets(self):
+        env, bucket = self.start({})
+        self.tick_for(10)
+        b = self.view()
+        self.assertComplete(b, {})
+        self.assertEqual((b["state"], b["pass"], b["scan"]["rounds"], b["next_at"]), ("ok", None, 1, NOW + 1800))
+        for key, size in some_objects(5000).items():
+            bucket.put(key, size)
+        self.tick_for(1800)
+        self.assertIsNone(self.view()["pass"]["progress"])  # nothing to compare with
+        self.tick_for(200)
+        self.assertComplete(self.view(), bucket.objects)
+
+    def test_shape_for_the_page(self):
+        env, bucket = self.start(5000)
+        st = env.scanner.status(env.cfg.get(), NOW)
+        self.assertEqual((st["round_pause"], st["max_pages"], st["page_keys"]), (60, 2, 1000))
+        b = st["buckets"][0]
+        self.assertEqual((b["state"], b["scan"], b["pass"], b["next_at"]), ("pending", None, None, NOW))
+        self.tick_for(10)
+        b = self.view()
+        self.assertEqual(set(b), {"spec", "bucket", "prefix", "state", "scanning", "elsewhere", "scan", "pass", "error",
+                                  "stale", "last_attempt_at", "last_requests", "every_seconds", "next_at"})
+        scan = {"started_at", "finished_at", "duration_s", "requests", "rounds", "pages", "total_bytes", "objects",
+                "truncated", "folders", "folders_total", "other", "endpoint", "max_pages", "growth_bytes_per_day"}
+        self.assertEqual(set(b["scan"]), scan)
+        seen = []
+
+        def look(req):
+            seen.append(env.scanner.status(env.cfg.get(), env.now[0]))
+            return bucket(req)
+        env.responder = look
+        self.tick_for(200)
+        self.assertEqual(set(self.view()["scan"]), scan)
+        during = seen[0]["buckets"][0]
+        self.assertEqual((seen[0]["running"], seen[0]["next_scan_at"]), (True, None))
+        self.assertEqual((during["state"], during["scanning"], during["next_at"]), ("running", True, None))
+        self.assertEqual(during["pass"]["pages"], 2)  # as of the last round
+        env.cfg.update({"aoss": {"enabled": False}})
+        self.assertIsNone(self.view()["next_at"])
+
+    def test_position_stays_in_the_database(self):
+        """The keys a pass keeps to go on are neither on the page nor in the log."""
+        records = []
+        handler = logging.Handler(level=logging.DEBUG)
+        handler.emit = lambda record: records.append(record.getMessage())
+        logger = logging.getLogger("scpanel")
+        old = logger.level
+        logger.addHandler(handler)
+        logger.setLevel(logging.DEBUG)
+        try:
+            env, bucket = self.start(5000)
+            results = [env.scanner.run_scan()]
+            kept = env.store.kv_get(aoss.STATE_KEY)["demo-bucket"]["pass"]
+            self.assertEqual((kept["first"], kept["after"]), (bucket.keys[0], bucket.keys[1999]))
+            bucket.token_life, bucket.start_after = 30, False
+            env.pass_time(60)
+            views = [env.scanner.status(env.cfg.get(), env.now[0]), env.scanner.history(env.cfg.get(), 0)]
+            results.append(env.scanner.run_scan())
+            self.assertEqual(results[1]["demo-bucket"]["kind"], "cut_off")
+            views += [env.scanner.status(env.cfg.get(), env.now[0]), env.scanner.history(env.cfg.get(), 0)]
+        finally:
+            logger.removeHandler(handler)
+            logger.setLevel(old)
+        self.assertGreater(len(records), 1)
+        for text in (json.dumps(views), json.dumps(results), "\n".join(records)):
+            self.assertNotIn(kept["token"], text)
+            self.assertNotIn(kept["first"], text)
+            self.assertNotIn("run-", text)  # the part of the keys below the top-level folder
+
+
+class UpgradeTests(unittest.TestCase):
+    """The first pass on a database of version 0.4.0, whose scans stopped at max_pages."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.env = env = ScannerEnv(self.tmp.name, max_pages=3)
+        aoss.write_credentials(env.cred_path, "default", AKID, SECRET)
+        env.responder = self.bucket = FakeBucket(some_objects(8000), lambda: env.now[0])
+        self.listed = self.bucket.first(3000)
+        for i in range(20):
+            env.store.add_aoss_sample(NOW - 600 - i * 1800, "demo-bucket", 5000 + i, 3000, True)
+        # The record as 0.4.0 wrote it.
+        env.store.kv_set(aoss.STATE_KEY, {"demo-bucket": {
+            "attempt": {"started_at": NOW - 600, "finished_at": NOW - 597, "duration_s": 3.0, "manual": False,
+                        "requests": 3, "conn": env.scanner._conn(env.cfg.get()),
+                        "cred": env.scanner._cred_sig(env.cfg.get()), "error": None},
+            "ok": {"total_bytes": sum(self.listed.values()), "objects": 3000, "truncated": True, "pages": 3,
+                   "folders": [{"name": n, "bytes": b, "objects": o} for n, (b, o) in sums(self.listed).items()],
+                   "folders_total": len(sums(self.listed)), "other": {"folders": 1, "bytes": 1, "objects": 1},
+                   "started_at": NOW - 600, "finished_at": NOW - 597, "duration_s": 3.0, "requests": 3,
+                   "endpoint": ENDPOINT, "max_pages": 3, "growth_bytes_per_day": None}}})
+
+    def tearDown(self):
+        self.env.close()
+        self.tmp.cleanup()
+
+    def test_from_truncated_points_only(self):
+        env = self.env
+
+        def look():
+            return (env.scanner.status(env.cfg.get(), env.now[0])["buckets"][0],
+                    env.scanner.history(env.cfg.get(), 0)["demo-bucket"])
+        b, points = look()
+        self.assertEqual((b["state"], b["scan"]["objects"], b["scan"]["truncated"], b["scan"]["rounds"], b["pass"]),
+                         ("ok", 3000, True, 1, None))
+        self.assertTrue(all(f["truncated"] for f in b["scan"]["folders"] + [b["scan"]["other"]]))  # it may be any
+        self.assertEqual((len(points), all(p["truncated"] for p in points)), (20, True))
+        self.assertEqual(b["next_at"], NOW + 1200)  # at its usual time, not at once
+        env.now[0] = b["next_at"]
+        env.scanner._tick()
+        b, points = look()
+        self.assertEqual((b["scan"]["objects"], b["scan"]["truncated"], b["pass"]["pages"]), (3000, True, 3))
+        self.assertEqual(sum(f["truncated"] for f in b["scan"]["folders"]), 2)  # now it is known which
+        self.assertEqual((len(points), b["pass"]["progress"]), (20, None))
+        for objects in (6000, 8000):
+            env.pass_time(60)
+            env.scanner._tick()
+            b, points = look()
+            self.assertEqual(b["scan"]["objects"], objects)
+        self.assertEqual((b["scan"]["truncated"], b["scan"]["total_bytes"]), (False, sum(self.bucket.objects.values())))
+        self.assertEqual(points, [{"t": NOW + 1200, "bytes": b["scan"]["total_bytes"], "objects": 8000,
+                                   "truncated": False}])  # the lower bounds are gone
+        self.assertIsNone(b["scan"]["growth_bytes_per_day"])
+        # Lower bounds a panel of version 0.4.0 adds later are left out as well.
+        env.store.add_aoss_sample(env.now[0] + 1, "demo-bucket", 1, 1, True)
+        self.assertEqual(look()[1], points)
+        self.assertEqual(env.scanner.history(env.cfg.get(), env.now[0])["demo-bucket"], [])
+        env.pass_time(7 * 3600)
+        self.bucket.put("project-a/new", 7 * 10 ** 9)
+        for _ in range(3):
+            env.scanner._tick()
+            env.pass_time(60)
+        b, points = look()
+        self.assertEqual(len(points), 2)
+        days = (points[1]["t"] - points[0]["t"]) / 86400
+        self.assertAlmostEqual(b["scan"]["growth_bytes_per_day"], 7e9 / days, delta=1)
+
+    def test_what_saw_more_is_shown(self):
+        env = self.env
+        env.cfg.update({"aoss": {"max_pages": 2}})
+        env.now[0] = NOW + 1200
+        seen = []
+        for _ in range(4):
+            env.scanner._tick()
+            b = env.scanner.status(env.cfg.get(), env.now[0])["buckets"][0]
+            seen.append((b["scan"]["objects"], b["scan"]["truncated"]))
+            env.pass_time(60)
+        self.assertEqual(seen, [(3000, True), (4000, True), (6000, True), (8000, False)])
+
+    def test_small_bucket_stays_complete(self):
+        env = self.env
+        state = env.store.kv_get(aoss.STATE_KEY)
+        state["demo-bucket"]["ok"].update(truncated=False, other=None)
+        env.store.kv_set(aoss.STATE_KEY, state)
+        b = env.scanner.status(env.cfg.get(), NOW)["buckets"][0]
+        self.assertFalse(any(f["truncated"] for f in b["scan"]["folders"]) or b["scan"]["other"] or b["stale"])
+        self.assertEqual(b["scan"]["rounds"], 1)
+        self.assertEqual(env.scanner.history(env.cfg.get(), 0)["demo-bucket"], [])
+
+
+class PaceTests(unittest.TestCase):
+    """How far apart two passes over a bucket start."""
+
+    def every(self, pages, poll_seconds=1800, max_pages=40):
+        return aoss.pass_interval({"poll_seconds": poll_seconds, "max_pages": max_pages}, pages)
+
+    def test_interval_by_size(self):
+        self.assertEqual([self.every(n) for n in (0, 1, 13, 40)], [1800] * 4)
+        self.assertEqual(self.every(65), 65 * 45)
+        self.assertEqual(self.every(1000), 45000)  # a million objects: 12.5 hours
+
+    def test_requests_in_a_month(self):
+        month = 30 * 86400
+        for max_pages, most in ((40, 57600), (20, 28800)):  # what 0.4.0 used with these settings
+            for pages in (1, 10, 39, 41, 65, 1000, 20000):
+                self.assertLessEqual(pages * month / self.every(pages, max_pages=max_pages), most + 1)
+
+    def test_other_settings(self):
+        self.assertEqual(self.every(13, poll_seconds=300, max_pages=20), 300)
+        self.assertEqual(self.every(300, max_pages=1000), 1800)
+        self.assertEqual(self.every(1000, poll_seconds=86400), 86400 + 3600)  # once a day, not once in 25 days
+        self.assertEqual(self.every(65, max_pages=2), 65 * 90)
 
 
 class CredentialsFileTests(unittest.TestCase):
@@ -758,16 +1681,16 @@ class DemoTests(unittest.TestCase):
     def test_demo_buckets(self):
         opener = demo.FakeAossOpener(clock=lambda: NOW)
         client = aoss.AossClient(ENDPOINT, "cn-sh-01b", demo.demo_aoss_credentials(), opener=opener, clock=lambda: NOW)
-        r = aoss.scan_bucket(client, "demo-bucket", "", max_pages=20)
+        r = listing(client, "demo-bucket")
         world = demo.DemoAoss()
         n = world.count("demo-bucket", NOW)
         self.assertEqual((r["objects"], r["truncated"], r["total_bytes"]), (n, False, world.totals("demo-bucket", n)))
         names = {f["name"] for f in r["folders"]}
         self.assertIn("中文 资料/", names)  # URL-encoded in the reply, decoded by the parser
         self.assertIn("", names)
-        r = aoss.scan_bucket(client, "demo-archive", "", max_pages=20)
+        r = listing(client, "demo-archive")
         self.assertEqual((r["objects"], r["truncated"]), (20000, True))
-        r = aoss.scan_bucket(client, "demo-bucket", "datasets/", max_pages=20)
+        r = listing(client, "demo-bucket", "datasets/")
         self.assertTrue(r["objects"] > 0 and all(f["name"].startswith("run-") for f in r["folders"]))
         for bucket, kind in (("demo-locked", "denied"), ("no-such-bucket", "no_bucket")):
             with self.assertRaises(aoss.AossError) as ctx:
@@ -784,11 +1707,40 @@ class DemoTests(unittest.TestCase):
             try:
                 self.assertEqual(demo.seed_aoss_history(store, NOW), 7 * 48 * 2)
                 self.assertEqual(demo.seed_aoss_history(store, NOW), 0)
-                archive = store.aoss_samples_since(0, "demo-archive")
-                self.assertTrue(all(s["truncated"] for s in archive))
-                self.assertFalse(any(s["truncated"] for s in store.aoss_samples_since(0, "demo-bucket")))
+                # Totals of complete passes, for the bucket that takes several rounds as well.
+                world, archive = demo.DemoAoss(), store.aoss_samples_since(0, "demo-archive")
+                self.assertFalse(any(s["truncated"] for s in store.aoss_samples_since(0)))
+                self.assertEqual([s["objects"] for s in archive], [world.count("demo-archive", s["t"]) for s in archive])
             finally:
                 store.close()
+
+    def test_rounds_in_the_demo(self):
+        """What a visitor of the demo sees: one bucket complete at once, a larger one after a few
+        rounds. Its keys come in no order, so a pass goes on with the token alone."""
+        with tempfile.TemporaryDirectory() as d:
+            env = ScannerEnv(d, buckets=("demo-bucket", "demo-archive", "demo-locked"))
+            env.opener = demo.FakeAossOpener(clock=lambda: env.now[0])
+            env.scanner = scanner = env.make(credentials=demo.demo_aoss_credentials, demo=True)
+            world = demo.DemoAoss()
+            try:
+                views = []
+                while not views or views[-1][1]["pass"]:
+                    scanner._tick()
+                    views.append(scanner.status(env.cfg.get(), env.now[0])["buckets"])
+                    env.pass_time(aoss.ROUND_PAUSE)
+                small, large, locked = views[0]
+                self.assertEqual([b["state"] for b in views[0]], ["ok", "ok", "error"])
+                self.assertEqual((small["scan"]["truncated"], small["pass"], locked["scan"]), (False, None, None))
+                self.assertEqual((large["scan"]["truncated"], large["scan"]["objects"], large["pass"]["at"]),
+                                 (True, 1000 * env.cfg.get()["aoss"]["max_pages"], None))
+                self.assertTrue(all(f["truncated"] for f in large["scan"]["folders"]))
+                scan = views[-1][1]["scan"]
+                self.assertIn(len(views), (2, 3))
+                self.assertEqual((scan["truncated"], scan["rounds"]), (False, len(views)))
+                self.assertEqual(scan["total_bytes"], world.totals("demo-archive", scan["objects"]))
+                self.assertTrue(41000 <= scan["objects"] < 50000)
+            finally:
+                env.close()
 
 
 
@@ -1156,7 +2108,7 @@ class KeyCommandTests(unittest.TestCase):
 
 
 class NetworkHintTests(unittest.TestCase):
-    def fail(self, exc, path_style=False, bucket="demo-bucket"):
+    def refused(self, exc, path_style=False, bucket="demo-bucket"):
         def respond(req):
             raise exc
         client = aoss.AossClient(ENDPOINT, "cn-sh-01b", CREDS, path_style=path_style, opener=FakeOpener(respond))
@@ -1166,27 +2118,27 @@ class NetworkHintTests(unittest.TestCase):
 
     def test_errors_name_the_host_contacted(self):
         dns = urllib.error.URLError(socket.gaierror(8, "nodename nor servname provided"))
-        e = self.fail(dns)
+        e = self.refused(dns)
         self.assertIn("连不上 demo-bucket.aoss.cn-sh-01b.sensecoreapi-oss.cn", e.hint)
-        self.assertIn("用路径方式访问桶", e.hint)
+        self.assertIn("用路径方式访问", e.hint)
         for kw in ({"path_style": True}, {"bucket": "demo.bucket"}):
-            e = self.fail(dns, **kw)
-            self.assertIn("连不上 aoss.cn-sh-01b.sensecoreapi-oss.cn：", e.hint)
-            self.assertNotIn("用路径方式访问桶", e.hint)
+            e = self.refused(dns, **kw)
+            self.assertIn("连不上 aoss.cn-sh-01b.sensecoreapi-oss.cn，", e.hint)
+            self.assertNotIn("用路径方式访问", e.hint)
         # Refused connections are not a name problem.
-        e = self.fail(urllib.error.URLError(ConnectionRefusedError(61, "refused")))
-        self.assertNotIn("用路径方式访问桶", e.hint)
-        e = self.fail(socket.timeout("timed out"))
+        e = self.refused(urllib.error.URLError(ConnectionRefusedError(61, "refused")))
+        self.assertNotIn("用路径方式访问", e.hint)
+        e = self.refused(socket.timeout("timed out"))
         self.assertIn("demo-bucket.aoss.cn-sh-01b.sensecoreapi-oss.cn", e.hint)
 
     def test_tls_hint(self):
         bad = urllib.error.URLError(ssl.SSLCertVerificationError(1, "certificate verify failed"))
-        e = self.fail(bad)
+        e = self.refused(bad)
         self.assertIn("demo-bucket.aoss.cn-sh-01b.sensecoreapi-oss.cn", e.hint)
-        self.assertIn("打开“用路径方式访问桶”再试", e.hint)
+        self.assertIn("打开“用路径方式访问”再试", e.hint)
         self.assertIn("Install Certificates.command", e.hint)
         self.assertNotIn("桶名里有点", e.hint)
-        e = self.fail(bad, path_style=True)
+        e = self.refused(bad, path_style=True)
         self.assertNotIn("路径方式", e.hint)
         self.assertIn("根证书", e.hint)
 

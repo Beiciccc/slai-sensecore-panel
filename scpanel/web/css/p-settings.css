@@ -1,0 +1,261 @@
+/* 设置: the list of the sections at the left, and beside it a plate for each: what is known about it now, and its settings, whose
+ * controls all begin at one edge. The rows, fields and tokens of parts/form.js are drawn here as well; 开始使用 uses them too. */
+
+.p-settings { grid-template-columns: 13.6rem minmax(0, 1fr); align-items: start; }
+/* Usually the settings are there before anybody could read that they are being read. */
+.set-none { min-height: 40rem; }
+.set-none .lead { animation: appear .3s .35s both; }
+
+/* --------------------------------------------------- the list of the sections */
+
+.set-toc { position: sticky; top: var(--bar); display: grid; gap: .1rem; }
+/* The search is a line of the list; it becomes a field when somebody comes near. */
+.set-toc .search { width: 100%; height: 3rem; border-radius: .3rem; }
+.set-toc .search:not(:hover, :focus-within, :has(input:not(:placeholder-shown))) { background: none; box-shadow: none; }
+.set-toc .search input { width: 0; flex: 1; }
+.set-toc .search:focus-within { outline-offset: -2px; }
+/* The chosen one is a small plate, as in the menu of the pages. */
+.set-toc button { display: flex; align-items: center; gap: .7rem; height: 2.9rem; padding: 0 1rem; border-radius: .35rem; font-size: 1.3rem; font-weight: 500; white-space: nowrap; transition: opacity .15s; }
+.set-toc button:hover { background: var(--hover); }
+.set-toc button[aria-current] { background: linear-gradient(var(--pan0), var(--pan1)); box-shadow: var(--rim), var(--drop); font-weight: 640; }
+.set-toc button:disabled { opacity: .35; background: none; box-shadow: none; }
+.set-toc i { width: .6rem; height: .6rem; margin-left: auto; background: var(--pick); }
+
+/* ------------------------------------------------------------- a section */
+
+.set-form { display: grid; gap: var(--gap); min-width: 0; }
+.set-part, .set-projects { scroll-margin-top: var(--bar); }
+.set-part { display: grid; grid-template-columns: 19rem minmax(0, 1fr); column-gap: 2.6rem; padding: 1.6rem var(--pad) 1.2rem; }
+/* What is known about it stays beside the settings while they go by. */
+.set-part > .panel-head { position: sticky; top: calc(var(--bar) + 1.6rem); display: block; align-self: start; margin: 0; white-space: normal; }
+.set-part > .panel-head h3 { font-size: 1.9rem; font-weight: 640; line-height: 1.35; }
+.set-part > .panel-head .panel-end { display: grid; justify-items: start; gap: .4rem; margin: 1.2rem 0 .6rem; color: var(--ink-2); -webkit-user-select: text; user-select: text; }
+.set-part > .panel-head .fig { color: var(--ink); }
+.set-part > .panel-head .btn { margin-top: .8rem; color: var(--ink); }
+.set-fault { display: flex; align-items: flex-start; gap: .7rem; color: var(--ink); overflow-wrap: anywhere; text-wrap: pretty; }
+.btn + .set-fault { margin-top: .6rem; }
+.set-version { color: var(--ink); font-size: 2rem; font-weight: 640; line-height: 1.2; font-variant-numeric: tabular-nums; }
+
+/* ------------------------------------------------------------------ rows */
+
+/* What it is called, the control, and behind it what is known. The second column is as wide as a field for a number, so the third begins at one
+ * edge as well; what is wider than that goes on into it. */
+.set-rows { display: grid; align-content: start; min-width: 0; }
+.set-row { position: relative; display: grid; grid-template-columns: min(44.6rem, 56%) 11rem minmax(0, 1fr); align-items: center; column-gap: 1.2rem; min-height: 4.4rem; padding: .5rem 0; border-top: 1px solid var(--line); }
+.set-rows > .set-row:first-child { border-top: 0; margin-top: -.9rem; }
+.set-row.is-plain .set-text { grid-column: 1 / -1; }
+.set-text { display: block; min-width: 0; }
+.set-name { display: flex; align-items: center; gap: .7rem; font-size: 1.3rem; font-weight: 500; }
+.set-row.is-changed .set-name::after { content: ""; width: .6rem; height: .6rem; background: var(--pick); }
+.set-note { display: block; color: var(--ink-2); font-size: 1.2rem; overflow-wrap: anywhere; text-wrap: pretty; }
+.set-note > .ic { display: inline-block; width: 1.4rem; height: 1.4rem; margin: -.2rem .4rem 0 0; vertical-align: middle; }
+.set-end { grid-column: 2 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: .6rem 1.2rem; min-width: 0; }
+.set-words { color: var(--ink-2); font-size: 1.2rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.set-back { padding: .2rem 0; border-radius: .3rem; color: var(--ink-2); font-size: 1.2rem; white-space: nowrap; text-decoration: underline; text-decoration-color: var(--line-2); text-underline-offset: .3rem; }
+.set-back:hover { color: var(--ink); }
+.set-wrong { grid-column: 2 / -1; display: flex; align-items: flex-start; gap: .7rem; padding: .7rem 0 .2rem; font-size: 1.2rem; line-height: 1.55; }
+.set-wrong .ic { width: 1.8rem; height: 1.8rem; color: var(--crit); }
+.set-wrong.is-warning .ic { color: var(--warn); }
+.set-rows > .set-wrong { padding-bottom: 1rem; }
+
+.set-row.is-switch .toggle { grid-column: 1 / -1; display: grid; grid-template-columns: subgrid; }
+.set-row.is-switch .toggle > span:last-child { display: contents; }
+.set-row.is-switch .toggle-track { grid-area: 1 / 2; }
+.set-row.is-switch .set-text { grid-area: 1 / 1; }
+.set-row.is-switch .set-words { grid-area: 1 / 3; }
+
+/* The way here was an address or the search. */
+.set-row.is-lit { isolation: isolate; }
+.set-row.is-lit::before { content: ""; position: absolute; z-index: -1; inset: 0 -.8rem; border-radius: .3rem; background: var(--pick-soft); animation: lit 2.4s both; }
+@keyframes lit { 0%, 45% { opacity: 1; } 100% { opacity: 0; } }
+
+/* What a switch would have sent, on one scale; the figure stands at the end of its bar. */
+.set-rows { --often: 15rem; }
+.set-often { display: flex; align-items: center; gap: .4rem; color: var(--ink-2); font-size: 1.2rem; white-space: nowrap; }
+.set-often > i { flex: none; width: calc(var(--often) * var(--n)); height: 1rem; min-width: .2rem; margin-right: .4rem; border-radius: .15rem; background: var(--m2); transition: width .35s var(--ease); }
+.set-often b { color: var(--ink); font-size: 1.3rem; font-weight: 640; font-variant-numeric: tabular-nums; }
+.set-often.is-off > i { background: none; box-shadow: inset 0 0 0 1px var(--ink-3); }
+.set-often.is-off b { color: var(--ink-2); font-weight: 400; }
+.set-row .seg small { color: var(--ink-3); font-size: 1.2rem; font-weight: 400; font-variant-numeric: tabular-nums; }
+.set-row .seg [aria-checked="true"] small { color: var(--ink-2); }
+
+.set-fold { position: relative; display: flex; gap: .5rem; margin-left: -.4rem; padding: 1rem 0; border-radius: .3rem; color: var(--ink-2); font-weight: 500; line-height: 2rem; text-align: start; }
+.set-fold::before { content: ""; position: absolute; top: 0; left: .4rem; right: 0; height: 1px; background: var(--line); }
+.set-fold:hover { color: var(--ink); }
+.set-fold .ic { height: 2rem; transition: transform .2s var(--ease); }
+.set-fold[aria-expanded="true"] .ic { transform: rotate(90deg); }
+.set-fold > span > span { display: inline-block; }        /* a line ends with a whole name */
+
+/* ---------------------------------------------------------------- fields */
+
+.set-field { display: inline-flex; align-items: center; width: 28rem; max-width: 100%; height: 3.1rem; padding: 0 1.1rem; border-radius: .3rem; background: var(--well); box-shadow: var(--cut); }
+.set-field input { flex: 1; height: 100%; text-overflow: ellipsis; }
+.set-field.is-wide { width: 38rem; }
+.set-field.is-number { width: 11rem; }
+.set-field.is-number input { text-align: right; font-weight: 640; font-variant-numeric: tabular-nums; }
+.set-field.is-number span { margin-left: .5rem; color: var(--ink-2); white-space: nowrap; }
+
+.set-tokens { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; min-width: 0; min-height: 3.1rem; padding: .4rem; border-radius: .3rem; background: var(--well); box-shadow: var(--cut); }
+.set-end > .set-tokens { width: 44rem; max-width: 100%; }
+/* The place for one more is a plus until somebody writes there. */
+.set-tokens input { flex: 0 0 2.3rem; width: 0; min-width: 0; height: 2.3rem; padding: 0; border-radius: .2rem; font: 500 1.2rem var(--mono); text-align: center; }
+.set-tokens input:hover { background: var(--hover); }
+.set-tokens input:is(:focus, :not(:placeholder-shown)), .set-tokens:not(:has(.set-token)) input { flex: 1 1 6rem; padding: 0 .6rem; background: none; text-align: left; }
+.set-token { display: inline-flex; align-items: center; max-width: 100%; height: 2.3rem; padding-left: .8rem; border-radius: .2rem; background: var(--thumb0); box-shadow: var(--lift); font: 500 1.2rem var(--mono); white-space: nowrap; }
+.set-token button { display: grid; place-items: center; width: 2.1rem; height: 2.3rem; border-radius: .2rem; color: var(--ink-2); }
+.set-token button:hover { color: var(--ink); }
+.set-token .ic { width: 1.2rem; height: 1.2rem; stroke-width: 2; }
+
+:is(.set-field, .set-tokens) input::placeholder { color: var(--ink-3); opacity: 1; }
+:is(.set-field, .set-tokens) input:focus-visible { outline: none; }
+:is(.set-field, .set-tokens):focus-within { outline: 2px solid var(--pick); outline-offset: 2px; }
+.set-tokens:has(button:focus-visible) { outline: none; }
+:is(.set-field, .set-tokens):has([aria-invalid="true"]) { box-shadow: inset 0 0 0 1.5px var(--crit); }
+
+.set-cmd { display: inline-flex; align-items: center; gap: 1rem; max-width: 100%; min-height: 3.1rem; padding: .4rem 1rem .4rem 1.1rem; border-radius: .3rem; background: var(--well); box-shadow: var(--cut); font: 500 1.2rem var(--mono); overflow-wrap: anywhere; text-align: left; -webkit-user-select: text; user-select: text; }
+.set-cmd .ic { width: 1.5rem; height: 1.5rem; color: var(--ink-2); }
+.set-cmd:hover .ic { color: var(--ink); }
+
+/* -------------------------------------------------- what is not saved yet */
+
+.set-save { position: sticky; bottom: 1.6rem; z-index: 15; justify-self: center; display: flex; align-items: center; gap: 1.2rem; max-width: 100%; height: 5rem; padding: 0 1rem 0 2rem; border-radius: var(--r); background: var(--pop); box-shadow: var(--float); white-space: nowrap; animation: toast .34s var(--spring); }
+.set-save > .ic { color: var(--crit); }
+.set-save > span { min-width: 0; margin-right: 1rem; overflow: hidden; text-overflow: ellipsis; color: var(--ink-2); }
+body:has(.set-save) .toasts { bottom: 8rem; }
+
+/* --------------------------------------------------------------- 项目 */
+
+.set-projects { padding: 1.3rem 1.6rem 1.1rem; }
+.set-projects > .panel-head { align-items: flex-start; margin-bottom: 0; }
+.set-projects > .panel-head .panel-end { align-self: flex-start; padding-top: .3rem; }
+/* What has no room beside the figure goes to a second line, out of sight. */
+.set-projects .lead { flex: 1; flex-wrap: wrap; align-content: flex-start; min-width: 0; height: 7.6rem; overflow: hidden; row-gap: 3rem; margin-left: -.5rem; padding-left: .5rem; }
+.set-projects .lead > .is-word { margin-top: 1.7rem; }                    /* its line is that of the figures */
+.set-projects > .set-wrong { flex: none; padding: 0 0 1.2rem; }
+.rule-none { padding: .6rem 0 1rem; color: var(--ink-2); }
+
+/* A rule is a lane: what it is called and what it catches at the left, the runs it catches in a basin beside it. All cells
+ * are drawn by one canvas that lies over the basins. */
+.rules { position: relative; margin: 0 -.8rem; }
+.rules.is-over { cursor: pointer; }
+.rule-cells { position: absolute; inset: 0; pointer-events: none; }
+.rule { --basin: 4; display: grid; grid-template-columns: 2.2rem 23rem 6.4rem minmax(0, 1fr) 17.2rem 2.8rem; align-items: center; column-gap: 1rem; padding: .4rem .8rem; border-radius: .3rem; }
+.rules:not(.is-bare, .is-coming, :has(.rule-names p)) .rule { grid-template-columns: 2.2rem 23rem 6.4rem minmax(0, 1fr) 2.8rem; }
+.rules:not(.is-coming, :has(.rule-names p)) .rule-names { display: none; }
+/* However many beginnings a rule has, its name, colour and figure stay beside its basin. */
+@media screen and (min-width: 961px) {
+  .rules:not(.is-bare) .rule { --row: max(5.6rem, var(--tall, 0px)); align-items: start; }
+  .rule > :is(.rule-what, .rule-names, .rule-n) { align-content: center; min-height: var(--row); }
+  .rule > .rule-dot { margin-top: calc(var(--row, 2.2rem) / 2 - 1.1rem); }
+  .rule > .more { margin-top: calc(var(--row, 2.6rem) / 2 - 1.3rem); }
+}
+.rule-dot { display: grid; place-items: center; width: 2.2rem; height: 2.2rem; border-radius: .2rem; background: var(--c); background-clip: content-box; padding: .3rem; color: var(--on-fill); }
+button.rule-dot:hover { box-shadow: inset 0 0 0 1px var(--line-2); }
+button.rule-dot[aria-invalid] { box-shadow: inset 0 0 0 1.5px var(--crit); }
+
+.rule-what { display: grid; justify-items: start; align-content: center; gap: .3rem; min-width: 0; }
+.rule-name { max-width: 100%; font-size: 1.5rem; font-weight: 640; }
+.rule-name:not(.set-field) { overflow: hidden; line-height: 2.7rem; text-overflow: ellipsis; white-space: nowrap; }
+.rule-what > small { color: var(--ink-2); font-size: 1.2rem; line-height: 2.6rem; }
+.rule-by { display: flex; align-items: center; gap: .7rem; min-height: 2.6rem; color: var(--ink-2); font-size: 1.2rem; white-space: nowrap; }
+.rule-by .btn { height: 2.2rem; padding: 0 .8rem 0 .5rem; gap: .3rem; border-radius: .2rem; font-size: 1.2rem; font-weight: 500; }
+.rule-by .btn .ic { width: 1.3rem; height: 1.3rem; color: var(--ink-2); }
+.set-before { padding-right: .4rem; color: var(--ink-2); font-size: 1.2rem; white-space: nowrap; }
+.rule .set-field { width: calc(100% + .6rem); height: 2.7rem; margin-left: -.6rem; padding: 0 .6rem; }
+.rule .set-field input { font-weight: 640; }
+.rule .set-tokens { width: calc(100% + .6rem); min-height: 2.6rem; margin-left: -.6rem; padding: .1rem 0 .1rem .6rem; gap: .3rem; }
+.rule .set-token { height: 2.2rem; }
+.rule .set-token button { height: 2.2rem; }
+.rule .set-tokens input { height: 2.2rem; }
+/* The fields of a lane look like text until somebody comes near. */
+.rule :is(.set-field, .set-tokens) { background: none; box-shadow: none; transition: background-color .15s, box-shadow .15s; }
+.rule .set-field:is(:hover, :focus-within) { background: var(--well); box-shadow: var(--cut); }
+
+.rule-well { position: relative; height: max(5.6rem, var(--tall, 0px)); border-radius: var(--r-tray); background: var(--well); box-shadow: var(--cut); overflow: hidden; }
+/* Why a basin is empty, and what could go into it. */
+.rule-eg { position: absolute; inset: 50% 0 auto; display: flex; flex-wrap: wrap; align-items: center; gap: 1rem .6rem; height: 3.3rem; margin-top: -1.65rem; padding: .3rem 1.2rem; overflow: hidden; color: var(--ink-2); font-size: 1.2rem; white-space: nowrap; }   /* what has no room goes to a second line, out of sight */
+.rule-eg p { max-width: 100%; margin-right: .4rem; overflow: hidden; text-overflow: ellipsis; line-height: 2.7rem; }
+:is(.rule-eg, .rule-left) .btn { flex: none; height: 2.7rem; padding: 0 1rem 0 .7rem; gap: .5rem; font-size: 1.2rem; font-weight: 500; }
+:is(.rule-eg, .rule-left) .btn .ic { width: 1.4rem; height: 1.4rem; color: var(--ink-2); }
+:is(.rule-eg, .rule-left) small { margin-left: .2rem; color: var(--ink-2); font-size: 1.2rem; font-variant-numeric: tabular-nums; }
+
+/* Some of the names a group holds; the beginning it goes by stands out. */
+.rule-names { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; color: var(--ink-3); font: 400 1.2rem/1.6rem var(--mono); }
+.rule-names p { display: flex; white-space: pre; }
+.rule-names b { flex: none; color: var(--ink); font-weight: 500; }
+.rule-names .is-said { color: var(--ink-2); font-family: var(--font); }
+
+.rule-n { display: grid; justify-items: end; gap: .1rem; border-radius: .2rem; white-space: nowrap; }
+.rule-n b { font-size: 2rem; line-height: 1.1; }
+.rule-n small { min-height: 1.6rem; color: var(--ink-2); line-height: 1.3; }
+a.rule-n:hover b { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: .3rem; }
+.rule .set-wrong { grid-column: 2 / -1; padding: .5rem 0 .1rem; }
+
+/* What no rule catches, by the beginning of the names: a click makes a project of it. */
+.rule-left { grid-column: var(--basin) / -1; display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; padding: .8rem 0 .6rem; }
+.rule-left > span:first-child { margin-right: .4rem; color: var(--ink-2); font-size: 1.2rem; }
+.rule-left .btn.is-lit { box-shadow: inset 0 0 0 1px var(--pick), var(--lift); }
+.rule-odd { display: inline-flex; align-items: center; gap: .5rem; height: 2.7rem; padding: 0 .7rem; color: var(--ink-2); font-size: 1.2rem; }
+
+/* One more, where it will stand, and what the cells are. */
+.rule.is-key { padding-block: .3rem 0; }
+.rule-add { grid-column: 1 / 3; justify-self: start; display: grid; grid-template-columns: 2.2rem auto; align-items: center; column-gap: 1rem; height: 3rem; padding-right: 1rem; border-radius: .3rem; font-weight: 640; }
+.rule-add:hover { background: var(--hover); }
+.rule-add .ic { justify-self: center; width: 1.6rem; height: 1.6rem; }
+.rule-key { grid-column: var(--basin) / -1; display: flex; flex-wrap: wrap; align-items: center; gap: .2rem 1.8rem; color: var(--ink-2); font-size: 1.2rem; line-height: 2.2rem; white-space: nowrap; }
+.rule-key span { display: inline-flex; align-items: center; gap: .6rem; }
+.rules.is-solid .if-cells, .rules:not(.is-solid) .if-solid { display: none; }
+.rule-key b { color: var(--ink); font-weight: 500; }
+.rule-key i { width: 1rem; height: 1rem; border-radius: .15rem; background: var(--c); }
+.rule-key .rule-hues { gap: .2rem; }                  /* what runs has the colour of its project */
+.rule-key .is-wait { background: none; box-shadow: inset 0 0 0 1.25px var(--ink-2); }
+.rule-key .is-past { width: 3.4rem; background: linear-gradient(90deg, var(--m1) 1rem, transparent 0 1.2rem, var(--m2) 0 2.2rem, transparent 0 2.4rem, var(--m3) 0); }
+
+.pop:has(.rule-colours) { padding: .6rem; }
+.rule-colours { display: grid; grid-template-columns: repeat(2, 13.4rem); grid-auto-flow: column; grid-template-rows: repeat(4, 3.4rem); gap: .1rem .4rem; }
+.rule-colours button { display: flex; align-items: center; gap: .9rem; min-width: 0; padding: 0 1rem 0 .6rem; border-radius: .3rem; color: var(--ink-2); }
+.rule-colours button:hover { background: var(--press); color: var(--ink); }
+.rule-colours button[aria-checked="true"] { color: var(--ink); font-weight: 640; }
+.rule-colours .rule-dot { flex: none; }
+.rule-colours span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* --------------------------------------------------------------- 自检 */
+
+.set-row.is-check { align-items: baseline; align-content: center; min-height: 3.8rem; }
+.is-check .set-name { align-items: baseline; }
+.is-check .set-name .lv { align-self: center; }
+.set-is { grid-column: 2 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: .6rem 1.2rem; min-width: 0; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.set-is > p { width: 100%; overflow-wrap: anywhere; }
+.is-bad .set-is > p:first-child { color: var(--ink); }
+
+/* --------------------------------------------------------- less room */
+
+@media screen and (min-width: 1700px) { .set-rows { --often: 24rem; } }
+@media screen and (max-width: 1239px) {
+  .p-settings { grid-template-columns: minmax(0, 1fr); }
+  .set-toc { z-index: 14; grid-auto-flow: column; justify-content: start; align-items: center; margin: 0 calc(-1 * var(--edge)) -.4rem 0; padding-bottom: .8rem; background: var(--win0); overflow-x: auto; scrollbar-width: none; }
+  .set-toc .search { margin: 0 .6rem 0 0; width: 15rem; }
+  .set-part, .set-projects { scroll-margin-top: calc(var(--bar) + 4rem); }
+  .set-part > .panel-head { top: calc(var(--bar) + 5.6rem); }
+  .set-rows { --often: 13rem; }
+  .rule { grid-template-columns: 2.2rem 23rem 6.4rem minmax(0, 1fr) 2.8rem; }
+  .rule-names { display: none; }
+}
+@media screen and (max-width: 1349px) { .set-row .seg small { display: none; } }
+@media screen and (min-width: 1200px) and (max-width: 1319px) { .set-rows { --often: 10rem; } }
+@media screen and (max-width: 1100px) {
+  .set-part { grid-template-columns: 17rem minmax(0, 1fr); column-gap: 2.6rem; }
+  .set-rows { --often: 11rem; }
+}
+/* A lane becomes two lines: what it is called and catches, and the basin across the whole width below. */
+@media screen and (max-width: 960px) {
+  .set-rows { --often: 6rem; }
+  .rule { --basin: 2; grid-template-columns: 2.2rem minmax(0, 1fr) auto 2.8rem; row-gap: .5rem; padding-block: .6rem; }
+  .rule-what { grid-template-columns: 17rem minmax(0, 1fr); align-items: center; column-gap: 1.6rem; }
+  .rule-well { grid-area: 2 / 2 / auto / -1; }
+  .rule-n { display: flex; align-items: baseline; justify-content: flex-end; gap: .5rem; }
+}
+/* Without a single run a rule is one line: its name, and what it will catch. */
+.rules.is-bare .rule { grid-template-columns: 2.2rem minmax(0, 72rem) 2.8rem; row-gap: 0; padding-block: .3rem; }
+.is-bare :is(.rule-well, .rule-names, .rule-n) { display: none; }
+.is-bare .rule-what { grid-template-columns: 20rem minmax(0, 1fr); align-items: center; column-gap: 1.6rem; }

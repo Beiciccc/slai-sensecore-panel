@@ -59,7 +59,7 @@ echo "==> 编译 ${EXEC_NAME} ${VERSION}（${ARCHS}）"
 slices=()
 for arch in $ARCHS; do
     swift_compile -O -swift-version 5 -sdk "$SDK" -target "$arch-apple-macos$MIN_MACOS" \
-        -framework AppKit -framework WebKit -framework ServiceManagement -framework UserNotifications \
+        -framework AppKit -framework PDFKit -framework WebKit -framework ServiceManagement -framework UserNotifications \
         -o "$BUILD_DIR/$EXEC_NAME-$arch" "$MACOS_DIR/main.swift"
     slices+=("$BUILD_DIR/$EXEC_NAME-$arch")
 done

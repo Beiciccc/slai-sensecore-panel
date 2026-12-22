@@ -1,5 +1,7 @@
+import errno
 import json
 import os
+import re
 import stat
 import tempfile
 import unittest
@@ -35,7 +37,8 @@ class ValidationTests(unittest.TestCase):
         bad = [{"poll_seconds": 14}, {"poll_seconds": 601}, {"cci_poll_seconds": 29}, {"afs_poll_seconds": 59},
                {"history_hours": 73}, {"history_hours": 0}, {"retention_days": 91}, {"poll_seconds": True},
                {"poll_seconds": "abc"}, {"poll_seconds": 30.5}, {"notify": {"afs_warn_pct": 0}},
-               {"notify": {"source_error_cycles": 0}}, {"port": 70000}]
+               {"notify": {"source_error_cycles": 0}}, {"port": 70000}, {"poll_seconds": "9" * 5000},
+               {"notify": {"queue_long_minutes": "-" + "1" * 5000}}]
         for patch in bad:
             with self.assertRaises(ConfigError, msg=str(patch)):
                 apply_patch(self.base, patch)
@@ -47,6 +50,59 @@ class ValidationTests(unittest.TestCase):
         for patch in bad:
             with self.assertRaises(ConfigError, msg=str(patch)):
                 apply_patch(self.base, patch)
+
+    def test_half_an_emoji(self):
+        """JSON can carry one, but it can be neither written nor sent."""
+        half, rule = "x\ud83d", {"name": "Agent", "prefixes": ["agent-"]}
+        for patch in ({"projects": [dict(rule, name=half)]}, {"projects": [dict(rule, prefixes=[half])]},
+                      {"projects": [dict(rule, id=half)]}, {"ui": {"note": half}}, {"ui": {half: 1}},
+                      {"aoss": {"credentials_file": "/tmp/" + half}}, {"aoss": {"buckets": ["demo-bucket/" + half]}},
+                      {"aoss": {"profile": half}}, {"pool": {"dir": "/tmp/" + half}}, {"sco_path": "/opt/%s/sco" % half},
+                      {"workspace": half}, {"profile": half}):
+            with self.assertRaises(ConfigError, msg=ascii(patch)):
+                apply_patch(self.base, patch)
+            self.assertEqual(config.from_file_data(dict(patch, notify=self.base["notify"])), self.base, ascii(patch))
+        self.assertEqual(apply_patch(self.base, {"ui": {"note": "\U0001f642"}})["ui"], {"note": "\U0001f642"})
+
+    def test_messages_begin_with_what_the_page_calls_the_setting(self):
+        for patch, begin in (({"workspace": "ws name"}, "工作空间只能有"), ({"user_name": "a" * 129}, "账号最长 128 个字符"),
+                             ({"afs_dir": 5}, "AFS 目录必须是字符串"), ({"afs_volume_id": "xyz"}, "AFS 卷只能有"),
+                             ({"profile": "-x"}, "sco 的配置名只能有"), ({"sco_path": "/bin/s\nco"}, "sco 的位置"),
+                             ({"poll_seconds": 14}, "任务多久取一次必须在 15 到 600 之间"), ({"port": "x"}, "端口必须是整数"),
+                             ({"show_other_users": "maybe"}, "显示其他成员必须是 true 或 false"),
+                             ({"notify": {"queue_long_minutes": -1}}, "等得太久"), ({"notify": {"digest": "daily"}}, "怎么发"),
+                             ({"notify": {"gpu_idle": 5}}, "有卡没在算")):
+            with self.assertRaises(ConfigError) as ctx:
+                apply_patch(self.base, patch)
+            self.assertTrue(str(ctx.exception).startswith(begin), str(ctx.exception))
+
+    def test_messages_are_for_people(self):
+        """No words of the file or of a programming language, no parentheses."""
+        for patch in ([{key: "x"} for key in ("notify", "gpu", "aoss", "logs", "pool", "ui")]
+                      + [{"ui": ui} for ui in ({"Bad Key": 1}, {"n": 1e300}, {"n": "a\nb"}, {"n": None}, {"n": "x" * 257},
+                                               {"k%d" % i: i for i in range(49)})]
+                      + [{"projects": ["x"]}, {"notify": {"digest": "daily"}}, {"notify": {"digest": ["each"]}},
+                         {"projects": [{"name": "n", "prefixes": ["a\x00"]}]}, {"aoss": {"buckets": ["demo\x01"]}}, []]):
+            with self.assertRaises(ConfigError) as ctx:
+                apply_patch(self.base, patch)
+            text = str(ctx.exception)
+            for word in ("对象，", "必须是对象", "布尔", "字符串", "键名", "ui", "notify", "JSON", "（", "\x00", "\x01", "waves"):
+                self.assertNotIn(word, text)
+        with self.assertRaises(ConfigError) as ctx:
+            apply_patch(self.base, {"notify": {"digest": "daily"}})
+        self.assertEqual(str(ctx.exception), "怎么发只能选“逐条”、“十分钟一条”、“回收潮和失败”")
+
+    def test_every_setting_goes_by_its_name_on_the_page(self):
+        with open(os.path.join(os.path.dirname(config.__file__), "web", "js", "parts", "form.js"), encoding="utf-8") as f:
+            page = f.read()
+        nested = {"%s.%s" % (k, x) for k in config._NESTED for x in config.DEFAULTS[k]}
+        self.assertEqual(set(config._LABELS), (set(config.DEFAULTS) - set(config._NESTED) - {"projects", "ui"}) | nested)
+        for key, label in config._LABELS.items():
+            line = re.search(r"(?m)^ *'?%s'?: (.+)$" % re.escape(key), page)
+            names = re.findall(r"'([^']*[\u4e00-\u9fff][^']*)'", line.group(1)) if line else []
+            self.assertEqual(names[:1], [label], key)
+            if key == "notify.digest":
+                self.assertEqual(names[1:1 + len(config.DIGESTS)], list(config.DIGESTS.values()))
 
     def test_unknown_keys(self):
         with self.assertRaises(ConfigError):
@@ -70,14 +126,15 @@ class ValidationTests(unittest.TestCase):
         # Replaced as a whole, not merged.
         self.assertEqual(apply_patch(new, {"ui": {"theme": "light"}})["ui"], {"theme": "light"})
         self.assertEqual(apply_patch(new, {"ui": {}})["ui"], {})
-        self.assertEqual(apply_patch(self.base, {"ui": {"k%d" % i: i for i in range(24)}})["ui"]["k23"], 23)
+        self.assertEqual(apply_patch(self.base, {"ui": {"k%d" % i: i for i in range(48)}})["ui"]["k47"], 47)
+        self.assertEqual(len(apply_patch(self.base, {"ui": {"put_aside": "x" * 256}})["ui"]["put_aside"]), 256)
 
     def test_ui_rejects_bad_shapes(self):
-        bad = ["dark", ["theme"], None, {"k%d" % i: i for i in range(25)},
+        bad = ["dark", ["theme"], None, {"k%d" % i: i for i in range(49)},
                {"Theme": 1}, {"1st": 1}, {"_x": 1}, {"a-b": 1}, {"x" * 33: 1}, {"": 1}, {"theme\n": 1},
-               {"theme": None}, {"theme": {"nested": 1}}, {"theme": [1]}, {"theme": "x" * 65},
+               {"theme": None}, {"theme": {"nested": 1}}, {"theme": [1]}, {"theme": "x" * 257},
                {"theme": "a\tb"}, {"theme": "a\x00"}, {"theme": "\x7f"}, {"n": float("nan")},
-               {"n": float("inf")}]
+               {"n": float("inf")}, {"n": 1e300}, {"n": -10 ** 400}]
         for value in bad:
             with self.assertRaises(ConfigError, msg=repr(value)):
                 apply_patch(self.base, {"ui": value})
@@ -125,7 +182,7 @@ class TrustedScoTests(unittest.TestCase):
             check_trusted_sco(path)
         msg = str(ctx.exception)
         # The settings page attaches messages that start with the field label to that field.
-        self.assertTrue(msg.startswith("sco 路径"), msg)
+        self.assertTrue(msg.startswith("sco 的位置"), msg)
         self.assertIn("先退出面板", msg)
         self.assertIn("config.json", msg)
         return msg
@@ -232,7 +289,7 @@ class WindowsTrustedScoTests(unittest.TestCase):
         with self.assertRaises(ConfigError) as ctx:
             check_trusted_sco(path)
         msg = str(ctx.exception)
-        self.assertTrue(msg.startswith("sco 路径"), msg)
+        self.assertTrue(msg.startswith("sco 的位置"), msg)
         self.assertIn("config.json", msg)
         return msg
 
@@ -347,7 +404,7 @@ class StoreTests(unittest.TestCase):
     def test_corrupt_file(self):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "config.json")
-            for bad in ("{not json", "[1, 2]"):
+            for bad in ("{not json", "[1, 2]", "[" * 100000, '{"notify": ' * 100000):
                 with open(path, "w", encoding="utf-8") as f:
                     f.write(bad)
                 self.assertEqual(ConfigStore(path).get(), config.DEFAULTS)
@@ -401,6 +458,51 @@ class StoreTests(unittest.TestCase):
                 self.assertEqual(f.read(), '{"workspace": "demo-ws",')
             self.assertEqual(cs.get()["ui"], {})
 
+    def test_a_file_with_half_an_emoji(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "config.json")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write('{"workspace": "demo-ws", "ui": {"note": "\\ud83d"}, "poll_seconds": 60}')
+            cfg = ConfigStore(path).get()
+            self.assertEqual((cfg["workspace"], cfg["ui"], cfg["poll_seconds"]), ("demo-ws", {}, 60))
+
+    def test_what_cannot_be_saved(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "config.json")
+            cs = ConfigStore(path)
+            self.assertIsNone(cs.unsaved)
+            full = OSError(errno.ENOSPC, "No space left on device")
+            with mock.patch.object(config.os, "replace", side_effect=full):
+                self.assertEqual(cs.update({"poll_seconds": 77})["poll_seconds"], 77)  # it counts for now
+                self.assertIs(cs.unsaved, full)
+                cs.save_again()
+                self.assertIs(cs.unsaved, full)
+            self.assertEqual((cs.get()["poll_seconds"], ConfigStore(path).get()["poll_seconds"]), (77, 30))
+            self.assertEqual(os.listdir(d), ["config.json"])
+            cs.save_again()
+            self.assertIsNone(cs.unsaved)
+            self.assertEqual(ConfigStore(path).get()["poll_seconds"], 77)
+            # What has no form as JSON does not count at all.
+            with mock.patch.object(config, "validate_value", return_value="\ud83d"):
+                self.assertRaises(ValueError, cs.update, {"profile": "x"})
+            self.assertEqual((cs.get()["profile"], os.listdir(d)), ("", ["config.json"]))
+
+    def test_an_edit_by_hand_wins_over_what_could_not_be_saved(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "config.json")
+            cs = ConfigStore(path)
+            with mock.patch.object(config.os, "replace", side_effect=OSError(errno.ENOSPC, "No space left on device")):
+                cs.update({"poll_seconds": 77})
+            self.edit_by_hand(path, {"history_hours": 48})
+            cs.save_again()
+            self.assertEqual((cs.get()["poll_seconds"], cs.get()["history_hours"], cs.unsaved), (30, 48, None))
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("{")
+            cs.unsaved = OSError()
+            cs.save_again()  # not over a file that somebody is writing
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "{")
+
     def test_demo_defaults(self):
         with tempfile.TemporaryDirectory() as d:
             cfg = ConfigStore(os.path.join(d, "config.json"), demo=True).get()
@@ -421,16 +523,15 @@ class GpuSettingsTests(unittest.TestCase):
         g = config.DEFAULTS["gpu"]
         self.assertEqual(g, {"enabled": True, "interval_seconds": 300, "concurrency": 3, "timeout_seconds": 45,
                              "max_nodes": 64})
-        self.assertFalse(config.DEFAULTS["notify"]["gpu_idle"])
 
     def test_patch_merges_and_validates(self):
-        cfg = config.apply_patch(config.DEFAULTS, {"gpu": {"interval_seconds": 600}, "notify": {"gpu_idle": True}})
+        cfg = config.apply_patch(config.DEFAULTS, {"gpu": {"interval_seconds": 600}, "notify": {"gpu_idle": False}})
         self.assertEqual(cfg["gpu"]["interval_seconds"], 600)
         self.assertEqual(cfg["gpu"]["concurrency"], 3)  # untouched keys stay
-        self.assertTrue(cfg["notify"]["gpu_idle"])
-        for bad, text in (({"interval_seconds": 119}, "显卡采样间隔"), ({"concurrency": 7}, "显卡采样并发数"),
-                          ({"concurrency": 0}, "显卡采样并发数"), ({"timeout_seconds": 5}, "显卡采样单次超时"),
-                          ({"max_nodes": 0}, "每轮最多采样节点数"), ({"enabled": "maybe"}, "gpu.enabled"),
+        self.assertFalse(cfg["notify"]["gpu_idle"])
+        for bad, text in (({"interval_seconds": 119}, "多久读一轮"), ({"concurrency": 7}, "同时读几个任务"),
+                          ({"concurrency": 0}, "同时读几个任务"), ({"timeout_seconds": 5}, "一个任务最久等多久"),
+                          ({"max_nodes": 0}, "一轮最多读几个任务"), ({"enabled": "maybe"}, "读显卡"),
                           ({"command": "nvidia-smi"}, "未知的显卡采样设置")):
             with self.assertRaises(config.ConfigError) as ctx:
                 config.apply_patch(config.DEFAULTS, {"gpu": bad})
@@ -445,6 +546,44 @@ class GpuSettingsTests(unittest.TestCase):
         self.assertNotIn("x", cfg["gpu"])
 
 
+class NotifySettingsTests(unittest.TestCase):
+    def test_defaults(self):
+        n = config.DEFAULTS["notify"]
+        self.assertEqual((n["digest"], n["job_failed"], n["job_reclaimed"], n["gpu_idle"]), ("each", True, True, True))
+
+    def test_digest(self):
+        for way in ("each", "10min", "waves"):
+            self.assertEqual(config.apply_patch(config.DEFAULTS, {"notify": {"digest": way}})["notify"]["digest"], way)
+        for bad in ("hourly", "", None, 10, ["each"], {}):
+            with self.assertRaises(config.ConfigError, msg=repr(bad)):
+                config.apply_patch(config.DEFAULTS, {"notify": {"digest": bad}})
+            self.assertEqual(config.from_file_data({"notify": {"digest": bad}})["notify"]["digest"], "each")
+
+    def test_a_file_of_an_older_version(self):
+        """Nobody hears more or less than before because the panel is a newer one."""
+        def switches(notify):
+            n = config.from_file_data({"notify": notify})["notify"]
+            return n["job_failed"], n["job_reclaimed"], n["gpu_idle"]
+        self.assertEqual(switches({"job_failed": False, "gpu_idle": True}), (False, False, True))
+        self.assertEqual(switches({"job_failed": True, "gpu_idle": False}), (True, True, False))
+        self.assertEqual(switches({"job_failed": True}), (True, True, False))  # from before cards were read
+        self.assertEqual(switches({"job_failed": "nonsense"}), (True, True, False))
+        # What was chosen in this version stays.
+        self.assertEqual(switches({"job_failed": False, "job_reclaimed": True, "gpu_idle": False}), (False, True, False))
+        # Written by hand, without a word about notifications: an older version told nothing of idle cards.
+        for data in ({"workspace": "demo-ws"}, {"notify": None}, {"notify": "on"}, {"notify": {}}):
+            self.assertEqual(config.from_file_data(data)["notify"], dict(config.DEFAULTS["notify"], gpu_idle=False), data)
+        with tempfile.TemporaryDirectory() as d:  # a new one has them all
+            self.assertEqual(ConfigStore(os.path.join(d, "config.json")).get(), config.DEFAULTS)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "config.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"notify": {"enabled": True, "job_failed": False, "gpu_idle": False}}, f)
+            ConfigStore(path).update({"notify": {"job_failed": True}})
+            n = ConfigStore(path).get()["notify"]  # the first start has written it down: now they are two
+            self.assertEqual((n["job_failed"], n["job_reclaimed"], n["gpu_idle"]), (True, False, False))
+
+
 class AossSettingsTests(unittest.TestCase):
     def test_defaults_are_off(self):
         a = config.DEFAULTS["aoss"]
@@ -452,7 +591,7 @@ class AossSettingsTests(unittest.TestCase):
         self.assertEqual(a["buckets"], [])
         self.assertEqual(a["endpoint"], "https://aoss.cn-sh-01b.sensecoreapi-oss.cn")
         self.assertEqual((a["region"], a["profile"], a["credentials_file"]), ("cn-sh-01b", "default", ""))
-        self.assertEqual((a["poll_seconds"], a["max_pages"], a["path_style"]), (1800, 20, False))
+        self.assertEqual((a["poll_seconds"], a["max_pages"], a["path_style"]), (1800, 40, False))
 
     def test_patch_normalizes(self):
         cfg = config.apply_patch(config.DEFAULTS, {"aoss": {
@@ -482,19 +621,19 @@ class AossSettingsTests(unittest.TestCase):
 
     def test_rejects(self):
         for bad, text in (
-                ({"poll_seconds": 299}, "AOSS 扫描间隔"), ({"poll_seconds": 86401}, "AOSS 扫描间隔"),
-                ({"max_pages": 0}, "AOSS 每次最多页数"), ({"max_pages": 1001}, "AOSS 每次最多页数"),
-                ({"endpoint": "http://aoss.cn-sh-01b.sensecoreapi-oss.cn"}, "AOSS 地址"),
-                ({"endpoint": "https://aoss.cn-sh-01b.sensecoreapi-oss.cn/path"}, "AOSS 地址"),
-                ({"endpoint": "https://user@host.example"}, "AOSS 地址"), ({"endpoint": ""}, "AOSS 地址"),
-                ({"endpoint": "https://host.example:0"}, "AOSS 地址"),
-                ({"buckets": ["Demo"]}, "AOSS 存储桶"), ({"buckets": ["ab"]}, "AOSS 存储桶"),
-                ({"buckets": ["a..b"]}, "AOSS 存储桶"), ({"buckets": ["demo-bucket/../x"]}, "AOSS 存储桶"),
-                ({"buckets": ["demo-bucket/a\nb"]}, "AOSS 存储桶"),
-                ({"buckets": ["bucket-%d" % i for i in range(9)]}, "最多 8 个"), ({"buckets": 3}, "AOSS 存储桶"),
-                ({"region": "CN"}, "AOSS 区域"), ({"region": ""}, "AOSS 区域"),
-                ({"profile": "-x"}, "AOSS profile 名"), ({"credentials_file": "a\x00b"}, "AOSS 凭据文件"),
-                ({"enabled": "maybe"}, "aoss.enabled"), ({"secret": "x"}, "未知的 AOSS 设置")):
+                ({"poll_seconds": 299}, "多久扫描一次"), ({"poll_seconds": 86401}, "多久扫描一次"),
+                ({"max_pages": 0}, "一个桶最多列几页"), ({"max_pages": 1001}, "一个桶最多列几页"),
+                ({"endpoint": "http://aoss.cn-sh-01b.sensecoreapi-oss.cn"}, "地址"),
+                ({"endpoint": "https://aoss.cn-sh-01b.sensecoreapi-oss.cn/path"}, "地址"),
+                ({"endpoint": "https://user@host.example"}, "地址"), ({"endpoint": ""}, "地址"),
+                ({"endpoint": "https://host.example:0"}, "地址"),
+                ({"buckets": ["Demo"]}, "存储桶"), ({"buckets": ["ab"]}, "存储桶"),
+                ({"buckets": ["a..b"]}, "存储桶"), ({"buckets": ["demo-bucket/../x"]}, "存储桶"),
+                ({"buckets": ["demo-bucket/a\nb"]}, "存储桶"),
+                ({"buckets": ["bucket-%d" % i for i in range(9)]}, "最多 8 个"), ({"buckets": 3}, "存储桶"),
+                ({"region": "CN"}, "区域"), ({"region": ""}, "区域"),
+                ({"profile": "-x"}, "凭据里的一节"), ({"credentials_file": "a\x00b"}, "凭据文件"),
+                ({"enabled": "maybe"}, "扫描存储桶"), ({"secret": "x"}, "未知的 AOSS 设置")):
             with self.assertRaises(config.ConfigError) as ctx:
                 config.apply_patch(config.DEFAULTS, {"aoss": bad})
             self.assertIn(text, str(ctx.exception), bad)
@@ -506,7 +645,7 @@ class AossSettingsTests(unittest.TestCase):
         with self.assertRaises(config.ConfigError) as ctx:
             config.apply_patch(config.DEFAULTS, other, from_api=True)
         self.assertIn("config.json", str(ctx.exception))
-        self.assertTrue(str(ctx.exception).startswith("AOSS 地址"))
+        self.assertTrue(str(ctx.exception).startswith("地址"))
         cfg = config.apply_patch(config.DEFAULTS, other)  # a hand edit is not limited
         self.assertEqual(cfg["aoss"]["endpoint"], "https://s3.example.com")
         # An unchanged value is not checked again; sensecore hosts pass.
@@ -525,7 +664,7 @@ class AossSettingsTests(unittest.TestCase):
         cfg = config.from_file_data({"aoss": {"enabled": True, "max_pages": 0, "buckets": ["UPPER"],
                                               "endpoint": "https://s3.example.com"}})
         self.assertTrue(cfg["aoss"]["enabled"])
-        self.assertEqual(cfg["aoss"]["max_pages"], 20)
+        self.assertEqual(cfg["aoss"]["max_pages"], 40)
         self.assertEqual(cfg["aoss"]["buckets"], [])
         self.assertEqual(cfg["aoss"]["endpoint"], "https://s3.example.com")
 
@@ -542,6 +681,189 @@ class AossSettingsTests(unittest.TestCase):
             ConfigStore(path, demo=True).update({"aoss": {"enabled": False}})
             self.assertFalse(ConfigStore(path, demo=True).get()["aoss"]["enabled"])
             self.assertFalse(ConfigStore(os.path.join(d, "real.json")).get()["aoss"]["enabled"])
+
+
+class ProjectSettingsTests(unittest.TestCase):
+    AGENT = {"id": "agent", "name": "Agent RL", "prefixes": ["agent-", "agt-"], "slot": 0}
+
+    @staticmethod
+    def patched(*rules, **kw):
+        return apply_patch(config.DEFAULTS, {"projects": list(rules)}, **kw)["projects"]
+
+    def refused(self, *rules):
+        with self.assertRaises(ConfigError, msg=str(rules)) as ctx:
+            self.patched(*rules)
+        msg = str(ctx.exception)
+        self.assertTrue(msg.startswith("项目"), msg)  # the settings page finds the field by it
+        return msg
+
+    def test_rules_are_replaced_as_a_whole(self):
+        self.assertEqual(config.DEFAULTS["projects"], [])
+        cfg = apply_patch(config.DEFAULTS, {"projects": [self.AGENT]}, from_api=True)
+        self.assertEqual(cfg["projects"], [self.AGENT])
+        rm = {"id": "rm", "name": "奖励模型", "prefixes": ["rm-"]}
+        self.assertEqual(apply_patch(cfg, {"projects": [rm]})["projects"], [rm])
+        self.assertEqual(apply_patch(cfg, {"projects": []})["projects"], [])
+        self.assertEqual(config.DEFAULTS["projects"], [])
+
+    def test_normal_form(self):
+        self.assertEqual(self.patched({"id": "", "name": " 评测 ", "prefixes": " eval- ，bench_,EVAL-\n", "slot": None}),
+                         [{"id": "eval", "name": "评测", "prefixes": ["eval-", "bench_"]}])
+        self.assertEqual(self.patched(dict(self.AGENT, slot="7"))[0]["slot"], 7)
+        self.assertEqual(len(self.patched({"name": "长" * 24, "prefixes": ["x" * 40]})), 1)
+
+    def test_id_from_the_first_prefix(self):
+        def ids(*prefixes):
+            return [r["id"] for r in self.patched(*[{"name": "n", "prefixes": [p]} for p in prefixes])]
+        self.assertEqual(ids("agent-", "RM_v2.", "a.-_b", "---", "..."),
+                         ["agent", "rm-v2", "a-b", "project", "project-2"])
+        self.assertEqual(ids("agent-", "agent_", "Agent."), ["agent", "agent-2", "agent-3"])
+        self.assertEqual(ids("other-"), ["other-2"])  # `other` holds what is left over
+        # An id that was given wins, wherever it stands in the list.
+        rules = self.patched({"name": "new", "prefixes": ["agent-x"]}, dict(self.AGENT, id="agent-x"))
+        self.assertEqual([r["id"] for r in rules], ["agent-x-2", "agent-x"])
+        # Cut to the length an id may have, with room for the number.
+        long = ids("x" * 40, "x" * 39 + "-")
+        self.assertEqual(long, ["x" * 32, "x" * 29 + "-2"])
+        for pid in long:
+            self.assertEqual(self.patched(dict(self.AGENT, id=pid))[0]["id"], pid)
+
+    def test_refused(self):
+        a = self.AGENT
+        for rule, text in (
+                ("agent-", "格式不对"), (dict(a, color=1), "未知的设置：color"),
+                (dict(a, name=""), "名称"), (dict(a, name="n" * 25), "名称"), (dict(a, name="a\x07b"), "名称"),
+                (dict(a, name=5), "名称"), ({"id": "agent", "prefixes": ["agent-"]}, "名称"),
+                (dict(a, prefixes=[]), "任务名开头"), (dict(a, prefixes=" , "), "任务名开头"), (dict(a, prefixes=None), "任务名开头"),
+                (dict(a, prefixes=[""]), "任务名开头"), (dict(a, prefixes=["x" * 41]), "任务名开头"), (dict(a, prefixes=[5]), "任务名开头"),
+                (dict(a, prefixes=["a/b"]), "“a/b”"), (dict(a, prefixes=["a b"]), "用逗号分开"),
+                (dict(a, prefixes=["训练"]), "任务名开头"), (dict(a, prefixes=["a\x00"]), "“a□”"),
+                (dict(a, prefixes=["p%d" % n for n in range(9)]), "最多 8 个"),
+                (dict(a, slot=8), "颜色"), (dict(a, slot=-1), "颜色"), (dict(a, slot=True), "颜色"),
+                (dict(a, slot="red"), "颜色"), (dict(a, id="Agent"), "id"), (dict(a, id="-a"), "id"),
+                (dict(a, id="a" * 33), "id"), (dict(a, id=5), "id"), (dict(a, id="other"), "other")):
+            msg = self.refused(rule)
+            self.assertIn(text, msg)
+            self.assertIn("项目 1 ", msg)
+        self.assertIn("项目 2 的id和项目 1 的相同", self.refused(a, dict(a, slot=1)))
+        self.assertIn("项目 3 的颜色和项目 1 的相同", self.refused(a, dict(a, id="b", slot=1), dict(a, id="c")))
+        rules = [{"name": "n", "prefixes": ["p%d-" % n]} for n in range(25)]
+        self.assertEqual(len(self.patched(*rules[:24])), 24)
+        self.assertIn("最多 24 个", self.refused(*rules))
+        for bad in ({"agent": self.AGENT}, "agent-", 1):
+            with self.assertRaises(ConfigError):
+                apply_patch(config.DEFAULTS, {"projects": bad})
+
+    def test_one_bad_rule_in_the_file_does_not_cost_the_others(self):
+        good = {"name": "评测", "prefixes": ["eval-"]}
+        with self.assertLogs("scpanel.config", "WARNING"):
+            cfg = config.from_file_data({"projects": [self.AGENT, "x", dict(self.AGENT, name="twice"), good]})
+        self.assertEqual(cfg["projects"], [self.AGENT, dict(good, id="eval")])
+        with self.assertLogs("scpanel.config", "WARNING"):
+            self.assertEqual(config.from_file_data({"projects": {"a": 1}})["projects"], [])
+
+    def test_saved_and_read_back(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "config.json")
+            ConfigStore(path).update({"projects": [{"name": "长上下文", "prefixes": "longctx-"}]}, from_api=True)
+            self.assertEqual(ConfigStore(path).get()["projects"],
+                             [{"id": "longctx", "name": "长上下文", "prefixes": ["longctx-"]}])
+
+    def test_demo_projects(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "config.json")
+            cfg = ConfigStore(path, demo=True).get()
+            self.assertEqual([p["name"] for p in cfg["projects"]], ["Agent RL", "奖励模型", "长上下文", "评测"])
+            self.assertEqual(self.patched(*cfg["projects"]), cfg["projects"])  # they pass their own check
+            # A demo copy from before projects existed gets them as well; a later choice is kept.
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"workspace": "demo-ws", "user_name": "L900000001"}, f)
+            self.assertEqual(len(ConfigStore(path, demo=True).get()["projects"]), 4)
+            ConfigStore(path, demo=True).update({"projects": []})
+            self.assertEqual(ConfigStore(path, demo=True).get()["projects"], [])
+            self.assertEqual(ConfigStore(os.path.join(d, "real.json")).get()["projects"], [])
+
+
+class LogsAndPoolSettingsTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = os.path.realpath(tmp.name)
+
+    @staticmethod
+    def pool(value, **kw):
+        return apply_patch(config.DEFAULTS, {"pool": value}, **kw)["pool"]
+
+    def refused(self, value, **kw):
+        with self.assertRaises(ConfigError, msg=str(value)) as ctx:
+            self.pool(value, **kw)
+        return str(ctx.exception)
+
+    def test_defaults_and_merge(self):
+        self.assertEqual(config.DEFAULTS["logs"], {"enabled": True})
+        self.assertEqual(config.DEFAULTS["pool"], {"enabled": True, "dir": ""})
+        cfg = apply_patch(config.DEFAULTS, {"logs": {"enabled": False}, "pool": {"dir": self.dir}})
+        self.assertEqual(cfg["logs"], {"enabled": False})
+        self.assertEqual(cfg["pool"], {"enabled": True, "dir": self.dir})
+        self.assertEqual(apply_patch(cfg, {"pool": {"enabled": False}})["pool"], {"enabled": False, "dir": self.dir})
+
+    def test_refused(self):
+        for patch in ({"logs": True}, {"logs": {"enabled": "maybe"}}, {"logs": {"lines": 5}},
+                      {"pool": "on"}, {"pool": {"enabled": None}}, {"pool": {"path": "/x"}}):
+            with self.assertRaises(ConfigError, msg=str(patch)):
+                apply_patch(config.DEFAULTS, patch)
+        for bad in ("relay", "./relay", self.dir + "\n", "/a\x00b", "/" + "x" * 1024, 5, ["/x"]):
+            self.assertTrue(self.refused({"dir": bad}).startswith("卡池目录"), bad)
+
+    def test_dir_is_stored_as_an_absolute_path(self):
+        self.assertEqual(self.pool({"dir": None})["dir"], "")
+        self.assertEqual(self.pool({"dir": "  "})["dir"], "")
+        self.assertEqual(self.pool({"dir": " %s " % self.dir})["dir"], self.dir)
+        with mock.patch.dict(os.environ, {"HOME": self.dir, "USERPROFILE": self.dir}):
+            self.assertEqual(self.pool({"dir": "~/relay"})["dir"], self.dir + "/relay")
+
+    def test_api_may_only_name_a_directory_of_this_user(self):
+        env = {"USERPROFILE": self.dir}  # Windows looks at the place, not at the owner
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(self.pool({"dir": self.dir}, from_api=True)["dir"], self.dir)
+            missing = os.path.join(self.dir, "missing")
+            self.assertIn("不存在", self.refused({"dir": missing}, from_api=True))
+            path = os.path.join(self.dir, "file")
+            with open(path, "w", encoding="utf-8"):
+                pass
+            self.assertIn("不是文件夹", self.refused({"dir": path}, from_api=True))
+            # Other keys of a pool whose directory is gone can still be changed.
+            cfg = apply_patch(config.DEFAULTS, {"pool": {"dir": missing}})
+            cfg = apply_patch(cfg, {"pool": {"dir": missing, "enabled": False}}, from_api=True)
+            self.assertEqual(cfg["pool"], {"enabled": False, "dir": missing})
+            self.assertEqual(apply_patch(cfg, {"pool": {"dir": ""}}, from_api=True)["pool"]["dir"], "")
+
+    @unittest.skipIf(os.name != "posix", "POSIX owners")
+    def test_api_refuses_a_directory_of_somebody_else(self):
+        with mock.patch.object(os, "getuid", return_value=os.getuid() + 1):
+            msg = self.refused({"dir": self.dir}, from_api=True)
+            self.assertIn("不属于我", msg)
+            self.assertIn("config.json", msg)
+            self.assertEqual(self.pool({"dir": self.dir})["dir"], self.dir)  # a hand edit is not limited
+
+    def test_windows_wants_a_directory_in_the_profile(self):
+        profile, public = os.path.join(self.dir, "Users", "me"), os.path.join(self.dir, "Users", "Public")
+        inside = os.path.join(profile, "relay")
+        for d in (inside, public):
+            os.makedirs(d)
+        with mock.patch.object(config, "_WINDOWS", True), \
+                mock.patch.dict(os.environ, {"USERPROFILE": profile, "LOCALAPPDATA": ""}):
+            self.assertEqual(self.pool({"dir": inside}, from_api=True)["dir"], inside)
+            real, looked_at = os.path.realpath, []
+            with mock.patch.object(os.path, "realpath", lambda p, **kw: looked_at.append(p) or real(p, **kw)):
+                self.assertIn("不属于我", self.refused({"dir": public}, from_api=True))
+            self.assertNotIn(public, looked_at)  # judged by its name alone
+            self.assertIn("不存在", self.refused({"dir": os.path.join(profile, "missing")}, from_api=True))
+            try:
+                os.symlink(public, os.path.join(profile, "link"))
+            except (OSError, NotImplementedError):
+                return  # links need a privilege on Windows
+            self.assertIn("不属于我", self.refused({"dir": os.path.join(profile, "link")}, from_api=True))
 
 
 if __name__ == "__main__":

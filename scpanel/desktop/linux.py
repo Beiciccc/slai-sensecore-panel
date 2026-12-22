@@ -291,7 +291,7 @@ class IndicatorTray:
     def _icon_description(self, state):
         name = _app_name()
         if state == "alert":
-            return name + "：有告警"
+            return name + "：有事要留意"
         if state == "error":
             return name + "：出错"
         return name

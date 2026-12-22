@@ -1,7 +1,7 @@
 ﻿; Inno Setup 6 script for the Windows installer (needs 6.3 or later for x64compatible).
 ; build.ps1 compiles it once PyInstaller has filled dist\SLAI Panel\:
 ;
-;   iscc /DAppVersion=0.4.0 /DAppNumericVersion=0.4.0.0 "/DBuildDir=<repo>\dist\SLAI Panel"
+;   iscc /DAppVersion=1.0.0 /DAppNumericVersion=1.0.0.0 "/DBuildDir=<repo>\dist\SLAI Panel"
 ;        "/DOutputDir=<repo>\dist" [/DChineseIsl=<path>\ChineseSimplified.isl] slai-panel.iss
 ;
 ; Saved as UTF-8 with a byte-order mark: without it the compiler reads the file in the system

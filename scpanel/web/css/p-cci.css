@@ -1,0 +1,98 @@
+/* CCI */
+
+/* The plate ends where the containers end. */
+.p-cci { flex: 1 0 auto; grid-template-rows: min-content; align-content: start; }
+.cc-none { justify-content: center; min-height: calc(100vh - 5.8rem); }
+.cc { container: cc / inline-size; padding: 1.3rem 1.6rem 1.8rem; }
+.cc > .panel-head { align-items: flex-start; margin-bottom: .4rem; }
+.cc > .panel-head .panel-end { padding-top: .3rem; }
+/* What CCI is, for whom it is new: behind the figures, on their lines, or a line below them. */
+.cc-lead { flex: 1; flex-wrap: wrap; min-width: 0; row-gap: 1rem; }
+.cc-lead .is-nil { color: var(--ink-4); font-stretch: 100%; }
+.cc-what { flex-basis: 100%; color: var(--ink-2); font-size: 1.2rem; line-height: 1.75; }
+@container cc (min-width: 84rem) {
+  .has-room .cc-what { flex-basis: auto; margin-left: 2.4rem; }
+  .has-room .cc-what span { display: block; }
+}
+.cc-late { display: flex; align-items: center; gap: .6rem; margin-bottom: 1.6rem; color: var(--ink-2); }
+.cc-late .ic { color: var(--warn); }
+.cc-nil { min-height: 32rem; display: grid; }
+.cc > .figures { flex: 0 1 auto; max-height: calc(100vh - 18rem); }    /* as a table it is as long as its rows, in the window */
+.cc-link { border-radius: .2rem; color: inherit; text-decoration: none; }
+.cc-link:hover { text-decoration: underline; text-underline-offset: .3em; text-decoration-color: var(--line-2); }
+
+/* who holds how much, a line for each cluster */
+.cc-sums { display: grid; gap: .4rem; margin: 0 0 2rem; color: var(--ink-2); font-size: 1.3rem; line-height: 2rem; }
+.cc-sums > li { display: flex; flex-wrap: wrap; gap: 0 1.6rem; }
+.cc-sums > li > b { color: var(--ink); font-weight: 640; }
+.cc-sums ul { display: flex; flex-wrap: wrap; gap: 0 1.6rem; }
+.cc-sums ul b { margin-left: .5rem; color: var(--ink); font-variant-numeric: tabular-nums; }
+
+/* The open ones: a bar as long as the time since it was created, as thick as its share of a card, one for each card. The bars begin where the
+ * longest name ends. `--room` is that of the words behind the longest bar, `--row` what a container with one card takes of the height. */
+.cc-field { --room: 27rem; display: grid; grid-template-columns: fit-content(24rem) minmax(0, 1fr); column-gap: 2.4rem; }
+.cc-field.is-tight { --room: 36rem; }                               /* behind a long bar of mine stands its command as well */
+.cc-field.is-large { --row: clamp(5.2rem, calc((100vh - var(--rest)) / var(--n)), 8.4rem); }
+.cc-field.is-middle { --row: clamp(3.8rem, calc((100vh - var(--rest)) / var(--n)), 5.2rem); }
+.cc-field.is-small { --row: 2.6rem; grid-template-columns: fit-content(24rem) max-content max-content minmax(0, 1fr); column-gap: 1.6rem; }
+.cc-field > *, .cc-row { grid-column: 1 / -1; }
+.cc-axis { position: relative; grid-column: -2 / -1; height: 2.4rem; color: var(--ink-3); font-size: 1.1rem; line-height: 1.6rem; white-space: nowrap; }
+.cc-axis span { position: absolute; top: 0; left: calc((100% - var(--room)) * var(--at)); padding-left: .6rem; border-left: 1px solid var(--line-2); }
+.cc-rows, .cc-row { display: grid; grid-template-columns: subgrid; }
+.cc-row { --c: var(--strip); align-items: center; min-height: var(--row); padding: .3rem 0; white-space: nowrap; }
+.cc-row.is-mine { --c: var(--ink); }
+.is-small .cc-row:not(.has-none) + .has-none { margin-top: .8rem; }
+.cc-who { display: grid; gap: .2rem; min-width: 0; }
+.cc-name { overflow: hidden; color: var(--ink); font-weight: 500; }
+.is-large .cc-name { font-size: 1.5rem; font-weight: 640; }
+.cc-of { display: flex; gap: 1.2rem; overflow: hidden; color: var(--ink-2); font-size: 1.2rem; line-height: 1.8rem; }
+.cc-line { grid-column: -2 / -1; display: flex; align-items: center; gap: 1.2rem; min-width: 0; }
+.cc-bar { flex: none; display: grid; gap: 2px; width: calc((100% - var(--room)) * var(--at)); min-width: .3rem; }
+.cc-bar > span { display: flex; align-items: stretch; gap: 2px; height: calc(var(--row) * .48 * var(--share)); }
+.cc-bar i { flex: 1 1 0; min-width: 1px; border-radius: .2rem; background: var(--c); box-shadow: var(--tile); }
+.cc-bar .is-bare { height: 2px; }
+.cc-bar .is-bare i { border-radius: 0; box-shadow: none; }
+.cc-bar .is-coming i { background: none; box-shadow: inset 0 0 0 1.25px var(--c); }
+.cc-age { display: flex; align-items: baseline; gap: .4rem; font-size: 2rem; }
+.cc-age i { font: 500 1.3rem var(--font); letter-spacing: 0; color: var(--ink-2); }
+.is-middle .cc-age { font-size: 1.6rem; }
+.is-small .cc-age { font-size: 1.3rem; }
+.cc-equip { color: var(--ink-2); font-size: 1.2rem; }
+.cc-equip b { margin-right: .8rem; color: var(--ink); font-weight: 500; }
+.cc-copy { display: flex; align-items: center; gap: .4rem; border-radius: .2rem; color: var(--ink-2); font-size: 1.2rem; }
+.cc-copy .ic { width: 1.4rem; height: 1.4rem; }
+.cc-copy:hover { color: var(--ink); }
+.is-small :is(.cc-who, .cc-of) { display: contents; }
+.is-small .cc-link, .is-small .cc-of span { color: var(--ink-2); font-size: 1.2rem; }
+@container cc (max-width: 84rem) { .cc-field { grid-template-columns: fit-content(18rem) minmax(0, 1fr); } }
+@container cc (max-width: 104rem) { .cc-field.is-small { grid-template-columns: fit-content(15rem) max-content max-content minmax(0, 1fr); } }
+
+.cc-key { margin-top: .8rem; }
+.cc-key i { flex: none; width: 1.8rem; background: var(--strip); }
+.cc-key .is-card { height: 1.4rem; border-radius: .2rem; }
+.cc-key .is-share { height: .7rem; border-radius: .2rem; }
+.cc-key .is-bare { height: 2px; }
+.cc-key .is-coming { height: 1.2rem; border-radius: .2rem; background: none; box-shadow: inset 0 0 0 1.25px var(--strip); }
+.cc-key .is-cell { width: 3.8rem; height: .7rem; background: linear-gradient(90deg, var(--strip) calc(50% - 1px), transparent 0 calc(50% + 1px), var(--strip) 0); }
+
+/* those that are not open */
+.cc-shut { --across: 2; display: grid; grid-template-columns: repeat(var(--across), minmax(0, 1fr)); column-gap: 2.8rem; margin-top: 2.6rem; }
+.cc-shut > section { grid-column: 1 / -1; min-width: 0; }
+.cc-shut.is-both > section { --across: 1; grid-column: auto; }
+@container cc (min-width: 112rem) {
+  .cc-shut { --across: 3; }
+  .cc-shut.is-both > .is-others { --across: 2; grid-column: span 2; }
+}
+.cc-shut h4 { margin-bottom: .6rem; font-size: 1.3rem; font-weight: 640; line-height: 2rem; }
+.cc-shut ul { display: grid; grid-template-columns: repeat(var(--across), minmax(0, 1fr)); column-gap: 2.8rem; }
+.cc-shut li { display: grid; grid-template-columns: minmax(0, 15rem) 7.4rem 6.8rem 8.4rem; align-items: center; gap: 1.2rem; height: 2.4rem; color: var(--ink-2); font-size: 1.2rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.cc-shut .is-alone li { grid-template-columns: minmax(0, 15rem) 7.4rem 8.4rem; }
+.cc-shut .is-mine li { grid-template-columns: minmax(0, 15rem) 6.8rem 8.4rem 10.6rem; }
+.cc-shut .is-mine.is-alone li { grid-template-columns: minmax(0, 15rem) 8.4rem 10.6rem; }
+.cc-shut .cc-name { font-weight: 400; }
+.cc-odd { display: flex; align-items: center; gap: .3rem; color: var(--ink); }
+.cc-odd .ic { width: 1.4rem; height: 1.4rem; stroke-width: 2.2; }
+@container cc (max-width: 82rem) {
+  .cc-shut { --across: 1; row-gap: 2rem; }
+  .cc-shut.is-both > section { grid-column: 1; }
+}

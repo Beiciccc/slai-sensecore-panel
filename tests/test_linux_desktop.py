@@ -516,7 +516,7 @@ class IndicatorTrayTests(unittest.TestCase):
         self.assertTrue(widget(menu, "立即刷新").sensitive)
         self.assertEqual(ind.label, "⚠︎ ▶3 ⏳1")
         self.assertEqual(ind.icon, os.path.join(ICONS, "tray-alert.png"))
-        self.assertIn("告警", ind.icon_desc)
+        self.assertIn("要留意", ind.icon_desc)
         self.shell.state = "error"
         self.refresh()
         self.assertEqual(ind.icon, os.path.join(ICONS, "tray-error.png"))

@@ -1,0 +1,247 @@
+/* 任务 */
+
+/* The rows scroll inside their plate. With a second plate below that is about the same names they take the height they need and leave
+ * it the rest. */
+.p-jobs { flex: 1 0 0px; min-height: 40rem; grid-template: minmax(0, 1fr) / minmax(0, 1fr); }
+.p-jobs:has(.j-side) { grid-template-rows: minmax(0, 1fr) 24rem; }
+.p-jobs:has(.j-side.is-tall) { grid-template-rows: fit-content(64%) minmax(22rem, 1fr); }
+/* A single run has nothing beside it: its figures are enough. */
+.p-jobs:has(.j-side.is-single) { grid-template-rows: minmax(0, 1fr) auto; }
+.j-main { padding: 1.3rem 1.6rem 0; overflow: hidden; }
+/* The figures, and in the corner how the rows are made. */
+.j-main > .panel-head { position: relative; align-items: last baseline; margin-bottom: 0; }
+.j-main > .panel-head .panel-end { position: absolute; top: -.1rem; right: 0; }
+/* The flags in the header have a row of their own, and its name stands before it. */
+.j-waves { position: absolute; right: .9rem; bottom: 2.8rem; display: flex; align-items: center; gap: .4rem; color: var(--ink-2); font-size: 1.2rem; font-weight: 400; line-height: 1.6rem; pointer-events: none; }
+.j-waves .ic { width: 1.2rem; height: 1.2rem; }
+
+/* One line at every width: what is said in it gives way first, and it is told in full where the names are. */
+.j-bar { display: flex; align-items: center; gap: .6rem .8rem; margin-bottom: .5rem; flex: none; }
+.j-bar.is-end { justify-content: flex-end; }
+.j-bar > .btn { height: 2.9rem; }
+.j-bar > :is(.btn, .pick) { flex: none; }
+.j-bar .search { flex: 0 1 13.4rem; min-width: 9.6rem; }
+.j-bar .search:is(:focus-within, :has(input:not(:placeholder-shown))) { flex-basis: 21.4rem; }
+.j-bar .search input { width: 0; flex: 1; }
+.j-parts { display: flex; gap: .2rem; margin-left: -.9rem; flex: none; }
+:is(.j-parts button, .j-again, .j-kind) { display: flex; align-items: center; gap: .6rem; height: 2.9rem; padding: 0 .9rem; border-radius: .35rem; color: var(--ink-2); font-weight: 500; white-space: nowrap; flex: none; }
+:is(.j-parts button, .j-again, .j-kind):hover:not(:disabled) { background: var(--hover); color: var(--ink); }
+:is(.j-parts button, .j-again, .j-kind)[aria-pressed="true"] { background: var(--press); color: var(--ink); }
+.j-again .ic { width: 1.5rem; height: 1.5rem; color: var(--crit); stroke-width: 2; }
+:is(.j-again, .j-kind) b { color: var(--ink); font-variant-numeric: tabular-nums; }
+.j-kind { gap: .4rem; }
+.j-kind { box-shadow: inset 0 0 0 1px var(--line-2); }
+.j-kind[aria-pressed="true"] { box-shadow: inset 0 0 0 1px var(--ink-2); }
+.j-kind .ic { width: 1.4rem; height: 1.4rem; margin-left: -.2rem; }
+.j-kind:disabled { color: var(--ink-3); }
+.j-kind:disabled b { color: inherit; font-weight: 500; }
+.j-where { display: inline-flex; align-items: center; gap: .5rem; height: 2.9rem; max-width: 20rem; padding: 0 .9rem 0 1.15rem; border-radius: .35rem; background: linear-gradient(var(--ctl0), var(--ctl1)); box-shadow: var(--lift); color: var(--ink-2); font-size: 1.2rem; font-weight: 500; white-space: nowrap; flex: none; }
+.j-where > span { overflow: hidden; text-overflow: ellipsis; }
+.j-where .ic { width: 1.4rem; height: 1.4rem; color: var(--ink-3); flex: none; }
+.j-where.is-set { color: var(--ink); font-weight: 640; }
+/* What there is to say of the rows. Too little room for the beginning of a sentence, and there is none. */
+.j-slot { container: slot / inline-size; display: flex; align-items: center; gap: .2rem; flex: 1 1 0; min-width: 0; height: 2.9rem; }
+.j-said { min-width: 0; padding: .4rem .6rem; border-radius: .2rem; overflow: hidden; text-align: left; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.j-said b { color: var(--ink); }
+/* What has no room is a clause of its own and goes as a whole: it falls into a second line, which is not seen. */
+.j-said.is-parts { display: flex; flex-wrap: wrap; height: 2rem; padding-block: 0; line-height: 2rem; }
+.j-said.is-parts > span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.j-said.is-link:hover { color: var(--ink); text-decoration: underline; text-decoration-color: var(--line-2); text-underline-offset: .3em; }
+@container slot (max-width: 15rem) { .j-said { display: none; } }
+@container slot (max-width: 26rem) { .j-said.is-link { display: none; } }
+@container slot (max-width: 37rem) { .is-taken .j-said { display: none; } }
+/* That the rows are not all of them has to be read: it takes a line of its own where there is no room beside the choices. */
+.j-bar:is(.is-taken, :has(.j-why)) { flex-wrap: wrap; }
+.j-bar.is-taken > .j-slot { flex: 1 1 24rem; }
+.j-why { flex: 1 1 34rem; min-width: 0; padding: 0 .6rem; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.j-why button { color: var(--ink); text-decoration: underline; text-decoration-color: var(--line-2); text-underline-offset: .3em; }
+
+/* Not repeated: where the height is no whole number of pixels, the last row would show the beginning of the next mask. */
+.j-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; margin: 0 -1.6rem 0; padding: 0 1.6rem 1.4rem; -webkit-mask: linear-gradient(#000 calc(100% - 1.8rem), transparent) no-repeat; mask: linear-gradient(#000 calc(100% - 1.8rem), transparent) no-repeat; }
+.j-none { display: grid; height: 100%; }
+.j-main > .sockets { margin: 0 -.4rem 1.3rem; }
+/* The first day: what there is to know, over the lanes that are to come. */
+.j-first { display: grid; flex: 1; align-items: center; }
+.j-first > .sockets { align-self: stretch; margin: 0 -.4rem 1.3rem; }
+
+/* --------------------------------------------------- both tables: no lines between the rows, the lanes and bars separate them */
+.j-names, .j-runs { --row: 3rem; --j-wait: 25.6rem; }
+:is(.j-names, .j-runs).is-far { --j-wait: 28.8rem; }
+.j-scroll td small { margin-left: .1rem; color: var(--ink-3); font-size: 1.1rem; font-weight: 400; }
+.j-scroll .table th { top: 0; height: 3.4rem; padding-bottom: .6rem; vertical-align: bottom; line-height: 1.7rem; }
+.j-names .table th { height: 4.7rem; }
+/* No wave, no flags: the axis is only as high as its figures. */
+.j-names.is-calm .table th { height: 3.4rem; }
+.j-names.is-calm .lane-axis { height: 1.7rem; }
+.j-scroll .table .sort { height: 1.7rem; vertical-align: bottom; }
+.j-scroll .table th b { margin-left: .2rem; font-weight: 500; color: var(--ink-3); }
+.j-scroll .table td { border-top: 0; }
+/* As a cell the spacer above and below the drawn rows would count the columns that are left out in a narrow window. */
+.j-scroll .pad td { display: block; }
+.j-scroll .table .j-lane { padding-left: 0; padding-right: 0; }
+/* The last name of an axis may reach into the head beside it. */
+.j-scroll .table th.j-lane { z-index: 3; overflow: visible; }
+.j-names .table .j-lane + * { padding-left: 1.6rem; }
+.j-scroll tr.is-picked td:first-child { background: var(--pick-soft); }
+
+.j-name { display: flex; align-items: center; gap: .9rem; }
+.j-word { overflow: hidden; text-overflow: ellipsis; font-weight: 500; }
+.j-word.is-long { display: flex; }
+.j-word.is-long > :first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.j-word.is-long > :last-child { flex: none; }
+.j-name code { overflow: hidden; text-overflow: ellipsis; color: var(--ink-2); }
+.j-scroll code { font: 400 1.2rem/1 var(--mono); }
+
+/* The mark of the state and the box that picks the row share a place. */
+.j-mark { position: relative; display: grid; place-items: center; width: 1.5rem; height: 1.5rem; flex: none; }
+.j-box { position: absolute; inset: -.6rem; display: grid; place-items: center; opacity: 0; }
+.j-box::before { content: ""; position: absolute; inset: .6rem; border-radius: .2rem; box-shadow: inset 0 0 0 1.5px var(--ink-3); }
+.j-box .ic { position: relative; width: 1.1rem; height: 1.1rem; color: var(--on); stroke-width: 3; opacity: 0; }
+:is(tr:hover, tr:focus-visible, .is-picked) .j-box { opacity: 1; }
+:is(tr:hover, tr:focus-visible, .is-picked) .j-mark:has(.j-box) .phase { visibility: hidden; }
+.j-box:hover::before { box-shadow: inset 0 0 0 1.5px var(--ink); }
+.j-box[aria-checked="true"]::before { background: var(--pick); box-shadow: none; }
+.j-box[aria-checked="true"] .ic { opacity: 1; }
+
+.j-state { display: flex; align-items: center; gap: .6rem; font-variant-numeric: tabular-nums; }
+.j-state > b { display: flex; align-items: center; gap: .5rem; }
+.j-state .ic { width: 1.4rem; height: 1.4rem; color: var(--warn); stroke-width: 2.2; }
+.j-state > span { color: var(--ink-2); }
+/* What waits: for how long, and in line below each other when it is likely to start. */
+.j-state.is-wait { gap: 0; }
+.j-state.is-wait > span { min-width: 9.2rem; }
+.j-state.is-wait > i { display: flex; align-items: center; min-width: 2.2rem; }
+.j-state.is-wait > b { font-weight: 500; }
+.j-state.is-over > b { font-weight: 400; color: var(--ink-2); }
+.j-util { display: inline-flex; align-items: center; gap: .6rem; }
+.j-util i { width: 1.1rem; height: 1.1rem; border-radius: .1rem; }
+.j-taken { display: inline-flex; align-items: center; }
+.j-taken .ic { width: 1.4rem; height: 1.4rem; margin-right: .5rem; color: var(--crit); stroke-width: 2.2; }
+.j-taken b { font-weight: 500; }
+.j-taken.is-again b { font-weight: 640; }
+.j-taken span { color: var(--ink-3); }
+.j-taken .j-zero, .j-zero { color: var(--ink-4); font-weight: 400; }
+.j-zero small { color: inherit; }
+.j-day { color: var(--ink-3); }
+
+/* ----------------------------------------------------------------- lanes */
+.lane { height: var(--row); }
+.lane.is-at { cursor: pointer; }
+.lane-axis { position: relative; height: 3.8rem; color: var(--ink-3); font-size: 1.2rem; font-weight: 500; font-variant-numeric: tabular-nums; }
+.lane-flags, .lane-ticks { position: absolute; left: 0; right: 0; }
+.lane-flags { top: 0; height: 1.6rem; }
+.lane-ticks { bottom: 0; height: 1.7rem; }
+.lane-ticks span { position: absolute; transform: translateX(-50%); white-space: nowrap; }
+.lane-ticks .is-day { color: var(--ink-2); font-weight: 640; }
+.lane-ticks .is-now { right: 0; transform: none; color: var(--ink-2); }
+/* A flag of a wave (charts/flags.js): the triangle stands on its moment, the number beside it; the small ones are strokes. */
+.lane-flag { position: absolute; top: 0; width: 1.2rem; height: 1.6rem; margin-left: -.6rem; border-radius: .2rem; color: var(--ink); font-size: 1.2rem; font-weight: 640; line-height: 1.6rem; font-variant-numeric: tabular-nums; }
+.lane-flag i { position: absolute; left: .18rem; top: .5rem; border: solid transparent; border-width: .64rem .42rem 0; border-top-color: var(--crit); }
+.lane-flag:not(.is-small)::after { content: ""; position: absolute; left: calc(50% - .5px); top: .5rem; width: 1px; height: 1.1rem; background: var(--crit); }
+.lane-flag span { position: absolute; left: calc(50% + .7rem); top: 0; white-space: nowrap; }
+.lane-flag.is-left span { left: auto; right: calc(50% + .7rem); }
+.lane-flag.is-small i { left: calc(50% - .5px); top: .5rem; width: 1px; height: var(--tall); border: 0; background: var(--crit); }
+.lane-flag small { margin-right: .3rem; color: var(--ink-3); font-size: 1.1rem; font-weight: 500; }
+.lane-flag:hover i { filter: brightness(1.25); }
+.lane-hair { position: absolute; z-index: 3; top: calc(100% + .6rem); left: 0; width: 1px; background: var(--ink-2); pointer-events: none; }
+.lane-hair b { position: absolute; left: 0; bottom: 100%; margin: 0; padding: .1rem .6rem; border-radius: .2rem; background: var(--pop); color: var(--ink); box-shadow: var(--lift); white-space: nowrap; }
+
+/* --------------------------------------------------------- side by side */
+.j-side { padding: 1rem 1.6rem 1.4rem; }
+.j-side > .panel-head { margin-bottom: .6rem; }
+.j-side .panel-note { font-variant-numeric: tabular-nums; }
+.j-side .panel-end { gap: .2rem; }
+.j-side .btn { height: 2.8rem; padding: 0 .9rem; }
+.j-only.is-on { background: var(--press); color: var(--ink); }
+/* It clips what is scrolled away, but not the ring of the focus. */
+.j-cols { flex: 1; display: flex; min-height: 0; margin: 0 -.6rem -.6rem; padding: 0 .6rem .6rem; overflow: auto hidden; }
+.j-wide { --gutter: 4.6rem; flex: 1; display: flex; flex-direction: column; gap: .8rem; min-width: calc(var(--n) * 14rem + var(--gutter)); min-height: 0; }
+.j-ones { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: .3rem; padding-right: var(--gutter); flex: none; }
+.j-ones li { container: one / inline-size; min-width: 0; padding-right: .4rem; }
+.j-who { display: flex; align-items: center; gap: .6rem; height: 2.2rem; }
+.j-who > button:not(.j-drop) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 640; border-radius: .2rem; }
+.j-who > button:not(.j-drop):hover { text-decoration: underline; text-decoration-color: var(--line-2); text-underline-offset: .3em; }
+.j-drop { display: grid; place-items: center; width: 2rem; height: 2rem; margin-left: auto; border-radius: .2rem; color: var(--ink-3); flex: none; }
+.j-drop .ic { width: 1.2rem; height: 1.2rem; }
+.j-drop:hover { background: var(--hover); color: var(--ink); }
+/* A figure without room for all of its word goes to a second line, which is cut off. */
+.j-facts { display: flex; flex-wrap: wrap; align-items: flex-end; align-content: flex-start; gap: 1rem 1.8rem; height: 3.8rem; overflow: hidden; white-space: nowrap; }
+.j-facts > div { display: grid; gap: .5rem; }
+.j-facts b { font-size: 1.6rem; }
+.j-facts b small { color: var(--ink-3); font-size: 1.3rem; }
+.j-facts .is-lead b { font-size: 2rem; }
+.j-facts span { color: var(--ink-2); font-size: 1.2rem; line-height: 1; }
+.pipes { position: relative; min-height: 5rem; }
+.pipes > .cv { position: absolute; inset: 0; }
+.pipes > .cv:focus-visible { outline-offset: 3px; border-radius: .2rem; }
+@container one (max-width: 36rem) { .j-facts > div:nth-child(5) { display: none; } }
+@container one (max-width: 32rem) { .j-facts { column-gap: 1.1rem; } }
+@container one (max-width: 27rem) { .j-facts { column-gap: 1.8rem; } .j-facts > div:nth-child(4) { display: none; } }
+@container one (max-width: 21rem) { .j-facts > div:nth-child(3) { display: none; } }
+@container one (max-width: 15rem) { .j-facts { column-gap: 1.1rem; } }
+
+/* Under each pipe of a name the box that takes this run into the comparison: they stand as the pipes do (charts/lives.js). */
+.j-ticks { position: relative; display: flex; justify-content: center; margin-top: -.2rem; padding: 0 calc(var(--gutter) + .7rem) 0 .7rem; flex: none; }
+.j-ticks small { position: absolute; right: 0; color: var(--ink-3); font-size: 1.1rem; line-height: 1.8rem; }
+.j-ticks > span { display: grid; place-items: center; flex: 0 1 22rem; min-width: 0; height: 1.8rem; }
+.j-tick { position: relative; display: grid; place-items: center; width: 2.4rem; height: 1.8rem; }
+.j-tick::before { content: ""; position: absolute; inset: .2rem .5rem; border-radius: .2rem; box-shadow: inset 0 0 0 1.5px var(--ink-4); }
+.j-tick:hover::before { box-shadow: inset 0 0 0 1.5px var(--ink); }
+.j-tick .ic { position: relative; width: 1rem; height: 1rem; color: var(--on); stroke-width: 3; opacity: 0; }
+.j-tick[aria-checked="true"]::before { background: var(--pick); box-shadow: none; }
+.j-tick[aria-checked="true"] .ic { opacity: 1; }
+
+/* Two runs: their figures in two columns, and what their cards did. */
+.j-duo { flex: 1; display: grid; grid-template: minmax(0, 1fr) / auto minmax(0, 1fr); gap: 3.2rem; min-width: 0; min-height: 0; }
+.j-cols.has-two { container: two / inline-size; gap: 3.2rem; }
+.j-cols.has-two > .j-wide { flex: 0 1 38%; min-width: 0; }
+@container two (max-width: 104rem) { .j-cols.has-two > .j-wide { display: none; } }
+.j-two { align-self: start; border-collapse: collapse; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.j-two :is(td, tbody th) { height: 2.1rem; padding: 0 1.6rem 0 0; text-align: left; font-weight: 500; }
+.j-two tbody th { color: var(--ink-2); font-size: 1.2rem; font-weight: 400; }
+.j-two thead th { padding: 0 1.2rem 0 0; min-width: 11rem; max-width: 24rem; }
+.j-two .j-who { height: 2.6rem; }
+.j-two .j-drop { margin-left: 0; }
+.j-two .is-same td { color: var(--ink-3); font-weight: 400; }
+.j-unread { display: grid; place-items: center; height: 100%; color: var(--ink-2); }
+
+/* ----------------------------------------------------------- one bar per life */
+.life { position: relative; display: block; height: var(--row); background-image: var(--marks); background-position: var(--places); background-size: var(--sizes); background-repeat: no-repeat; }
+.life > i { position: absolute; top: calc(var(--row) * .37); bottom: calc(var(--row) * .37); min-width: 3px; }
+.life-waited { box-shadow: inset 0 0 0 1px var(--c); opacity: .6; }
+.life-ran { background: var(--c); opacity: .55; }
+.life-ran.is-running { opacity: 1; }
+.life-ran:is(.is-taken, .is-failed) { opacity: 1; background: none; }
+.life-ran:is(.is-taken, .is-failed)::before { content: ""; position: absolute; inset: 0 .25rem 0 0; background: var(--c); opacity: .55; }
+.life-ran:is(.is-taken, .is-failed)::after { content: ""; position: absolute; top: -.2rem; bottom: -.2rem; right: 0; width: .25rem; background: var(--crit); }
+.life-ran.is-failed::after { top: 0; bottom: 0; background: var(--ink); }
+/* Longer than the strip: the bar is broken near its end. */
+.life:is(.is-longer, .is-earlier)::after { content: ""; position: absolute; top: calc(var(--row) * .37 - .2rem); bottom: calc(var(--row) * .37 - .2rem); right: calc(2% + .8rem); width: .35rem; background: var(--well); transform: skewX(-18deg); }
+.life.is-earlier::after { right: auto; left: calc(1% + .8rem); }
+.life.is-axis { height: 1.7rem; background: none; color: var(--ink-3); font-size: 1.2rem; font-weight: 500; }
+.life.is-axis span { position: absolute; transform: translateX(-50%); white-space: nowrap; }
+.life.is-axis .is-zero { color: var(--ink-2); }
+
+/* one life, closely */
+.life-plot { overflow: visible; }
+.life-well { fill: var(--well); }
+.life-when { font: 500 1.2rem var(--font); fill: var(--ink); font-variant-numeric: tabular-nums; }
+.life-word { font-weight: 400; fill: var(--ink-2); }
+.life-own .is-ran { fill: var(--c); }
+.life-own :is(.is-waited, .is-due) { fill: none; stroke: var(--c); stroke-width: 1.5; }
+.life-own .is-due { fill: var(--well); }
+.life-own .is-ahead { stroke: var(--c); stroke-width: 1; }
+.life-own .is-taken { fill: var(--crit); }
+.life-own .is-failed { fill: var(--ink); }
+
+@media screen and (max-width: 1240px) {
+  .j-names, .j-runs { --j-wait: 14.6rem; }
+  :is(.j-names, .j-runs).is-far { --j-wait: 17.8rem; }
+  .j-state.is-wait > i { order: 3; min-width: 0; margin-left: .7rem; }
+  /* The two kinds of what was taken stand where the names that fare badly stood. */
+  .j-bar.is-taken > .j-again { display: none; }
+}
+@media screen and (max-width: 920px) {
+  .j-bar { flex-wrap: wrap; column-gap: .5rem; }
+  .j-pick-user { max-width: 9.4rem; }
+}

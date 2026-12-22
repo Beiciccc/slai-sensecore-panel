@@ -1,14 +1,17 @@
+import errno
 import json
 import os
 import re
+import sqlite3
 import stat
 import tempfile
 import time
 import unittest
 from unittest import mock
 
-from _util import NOW, fixture_text
+from _util import NOW, fixture_text, full_disk
 
+from scpanel import analytics, collector as collector_mod, insights, model
 from scpanel.collector import Collector
 from scpanel.config import ConfigStore
 from scpanel.model import parse_time
@@ -113,7 +116,8 @@ class RecNotifier:
 
 
 class CollectorTestCase(unittest.TestCase):
-    config = {"workspace": "demo-ws", "user_name": ME}
+    # Not the schedulers of the person who runs the tests.
+    config = {"workspace": "demo-ws", "user_name": ME, "pool": {"enabled": False}}
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -155,6 +159,24 @@ class SetupTests(CollectorTestCase):
             self.assertIn(key, snap)
 
 
+class ScoLineTests(CollectorTestCase):
+    """A command that a person copies from a page has to ask the same sco as the panel."""
+
+    def line(self, found="/opt/my tools/sco"):
+        with mock.patch("scpanel.sco.find_executable", return_value=found) as find:
+            config = self.cycle()["config"]
+        return find, config["sco_command"], config["sco_flags"]
+
+    def test_the_program_and_the_profile(self):
+        self.assertEqual(self.line()[1:], ("'/opt/my tools/sco'", "") if os.name == "posix" else (
+            "& '/opt/my tools/sco'", ""))
+        self.cfg.update({"profile": "work", "sco_path": "/opt/x/sco"})
+        find, command, flags = self.line("/opt/x/sco")
+        self.assertEqual((command.replace("& ", "").strip("'"), flags), ("/opt/x/sco", " --profile=work"))
+        find.assert_called_with("/opt/x/sco")
+        self.assertEqual(self.line(None)[1:], ("", " --profile=work"))
+
+
 class TransitionTests(CollectorTestCase):
     def test_baseline_then_running_event_once(self):
         self.sco.add(raw_job("pt-mine0001", "STARTING", NOW - 600))
@@ -168,7 +190,7 @@ class TransitionTests(CollectorTestCase):
         self.sco.add(raw_job("pt-mine0001", "RUNNING", NOW - 600, started=NOW + 20))
         snap = self.cycle(30)
         self.assertEqual(self.job_kinds(), ["job_running"])
-        self.assertEqual(self.notifier.sent[0][0], "任务开始运行")
+        self.assertEqual(self.notifier.sent, [("任务开跑", "exp-0001 在集群 A 开跑，用 1 张闲时卡，等了 10 分钟")])
         self.assertEqual(snap["summary"]["mine"]["running_jobs"], 1)
         self.cycle(30)
         self.assertEqual(self.job_kinds(), ["job_running"])
@@ -196,9 +218,8 @@ class TransitionTests(CollectorTestCase):
         self.assertEqual(self.store.get_job("pt-old00001")["phase"], "failed")
         self.assertEqual(self.col.stats["described"], 1)
         self.assertEqual(self.job_kinds(), ["job_failed"])
-        self.assertEqual(self.notifier.sent[-1][0], "闲时任务结束（可能被回收）")
-        self.assertEqual(snap["summary"]["mine"]["failed_24h"], 1)
-        self.assertEqual(snap["summary"]["mine"]["maybe_preempted_24h"], 1)
+        mine = snap["summary"]["mine"]
+        self.assertEqual([mine[k] for k in ("failed_24h", "reclaimed_24h", "maybe_preempted_24h")], [0, 1, 1])
 
     def test_vanished_job_404_is_deleted(self):
         self.sco.add(raw_job("pt-gone0001", "RUNNING", NOW - 5 * 3600, started=NOW - 4 * 3600))
@@ -251,7 +272,7 @@ class TransitionTests(CollectorTestCase):
         snap = self.cycle(1800)
         self.assertEqual(self.job_kinds(), ["job_running", "job_finished", "job_running", "job_finished"])
         self.assertEqual([t for t, _ in self.notifier.sent if t.startswith("任务")],
-                         ["任务开始运行", "任务已完成", "任务开始运行", "任务已完成"])
+                         ["任务开跑", "任务跑完", "任务开跑", "任务跑完"])
         runs = [j for j in snap["recent"] if j["name"] == name]
         self.assertEqual(sorted(j["uid"] for j in runs), ["a" * 32, "b" * 32])
         self.assertEqual(snap["summary"]["mine"]["finished_24h"], 2)
@@ -324,7 +345,7 @@ class TransitionTests(CollectorTestCase):
         self.sco.add(raw_job("pt-wait0001", "RUNNING", NOW - 600, started=self.now[0] + 10))
         self.cycle(30)
         self.assertEqual(self.job_kinds(), ["job_running"])
-        self.assertEqual(self.notifier.sent[-1][0], "任务开始运行")
+        self.assertEqual(self.notifier.sent[-1][0], "任务开跑")
         # Once the list works again it continues from where the gap was handed to the backfill.
         self.sco.fail_when = None
         self.sco.calls = []
@@ -352,7 +373,7 @@ class TransitionTests(CollectorTestCase):
         self.cycle(30)
         self.assertEqual(snap["summary"]["mine"]["finished_24h"], 3)
         self.assertEqual(self.job_kinds(), [])
-        self.assertNotIn("任务已完成", [title for title, _ in self.notifier.sent])
+        self.assertNotIn("任务跑完", [title for title, _ in self.notifier.sent])
 
     def test_notification_toggle(self):
         self.cfg.update({"notify": {"job_running": False}})
@@ -374,6 +395,20 @@ class TransitionTests(CollectorTestCase):
         self.cycle(60)
         self.assertEqual(self.kinds().count("queue_long"), 1)
         self.assertEqual(sum(1 for a in snap["alerts"] if a["kind"] == "queue_long"), 2)
+        self.assertEqual(self.notifier.sent[0], ("请求等得太久", "exp-0001 在集群 A 等了 35 分钟，到了我设的提醒时间"))
+
+    def test_what_is_usual_where_a_request_waits(self):
+        for i in range(12):  # others got one card there after 78 minutes
+            t = NOW - 86400 + i * 3600
+            self.sco.add(raw_job("pt-other%03d" % i, "SUCCEEDED", t, user="L900000002", started=t + 4680,
+                                 completed=t + 9000))
+        self.sco.add(raw_job("pt-q0000001", "STARTING", NOW - 7170))
+        self.cycle()
+        self.cycle(30)
+        self.assertEqual(self.notifier.sent, [
+            ("请求等得太久", "exp-0001 等了 2 小时，到了我设的提醒时间。集群 A 要 1 张的请求一般等 1.3 小时")])
+        with mock.patch.object(self.col.answers, "value", side_effect=ZeroDivisionError):
+            self.assertIsNone(self.col._usual_wait("pt-q0000001"))  # the warning is told all the same
 
     def test_reserved_idle(self):
         self.cycle()
@@ -382,7 +417,7 @@ class TransitionTests(CollectorTestCase):
         snap = self.cycle(6 * 60)
         self.assertEqual(self.kinds().count("reserved_idle"), 1)
         self.assertIn("reserved_idle", [a["kind"] for a in snap["alerts"]])
-        self.assertTrue(self.notifier.sent[-1][1].startswith("已 11 分钟没有标准资源任务在跑"))
+        self.assertEqual(self.notifier.sent, [("标准卡空着", "已经 11 分钟没有任务在用")])
         self.cycle(60)
         self.assertEqual(self.kinds().count("reserved_idle"), 1)
         t = self.now[0]
@@ -391,8 +426,231 @@ class TransitionTests(CollectorTestCase):
         self.assertNotIn("reserved_idle", [a["kind"] for a in snap["alerts"]])
         self.sco.add(raw_job("pt-res00001", "SUCCEEDED", t, quota="RESERVED", started=t + 5, completed=t + 40))
         self.cycle(30)
+        # A debug job on standard resources does not use the quota: the card is still free.
+        self.sco.add(raw_job("pt-dbg00001", "RUNNING", t + 40, quota="RESERVED", started=t + 60, cluster="debug-cluster-a"))
         self.cycle(11 * 60)
         self.assertEqual(self.kinds().count("reserved_idle"), 2)
+
+
+class NewsTests(CollectorTestCase):
+    """What is told of my runs, and when. What the page 事件 shows does not depend on it."""
+
+    def setUp(self):
+        CollectorTestCase.setUp(self)
+        self.cfg.update({"reserved_quota_gpus": 0})
+
+    def begin(self, mine=6, others=3, way="each", **notify):
+        """Runs of mine and of somebody else on one cluster, a round to get to know them, and the time after it."""
+        self.cfg.update({"notify": dict(notify, digest=way)})
+        for i in range(mine):
+            self.sco.add(raw_job("pt-mine%04d" % i, "RUNNING", NOW - 7200, started=NOW - 7000))
+        for i in range(others):
+            self.sco.add(raw_job("pt-other%03d" % i, "RUNNING", NOW - 7200, started=NOW - 7000, user="L900000002"))
+        self.cycle()
+
+    def end(self, name, state="FAILED", ago=5):
+        rec = self.sco.jobs[name]
+        t = self.now[0] - ago
+        rec.update(state=state, complete_time=iso(t), update_time=iso(t))
+
+    def lose(self, mine, others=0):
+        for i in mine:
+            self.end("pt-mine%04d" % i)
+        for i in range(others):
+            self.end("pt-other%03d" % i)
+
+    def rounds(self, seconds, step=30):
+        """Rounds until ``seconds`` later; what was told meanwhile."""
+        before = len(self.notifier.sent)
+        for _ in range(int(seconds / step)):
+            self.cycle(step)
+        return self.notifier.sent[before:]
+
+    def test_the_losses_of_a_wave_are_one_message(self):
+        self.begin()
+        self.now[0] += 30
+        self.lose(range(4), others=3)
+        self.cycle()
+        self.assertEqual(self.job_kinds(), ["job_failed"] * 4)  # the page shows each of them at once
+        self.now[0] += 30
+        self.lose((4, 5))
+        self.cycle()
+        self.assertEqual(self.notifier.sent, [])
+        self.assertEqual(self.rounds(150), [
+            ("集群 A 已经收回我的 6 张", "到现在为止，别人的也收回了 3 张。我的都是 exp 的")])
+        # Two of them are queued again.
+        for i in range(2):
+            self.sco.add(dict(raw_job("pt-again%03d" % i, "QUEUEING", self.now[0]), display_name="exp-000%d" % i))
+        self.assertEqual(self.rounds(3600), [
+            ("4 个被收回的任务没有再排队", "集群 A 的回收潮 10 分钟前结束。exp-0004 跑了 2 小时，exp-0005 跑了 2 小时，还有 2 个")])
+        self.assertEqual(self.job_kinds(), ["job_failed"] * 6)
+
+    def test_a_loss_that_comes_alone_waits_until_that_is_certain(self):
+        self.begin()
+        self.now[0] += 30
+        self.lose((0,))
+        self.cycle()
+        self.assertEqual(self.rounds(240), [])
+        self.assertEqual(self.rounds(120), [
+            ("闲时任务被收回", "exp-0000 在集群 A 跑了 2 小时。平台不说原因，程序自己出错也会这样")])
+        self.assertEqual(self.rounds(3600), [])
+
+    def test_ten_minutes_in_one_message(self):
+        self.begin(way="10min")
+        self.now[0] += 30
+        self.end("pt-mine0000", "SUCCEEDED")
+        self.end("pt-mine0001", "SUCCEEDED")
+        self.cycle()
+        self.now[0] += 60
+        self.lose((2,))
+        self.sco.add(raw_job("pt-mine0009", "RUNNING", self.now[0] - 50, started=self.now[0] - 5))
+        self.cycle()
+        self.assertEqual(self.rounds(480), [])
+        self.assertEqual(self.rounds(90), [("10 分钟里 4 件事", "1 个开跑，2 个跑完，1 个被收回")])
+        self.assertEqual(sorted(self.job_kinds()), ["job_failed", "job_finished", "job_finished", "job_running"])
+
+    def test_only_waves(self):
+        self.begin(way="waves")
+        self.now[0] += 30
+        self.end("pt-mine0000", "SUCCEEDED")
+        self.lose((1, 2, 3), others=3)
+        self.cycle()
+        told = self.rounds(900)
+        self.assertEqual([title for title, _ in told], ["集群 A 已经收回我的 3 张", "3 个被收回的任务没有再排队"])
+        self.lose((4,))
+        self.assertEqual(self.rounds(1200), [])
+        self.assertEqual(len(self.job_kinds()), 5)
+
+    def test_what_has_a_switch(self):
+        self.begin(job_finished=False, job_reclaimed=False)
+        self.now[0] += 30
+        self.end("pt-mine0000", "SUCCEEDED")
+        self.end("pt-mine0001", "SUSPENDED")
+        self.lose((2, 3, 4), others=3)
+        self.sco.add(raw_job("pt-res00001", "RUNNING", self.now[0] - 50, quota="RESERVED", started=self.now[0] - 5))
+        self.cycle()
+        self.assertEqual(self.rounds(60), [])
+        self.end("pt-res00001")
+        self.assertEqual([title for title, _ in self.rounds(1500)], ["任务失败"])
+        self.assertEqual(self.notifier.sent[0], ("任务开跑", "exp-0001 在集群 A 开跑，用 1 张标准卡，等了不到 1 分钟"))
+
+    def test_what_was_held_back_when_it_was_switched_off(self):
+        self.begin()
+        self.now[0] += 30
+        self.lose((0, 1, 2), others=3)
+        self.cycle()
+        self.cfg.update({"notify": {"job_reclaimed": False}})
+        self.assertEqual(self.rounds(1200), [])
+        self.cfg.update({"notify": {"job_reclaimed": True}})
+        self.lose((3, 4, 5))
+        self.sco.jobs["pt-mine0003"]["roles"][0]["resource_spec"][0]["requests"]["nvidia.com/gpu"] = "4"
+        self.assertEqual(len(self.rounds(300)), 1)
+        self.cfg.update({"notify": {"job_reclaimed": False}})  # nor what would follow a wave
+        self.assertEqual(self.rounds(1200), [])
+        self.cfg.update({"notify": {"job_reclaimed": True}})
+        self.sco.add(raw_job("pt-mine0009", "RUNNING", self.now[0], started=self.now[0]))
+        self.cycle(30)
+        self.end("pt-mine0009", ago=0)
+        self.cycle(30)
+        self.cfg.update({"notify": {"enabled": False}})
+        self.assertEqual(self.rounds(900), [])
+        self.assertEqual(self.col.messages()["open"], [])
+
+    def test_closing_the_panel_loses_nothing(self):
+        self.begin(way="10min")
+        self.now[0] += 30
+        self.lose((0, 1, 2), others=3)
+        self.end("pt-mine0003", "SUCCEEDED")
+        self.cycle()
+        self.assertEqual(self.notifier.sent, [])
+        self.assertEqual([m["title"] for m in self.col.messages()["open"]], ["集群 A 已经收回我的 3 张", "任务跑完"])
+        self.col.stop()
+        told = [title for title, _ in self.notifier.sent]
+        self.assertEqual(told, ["集群 A 已经收回我的 3 张", "任务跑完"])
+        self.col.last_words()  # once is enough
+        self.assertEqual((len(self.notifier.sent), self.col.messages()["open"]), (2, []))
+        # The next one that is started knows of the wave.
+        jobs, self.sco = self.sco.jobs, WorldSco()
+        self.sco.jobs = jobs
+        self.col = Collector(self.cfg, self.store, self.sco, self.notifier, clock=lambda: self.now[0])
+        self.cycle(20)
+        self.lose((4,))
+        self.assertEqual([title for title, _ in self.rounds(1200)], ["4 个被收回的任务没有再排队"])
+
+    def test_a_wave_is_told_by_one_copy_of_the_panel(self):
+        self.begin()
+        other = RecNotifier()
+        copy = Collector(self.cfg, self.store, self.sco, other, clock=lambda: self.now[0])
+        try:
+            copy.run_cycle(backfill="skip")
+            self.now[0] += 30
+            self.lose((0, 1), others=3)
+            self.cycle()
+            copy.run_cycle(backfill="skip")
+            self.now[0] += 30
+            self.lose((2, 3))
+            copy.run_cycle(backfill="skip")  # this time the other one is the first to see it
+            self.cycle()
+            for _ in range(40):
+                self.now[0] += 30
+                copy.run_cycle(backfill="skip")
+                self.cycle()
+        finally:
+            copy.stop()
+        self.assertEqual(sorted(title for title, _ in self.notifier.sent + other.sent),
+                         ["4 个被收回的任务没有再排队", "集群 A 已经收回我的 4 张"])
+
+    def test_another_account(self):
+        self.begin()
+        self.now[0] += 30
+        self.lose((0,))
+        self.cycle()
+        self.cfg.update({"user_name": "L900000002"})
+        self.cycle(30)
+        self.assertEqual([title for title, _ in self.notifier.sent], ["闲时任务被收回"])
+        self.assertEqual(self.rounds(1200), [])
+
+    def test_for_a_shell_that_shows_them_itself(self):
+        self.begin()
+        self.now[0] += 30
+        self.end("pt-mine0000", "SUCCEEDED")
+        self.end("pt-mine0001", "SUCCEEDED")
+        self.lose((2,))
+        self.cycle()
+        got = self.col.messages()
+        self.assertEqual([(m["id"], m["t"], m["title"], m["job"]) for m in got["messages"]],
+                         [(1, NOW + 30, "任务跑完", "pt-mine0000"), (2, NOW + 30, "任务跑完", "pt-mine0001")])
+        self.assertEqual(got["open"], [{"title": "闲时任务被收回", "job": "pt-mine0002", "shown": True,
+                                        "body": "exp-0002 在集群 A 跑了 2 小时。平台不说原因，程序自己出错也会这样"}])
+        self.assertEqual([m["id"] for m in self.col.messages(after=1)["messages"]], [2])
+        self.assertEqual(self.col.messages(after=2)["messages"], [])
+        self.assertTrue(self.col.tell("测试通知", "通知是好的"))  # as the button on the page 设置 does
+        self.assertEqual(self.col.messages(after=2)["messages"][0]["id"], 3)
+
+    def test_the_demo_shows_nothing(self):
+        """What happens there is made up. It is noted down, and only what a person asks for goes to the desktop."""
+        self.col.demo = True
+        self.begin()
+        self.now[0] += 30
+        self.end("pt-mine0000", "SUCCEEDED")
+        self.lose((1, 2, 3), others=3)
+        self.cycle()
+        self.assertEqual([(m["title"], m["shown"]) for m in self.col.messages()["open"]], [("集群 A 已经收回我的 3 张", False)])
+        self.rounds(900)
+        self.col.stop()
+        self.assertEqual(self.notifier.sent, [])
+        self.assertEqual([(m["title"], m["shown"]) for m in self.col.messages()["messages"]],
+                         [("任务跑完", False), ("集群 A 已经收回我的 3 张", False), ("3 个被收回的任务没有再排队", False)])
+        self.assertTrue(self.col.tell("测试通知", "通知是好的", asked=True))
+        self.assertEqual((self.notifier.sent, self.col.messages()["messages"][-1]["shown"]), ([("测试通知", "通知是好的")], True))
+
+    def test_a_mistake_in_it_costs_nothing_else(self):
+        self.begin()
+        self.lose((0,))
+        with mock.patch.object(self.col.digest, "due", side_effect=ZeroDivisionError), \
+                self.assertLogs("scpanel.collector"):
+            snap = self.cycle(30)
+        self.assertEqual((snap["generated_at"], snap["stopped"], self.job_kinds()), (NOW + 30, False, ["job_failed"]))
 
 
 class SourceTests(CollectorTestCase):
@@ -407,7 +665,9 @@ class SourceTests(CollectorTestCase):
         self.assertEqual(cci["error_kind"], "server")
         self.assertEqual(len(snap["cci_apps"]), 20)  # last good data kept
         self.assertTrue(snap["sources"]["jobs_active"]["ok"])
-        self.assertIn("source_error", [a["kind"] for a in snap["alerts"]])
+        said = "平台出错了：500 Internal Server Error"
+        self.assertEqual([(a["title"], a["body"]) for a in snap["alerts"] if a["kind"] == "source_error"],
+                         [("取不到 CCI 容器", said)])
         self.assertNotIn("source_error", self.kinds())
         self.cycle(30)
         self.cycle(30)
@@ -417,7 +677,9 @@ class SourceTests(CollectorTestCase):
         del self.sco.fail["cci apps list"]
         snap = self.cycle(30)
         self.assertTrue(snap["sources"]["cci"]["ok"])
-        self.assertIn("source_recovered", self.kinds())
+        self.assertEqual([(e["kind"], e["title"], e["body"]) for e in self.store.recent_events(9)][:2],
+                         [("source_recovered", "又取到 CCI 容器了", "之前连续 4 轮没取到"),
+                          ("source_error", "取不到 CCI 容器", "连续 3 轮没取到。" + said)])
 
     def test_jobs_failure_keeps_last_active(self):
         self.sco.add(raw_job("pt-run00001", "RUNNING", NOW - 3600, started=NOW - 3000))
@@ -427,6 +689,25 @@ class SourceTests(CollectorTestCase):
         self.assertFalse(snap["sources"]["jobs_active"]["ok"])
         self.assertEqual(snap["sources"]["jobs_active"]["error_kind"], "auth")
         self.assertEqual(snap["summary"]["ws"]["running_jobs"], 1)
+
+    def test_a_record_that_cannot_be_read(self):
+        for n in (1, 2, 3):
+            self.sco.add(raw_job("pt-run0000%d" % n, "RUNNING", NOW - 3600, started=NOW - 3000))
+        self.sco.add(raw_job("pt-end00001", "RUNNING", NOW - 3600, started=NOW - 3000))
+        self.cycle()
+        real = model.normalize_job
+
+        def broken(raw, *args):
+            if raw["name"] in ("pt-run00002", "pt-end00001"):
+                raise RecursionError
+            return real(raw, *args)
+        self.sco.jobs["pt-end00001"]["state"] = "FAILED"  # not in the list of active jobs any more: it is described
+        with mock.patch.object(model, "normalize_job", broken):
+            snap = self.cycle(30)
+        self.assertEqual([j["name"] for j in snap["jobs"]], ["pt-run00001", "pt-run00003"])
+        self.assertTrue(snap["sources"]["jobs_active"]["ok"])
+        self.assertEqual((snap["collector"]["skipped"], snap["collector"]["describe_failed"]), (1, 2))
+        self.assertEqual(self.cycle(30)["collector"]["skipped"], 0)
 
     def test_incremental_watermark(self):
         self.sco.add(raw_job("pt-new00001", "STARTING", NOW - 100))
@@ -499,13 +780,46 @@ class SourceTests(CollectorTestCase):
         # A gap the refill still overlaps keeps the earlier start.
         snap = self.cycle(5 * 3600)
         self.assertEqual(snap["sources"]["jobs_recent"]["coverage_from"], NOW + 30 - 48 * 3600)
-        # A gap longer than the refill leaves a hole: coverage starts again with the refill.
+        # So does a longer one: the refill goes back to where the list stopped.
+        stopped = self.now[0]
         snap = self.cycle(3 * 86400)
-        self.assertEqual(snap["sources"]["jobs_recent"]["coverage_from"], self.now[0] - 48 * 3600)
+        self.assertEqual(snap["sources"]["jobs_recent"]["coverage_from"], NOW + 30 - 48 * 3600)
+        self.assertTrue(any("--created-after=%s" % rfc3339(stopped - 300) in c for c in self.sco.calls))
+        # What is older than the panel keeps is not fetched again. Coverage starts there.
+        snap = self.cycle(20 * 86400)
+        self.assertEqual(snap["sources"]["jobs_recent"]["coverage_from"], self.now[0] - 14 * 86400)
+        self.assertTrue(any("--created-after=%s" % rfc3339(self.now[0] - 14 * 86400) in c for c in self.sco.calls))
         # Never before what the retention period keeps.
         self.cfg.update({"retention_days": 1})
         snap = self.cycle(30)
         self.assertEqual(snap["sources"]["jobs_recent"]["coverage_from"], self.now[0] - 86400)
+
+    def test_a_refill_that_fails_goes_on_from_the_same_place(self):
+        self.cycle()
+        self.sco.add(raw_job("pt-gap00001", "SUCCEEDED", NOW + 3600, started=NOW + 3660, completed=NOW + 7200))
+        self.sco.fail_when = lambda args: args[:3] == ["acp", "jobs", "list"] and "--filter" not in args
+        snap = self.cycle(4 * 86400)
+        self.assertIsNone(self.store.kv_get("ws:backfill_done"))
+        # The computer sleeps for two more days before it has worked.
+        self.sco.fail_when = None
+        snap = self.cycle(2 * 86400)
+        self.assertTrue(snap["sources"]["jobs_recent"]["backfill"]["done"])
+        self.assertEqual(snap["sources"]["jobs_recent"]["coverage_from"], NOW - 48 * 3600)
+        self.assertEqual(self.store.get_job("pt-gap00001")["phase"], "succeeded")
+        self.assertIsNone(self.store.kv_get("ws:backfill_from"))
+
+    def test_a_refill_ends_at_the_page_limit(self):
+        self.cycle()
+        for i in range(6):
+            self.sco.add(raw_job("pt-gap0000%d" % i, "SUCCEEDED", NOW + i * 3600, started=NOW + i * 3600 + 60,
+                                 completed=NOW + i * 3600 + 120))
+        real = self.sco.list_jobs
+        with mock.patch.object(collector_mod, "BACKFILL_MAX_PAGES", 2), mock.patch.object(
+                self.sco, "list_jobs", lambda ws, **kw: real(ws, **dict(kw, page_size=2))):
+            snap = self.cycle(3 * 86400)
+        # Four of the six were fetched, the newest first. What was before is not known in full any more.
+        self.assertEqual(snap["sources"]["jobs_recent"]["coverage_from"], NOW + 2 * 3600)
+        self.assertIsNone(self.store.get_job("pt-gap00001"))
 
     def test_backfill_in_thread(self):
         self.sco.add(raw_job("pt-hist0001", "SUCCEEDED", NOW - 10 * 3600, started=NOW - 9 * 3600,
@@ -553,7 +867,9 @@ class SourceTests(CollectorTestCase):
         self.sco.afs_used = "2.0 TB"
         snap = self.cycle(301)
         self.assertEqual(self.kinds().count("afs_high"), 1)
-        self.assertIn("afs_high", [a["kind"] for a in snap["alerts"]])
+        said = ("AFS 快满了", "已用 91%，2.0 TB / 2.2 TB")  # one percentage everywhere, a whole one
+        self.assertEqual([(a["title"], a["body"]) for a in snap["alerts"] if a["kind"] == "afs_high"], [said])
+        self.assertEqual([x for x in self.notifier.sent if "AFS" in x[0]], [said])
         self.cycle(301)
         self.assertEqual(self.kinds().count("afs_high"), 1)
         self.sco.afs_used = "1.0 TB"
@@ -598,6 +914,521 @@ class SourceTests(CollectorTestCase):
             self.assertNotIn(needle.encode(), db)
 
 
+def named(rec, label):
+    rec["display_name"] = label
+    return rec
+
+
+class StorageTests(CollectorTestCase):
+    """What happens when the database cannot be written, or a round fails for another reason."""
+
+    def alerts(self, snap):
+        return [(a["kind"], a["body"]) for a in snap["alerts"] if a["kind"].endswith("_error")]
+
+    def test_the_numbers_go_on(self):
+        self.sco.add(raw_job("pt-run00001", "RUNNING", NOW - 3600, started=NOW - 3000))
+        self.cycle()
+        self.sco.add(raw_job("pt-run00002", "RUNNING", NOW + 10, started=NOW + 20))
+        with full_disk(self.store):
+            snap = self.cycle(30)
+            self.assertEqual(snap["generated_at"], NOW + 30)
+            self.assertEqual({j["name"] for j in snap["jobs"]}, {"pt-run00001", "pt-run00002"})
+            self.assertEqual((snap["summary"]["mine"]["running_jobs"], snap["stopped"]), (2, False))
+            self.assertEqual({s["ok"] for s in snap["sources"].values()}, {True})
+            self.assertEqual(self.alerts(snap), [("store_error", "磁盘满了。现在的卡和排队的请求照常更新，历史会缺这一段。")])
+            # Nobody has to wait for the news until there is room again. One notification is enough, though.
+            self.cycle(30)
+            self.assertEqual([title for title, _ in self.notifier.sent], ["任务开跑"])
+        snap = self.cycle(30)
+        self.assertEqual(self.alerts(snap), [])
+        self.assertEqual(self.store.active_names().keys(), {"pt-run00001", "pt-run00002"})
+        self.assertEqual(self.store.kv_get("ws:synced_at"), NOW + 90)
+
+    def test_what_only_the_database_remembers_is_told_once(self):
+        """Every GPU round looks at an idle card again, and nothing but the stored event says that it was told."""
+        self.cycle()
+
+        def tell(card):
+            return self.col.gpu.emit(self.cfg.get(), self.now[0], "gpu_idle", "warn", "有卡没在算", card, dedupe=card)
+        with full_disk(self.store):
+            self.assertEqual([tell("a"), tell("a"), tell("b")], [True, False, True])
+        self.assertEqual([tell("a"), tell("a")], [False, False])
+        self.assertEqual([body for _, body in self.notifier.sent], ["a", "b"])
+        self.assertEqual([e["body"] for e in self.store.recent_events(5)], ["a"])
+
+    def test_what_could_not_be_stored_is_fetched_again(self):
+        self.cycle()
+        self.sco.add(raw_job("pt-new00001", "SUCCEEDED", NOW + 5, started=NOW + 10, completed=NOW + 25))
+        self.sco.add(raw_job("pt-new00002", "STARTING", NOW + 20))
+        with full_disk(self.store):
+            self.cycle(30)
+        self.assertIsNone(self.store.get_job("pt-new00001"))
+        self.cycle(30)
+        self.assertEqual(self.store.get_job("pt-new00001")["phase"], "succeeded")
+        # A pause as long as this is refilled as if the panel had been closed.
+        with full_disk(self.store):
+            for _ in range(3):
+                self.cycle(3000)
+        self.sco.add(raw_job("pt-gap00001", "FAILED", NOW + 3000, started=NOW + 3600, completed=NOW + 5000))
+        self.cycle(30)
+        self.assertEqual(self.store.get_job("pt-gap00001")["phase"], "failed")
+
+    def test_nothing_is_asked_in_vain(self):
+        for i in range(3):
+            self.sco.add(raw_job("pt-gone000%d" % i, "RUNNING", NOW - 3600, started=NOW - 3000))
+        self.cycle(backfill="skip")
+        self.sco.jobs.clear()
+        self.sco.calls = []
+        with full_disk(self.store):
+            for _ in range(3):
+                snap = self.cycle(30)
+        self.assertEqual(snap["jobs"], [])
+        self.assertEqual([c for c in self.sco.calls if c[:3] == ["acp", "jobs", "describe"]], [])
+        # The history is fetched once, and then not again for a while.
+        lists = [c for c in self.sco.calls if c[:3] == ["acp", "jobs", "list"] and "--filter" not in c]
+        self.assertEqual(sum("--created-after=%s" % rfc3339(NOW + 30 - 48 * 3600) in c for c in lists), 1)
+        self.assertEqual(snap["sources"]["jobs_recent"]["backfill"],
+                         {"done": False, "pages": 1, "jobs": 0, "error": "磁盘满了"})
+        self.cycle(300)
+        self.assertEqual(self.store.active_names(), {})
+        self.assertTrue(self.store.kv_get("ws:backfill_done"))
+
+    def test_not_before_it_is_known_whose_jobs_they_are(self):
+        """What is stored for a workspace whose name is not would later be taken for that of another one."""
+        with full_disk(self.store):
+            self.assertRaises(sqlite3.OperationalError, self.cycle)
+        self.assertEqual(self.sco.calls, [])
+        self.assertEqual(self.alerts(self.col.snapshot()), [("collect_error", "磁盘满了。页面上是之前取到的数。")])
+        self.sco.add(raw_job("pt-run00001", "RUNNING", NOW - 3600, started=NOW - 3000))
+        self.assertEqual(len(self.cycle(30)["jobs"]), 1)
+        self.cfg.update({"workspace": "other-ws"})
+        with full_disk(self.store):
+            self.assertRaises(sqlite3.OperationalError, self.cycle, 30)
+        self.assertEqual(self.store.active_names().keys(), {"pt-run00001"})
+        self.sco.jobs.clear()
+        self.assertEqual(self.cycle(30)["jobs"], [])
+        self.assertEqual(self.store.active_names(), {})
+
+    def test_settings_that_cannot_be_written(self):
+        self.cycle()
+        with mock.patch.object(os, "replace", side_effect=OSError(errno.ENOSPC, "No space left on device")):
+            self.cfg.update({"poll_seconds": 77})
+            self.col.settings_changed()
+            want = [("config_error", "磁盘满了。现在按新的设置运行，重启面板后会变回原来的。")]
+            self.assertEqual(self.alerts(self.col.snapshot()), want)
+            snap = self.cycle(30)
+            self.assertEqual((self.alerts(snap), snap["config"]["poll_seconds"]), (want, 77))
+        self.assertEqual(self.alerts(self.cycle(30)), [])
+        self.assertEqual(ConfigStore(self.cfg.path).get()["poll_seconds"], 77)
+
+    def test_why_something_went_wrong(self):
+        for error, text in ((sqlite3.OperationalError("database or disk is full"), "磁盘满了"),
+                            (sqlite3.OperationalError("database is locked"), "数据库正被另一个程序占用"),
+                            (sqlite3.OperationalError("attempt to write a readonly database"), "数据库文件不能写"),
+                            (sqlite3.OperationalError("disk I/O error"), "磁盘读写出错"),
+                            (sqlite3.DatabaseError("database disk image is malformed"), "数据库文件坏了"),
+                            (OSError(errno.EROFS, "Read-only file system"), "磁盘是只读的"),
+                            (sco_mod.ScoError("auth", "请检查 AccessKey"), "请检查 AccessKey"),
+                            (OSError("odd"), "内部错误：OSError"), (KeyError("full"), "内部错误：KeyError")):
+            self.assertEqual(collector_mod.fault_text(error), text)
+
+    def test_a_round_that_fails(self):
+        self.sco.add(raw_job("pt-run00001", "RUNNING", NOW - 3600, started=NOW - 3000))
+        self.cycle()
+        with mock.patch.object(self.store, "jobs_in_window", side_effect=sqlite3.DatabaseError(
+                "database disk image is malformed")):
+            self.assertRaises(sqlite3.DatabaseError, self.cycle, 30)
+        snap = self.col.snapshot()
+        self.assertEqual((snap["generated_at"], len(snap["jobs"]), snap["stopped"]), (NOW, 1, True))
+        self.assertEqual(self.alerts(snap), [("collect_error", "数据库文件坏了。页面上是之前取到的数。")])
+        self.assertEqual({s["stale"] for s in snap["sources"].values()}, {False})  # it is only 30 seconds old
+        self.cycle(30)
+        snap = self.col.snapshot()
+        self.assertEqual((self.alerts(snap), snap["stopped"]), ([], False))
+
+    def test_a_collection_that_stopped_looks_old(self):
+        self.cycle()
+        self.now[0] += 120
+        self.assertEqual({s["stale"] for s in self.col.snapshot()["sources"].values()}, {False})
+        self.now[0] += 1
+        snap = self.col.snapshot()
+        self.assertEqual({name: s["stale"] for name, s in snap["sources"].items()},
+                         {"jobs_active": True, "jobs_recent": True, "cci": False, "afs": False})
+        self.assertEqual((snap["generated_at"], snap["stopped"], self.alerts(snap)), (NOW, True, []))
+        self.assertFalse(self.col.snapshot() is self.col._snapshot)
+        self.assertFalse(self.col._snapshot["stopped"])  # what is kept is still that of the last round
+
+    def test_after_every_round(self):
+        seen = []
+
+        def look():
+            seen.append(self.col._failed)
+            if len(seen) == 2:
+                self.col._stop.set()
+            self.col.wake()
+        self.col.on_round = look
+        with mock.patch.object(self.store, "jobs_in_window", side_effect=(ZeroDivisionError, [])):
+            self.col._loop()
+        self.assertEqual(seen, ["内部错误：ZeroDivisionError", None])
+
+
+class ProjectTests(CollectorTestCase):
+    rules = [{"id": "agent", "name": "Agent RL", "prefixes": ["agent-"], "slot": 2}]
+
+    def add(self, name, label, state="RUNNING", hours=2.0, ago=0.0, **kw):
+        """A job that was asked for ``hours`` hours ago, started a minute later and ended ``ago`` hours ago."""
+        t = self.now[0]
+        over = state not in ("RUNNING", "QUEUEING")
+        self.sco.add(named(raw_job(name, state, t - hours * 3600, completed=t - ago * 3600 if over else None,
+                                   started=None if state == "QUEUEING" else t - hours * 3600 + 60, **kw), label))
+
+    def fill(self):
+        self.cfg.update({"projects": self.rules})
+        self.add("pt-a1", "agent-1", gpus=2)
+        self.add("pt-a2", "Agent-2", "QUEUEING", gpus=4)
+        self.add("pt-a3", "agent-3", "FAILED", 5, 1)
+        self.add("pt-a4", "agent-4", "FAILED", 4, 2, quota="RESERVED")
+        for i in range(3):
+            self.add("pt-r%d" % i, "RM_%d" % i, "SUCCEEDED", 7, 3 + i)
+        self.add("pt-x1", "一次性测试", "SUCCEEDED", 3, 1)
+        self.add("pt-y1", "agent-9", user="L900000002")
+
+    def test_every_job_of_mine_has_a_project(self):
+        self.fill()
+        snap = self.cycle()
+        self.assertEqual({j["name"]: j["project"] for j in snap["jobs"]}, {"pt-a1": "agent", "pt-a2": "agent", "pt-y1": None})
+        self.assertEqual({j["name"]: j["project"] for j in snap["recent"]},
+                         {"pt-a3": "agent", "pt-a4": "agent", "pt-r0": "rm", "pt-r1": "rm", "pt-r2": "rm", "pt-x1": "other"})
+        self.assertEqual({j["serving"] for j in snap["jobs"] + snap["recent"]}, {None})
+        self.assertEqual([(p["id"], p["name"], p["slot"], p["auto"]) for p in snap["projects"]],
+                         [("rm", "RM", 0, True), ("agent", "Agent RL", 2, False), ("other", "其他", None, True)])
+        agent = next(p for p in snap["projects"] if p["id"] == "agent")
+        self.assertEqual([agent[k] for k in ("running_jobs", "running_gpus", "queued_jobs", "queued_gpus", "finished_24h",
+                                             "failed_24h", "reclaimed_24h")], [1, 2, 1, 4, 0, 1, 1])
+        self.assertEqual((agent["sampled_gpus"], agent["util"], agent["serving_gpus"]), (0, None, None))
+        # The parts make the whole.
+        mine = snap["summary"]["mine"]
+        for key in ("running_jobs", "running_gpus", "queued_jobs", "queued_gpus", "finished_24h", "failed_24h",
+                    "reclaimed_24h"):
+            self.assertEqual(sum(p[key] for p in snap["projects"]), mine[key], key)
+        self.assertAlmostEqual(sum(p["gpu_hours_24h"] for p in snap["projects"]), mine["gpu_hours_24h"], places=1)
+
+    def test_only_what_there_is_something_of(self):
+        self.fill()
+        self.cycle()
+        snap = self.cycle(26 * 3600)
+        # Of the reward models nothing is left in the last 24 hours, nor in any list. Their colour is kept.
+        self.assertEqual([p["id"] for p in snap["projects"]], ["agent"])
+        self.assertEqual(self.store.kv_get("ws:project_slots")["rm"]["slot"], 0)
+
+    def test_colours_survive_a_restart(self):
+        for name in ("first", "second"):
+            self.add("pt-%s" % name, name + "-1")
+            self.cycle(30)
+        self.assertEqual([(p["id"], p["slot"]) for p in self.cycle(30)["projects"]], [("first", 0), ("second", 1)])
+        self.col.stop()
+        sco, sco.jobs = WorldSco(), {"pt-second": self.sco.jobs["pt-second"]}
+        self.col = Collector(self.cfg, self.store, sco, self.notifier, clock=lambda: self.now[0])
+        self.assertEqual(self.col.snapshot()["projects"], [])  # before the first round
+        rows = {p["id"]: p["slot"] for p in self.cycle(30)["projects"]}
+        self.assertEqual((rows["second"], "first" in rows), (1, False))
+
+    def test_nothing_is_written_when_nothing_changed(self):
+        self.add("pt-a1", "agent-1")
+        self.cycle()
+        with mock.patch.object(self.store, "kv_set", wraps=self.store.kv_set) as kv_set:
+            self.cycle(30)
+        self.assertNotIn("ws:project_slots", [c[0][0] for c in kv_set.call_args_list])
+
+    def test_new_rules_show_at_once(self):
+        self.fill()
+        self.cycle()
+        calls = len(self.sco.calls)
+        self.now[0] += 5
+        self.cfg.update({"projects": [{"id": "all", "name": "全部", "prefixes": ["agent", "rm"]}]})
+        self.col._wake.clear()
+        self.col.settings_changed()
+        snap = self.col.snapshot()
+        self.assertEqual((snap["generated_at"], len(self.sco.calls)), (NOW + 5, calls))
+        self.assertEqual([p["id"] for p in snap["projects"]], ["all", "other"])
+        self.assertTrue(self.col._wake.is_set())
+        # The jobs are those of the old account until the next round.
+        self.now[0] += 5
+        self.cfg.update({"user_name": "L900000002"})
+        self.col.settings_changed()
+        self.assertEqual(self.col.snapshot()["generated_at"], NOW + 5)
+        snap = self.cycle()
+        self.assertEqual({j["name"]: j["project"] for j in snap["jobs"]}, {"pt-a1": None, "pt-a2": None, "pt-y1": "all"})
+
+    def test_without_an_account(self):
+        self.fill()
+        self.cfg.update({"user_name": ""})
+        snap = self.cycle()
+        self.assertEqual((snap["projects"], {j["project"] for j in snap["jobs"]}), ([], {None}))
+
+
+class PoolTests(CollectorTestCase):
+    """Three schedulers: line-a lends a node to line-b, and line-c has nothing running."""
+
+    def setUp(self):
+        CollectorTestCase.setUp(self)
+        self.dir = os.path.join(self.tmp.name, "relay")
+        os.mkdir(self.dir)
+        self.cfg.update({"pool": {"enabled": True, "dir": self.dir},
+                         "projects": [{"id": "agent", "name": "Agent RL", "prefixes": ["agent-"]},
+                                      {"id": "rm", "name": "奖励模型", "prefixes": ["line-b", "rm-"]}]})
+        for i in range(3):
+            self.sco.add(named(raw_job("pt-a%d" % i, "RUNNING", NOW - 7200, started=NOW - 7000), "agent-%d" % i))
+        self.sco.add(named(raw_job("pt-b0", "RUNNING", NOW - 7200, started=NOW - 7000, gpus=2), "line-b-0"))
+        self.status("line-a", {"pt-a0": "line-b", "pt-a1": None, "pt-gone": "line-b"}, card="pt-a0")
+        self.status("line-b")
+
+    def status(self, line, jobs=None, card=None):
+        data = {"at": self.now[0], "project": line, "template": "2026-12-17a", "workspace": "demo-ws",
+                "jobs": {name: {"slot": "s1", "state": "RUNNING", "serving": to,
+                                "serves": {to: [NOW - 600, NOW - 30]} if to else {}}
+                         for name, to in (jobs or {}).items()}}
+        if card:
+            data["card"] = {"job": card, "state": "RUNNING", "serving": data["jobs"][card]["serving"],
+                            "since": NOW - 7200}
+        with open(os.path.join(self.dir, line + ".json"), "w", encoding="utf-8") as f:
+            json.dump(data, f)
+
+    def view(self, snap):
+        return ({r["line"]: r["project"] for r in snap["pool"]["lines"]}, {j["name"]: j["serving"] for j in snap["jobs"]},
+                {p["id"]: (p["running_gpus"], p["serving_gpus"]) for p in snap["projects"]})
+
+    def test_whom_a_card_works_for(self):
+        snap = self.cycle()
+        lines, serving, gpus = self.view(snap)
+        self.assertEqual(lines, {"line-a": "agent", "line-b": "rm"})
+        self.assertEqual(serving, {"pt-a0": "rm", "pt-a1": None, "pt-a2": None, "pt-b0": None})
+        self.assertEqual(gpus, {"agent": (3, 2), "rm": (2, 3)})
+        self.assertEqual(snap["pool"]["standard"], {"job": "pt-a0", "owner": "line-a", "serving": "line-b", "since": NOW - 600})
+
+    def test_every_round_notes_what_is_lent(self):
+        self.col.snapshot()  # nothing is known before the first round
+        self.assertEqual(self.store.lending_since(0), (None, []))
+        self.cycle()
+        self.status("line-a", {"pt-a0": None})
+        self.cycle(60)
+        lent = [s for s in self.store.lending_since(0)[1] if s.job == "pt-a0"]
+        self.assertEqual([(s.owner, s.line, s.first, s.open) for s in lent], [("line-a", "line-b", NOW - 600, 0)])
+
+    def test_a_line_that_nobody_knows(self):
+        self.status("line-a", {"pt-a0": "line-z"})
+        snap = self.cycle()
+        self.assertEqual(self.view(snap)[1]["pt-a0"], "line-z")
+        self.assertEqual(self.view(snap)[2], {"agent": (3, 2), "rm": (2, 2)})
+
+    def test_a_line_keeps_its_project_while_nothing_of_it_runs(self):
+        self.cycle()
+        self.sco.jobs.pop("pt-b0")
+        lines, serving, gpus = self.view(self.cycle(30))
+        self.assertEqual((lines["line-b"], serving["pt-a0"], gpus["rm"]), ("rm", "rm", (0, 1)))
+        # But not one that is gone.
+        self.cfg.update({"projects": [{"id": "all", "name": "全部", "prefixes": ["line", "agent"]}]})
+        lines, serving, _ = self.view(self.cycle(30))
+        self.assertEqual((lines, serving["pt-a0"]), ({"line-a": "all", "line-b": None}, "line-b"))
+
+    def test_nothing_about_it(self):
+        self.cfg.update({"pool": {"enabled": False}})
+        snap = self.cycle()
+        self.assertEqual((snap["pool"], {j["serving"] for j in snap["jobs"]}), (None, {None}))
+        self.assertEqual({p["serving_gpus"] for p in snap["projects"]}, {None})
+        self.cfg.update({"pool": {"enabled": True}})
+        self.assertIsNone(self.cycle(3600)["pool"])  # the schedulers have stopped
+
+
+class DailyUsageTests(CollectorTestCase):
+    def setUp(self):
+        CollectorTestCase.setUp(self)
+        self.today = analytics.day_start(NOW)
+
+    def day(self, back):
+        return analytics.day_name(analytics.day_start(NOW, -back) + 43200)
+
+    def hours(self, project=""):
+        """``{days before NOW: GPU hours}``."""
+        rows = {r["day"]: r["gpu_hours"] for r in self.store.usage_since("2000-01-01") if r["project"] == project}
+        return {back: rows[self.day(back)] for back in range(-9, 120) if self.day(back) in rows}
+
+    def older_version(self, days=6):
+        """The database of a panel that has known everything for ``days`` days and has no daily usage."""
+        rec = named(raw_job("pt-long0001", "RUNNING", self.today - 9 * 86400, started=self.today - 9 * 86400, gpus=2),
+                    "agent-1")
+        self.sco.add(rec)
+        self.store.upsert_jobs([model.normalize_job(rec, ME, NOW)], seen=NOW)
+        for key, value in (("workspace", "demo-ws"), ("user_name", ME), ("ws:backfill_done", {"t": NOW}),
+                           ("ws:coverage_from", analytics.day_start(NOW, -days)), ("ws:synced_at", NOW - 60)):
+            self.store.kv_set(key, value)
+
+    def spoil(self, *backs):
+        row = self.store.usage_since(self.day(0))[0]
+        self.store.upsert_usage([dict(row, day=self.day(back), project="", gpu_hours=-1.0) for back in backs])
+
+    def test_the_history_before_the_table_is_kept(self):
+        self.older_version()
+        for hour, util in ((1, 80.0), (2, 40.0)):  # what an older version kept of the samples
+            self.store.add_gpu_point({"t": analytics.day_start(NOW, -3) + hour * 3600, "util": util, "gpus": 2})
+        self.cycle()
+        hours = self.hours()
+        self.assertEqual(sorted(hours), [0, 1, 2, 3, 4, 5, 6])
+        self.assertEqual({hours[back] for back in range(1, 7)}, {48.0})
+        self.assertEqual(self.hours("agent"), hours)
+        rows = {(r["day"], r["project"]): r["util_hours"] for r in self.store.usage_since("2000-01-01")}
+        self.assertEqual((rows[self.day(3), ""], rows[self.day(3), "agent"], rows[self.day(2), ""]), (28.8, None, None))
+
+    def test_once_an_hour(self):
+        self.older_version()
+        self.cycle()
+        self.spoil(0, 1, 2)
+        self.cycle(3590)
+        self.assertEqual([self.hours()[back] for back in (0, 1, 2)], [-1, -1, -1])
+        self.now[0] = NOW + 3600
+        self.cycle()
+        # What was written for the day before yesterday stays.
+        hours = self.hours()
+        self.assertEqual((hours[1] if self.day(0) == analytics.day_name(self.now[0]) else 48, hours[2]), (48, -1))
+        self.assertGreater(hours[0], 0)
+
+    def test_after_a_pause(self):
+        self.older_version()
+        self.cycle()
+        self.cycle(5 * 86400)
+        hours = self.hours()
+        self.assertEqual(sorted(hours), list(range(-5, 7)))
+        self.assertEqual({hours[back] for back in range(-4, 7)}, {48.0})
+
+    def test_not_while_a_refill_is_under_way(self):
+        self.cycle(backfill="skip")
+        self.assertEqual(self.hours(), {})
+        self.cycle(30)
+        self.assertEqual(sorted(self.hours()), [0, 1])  # 48 hours back
+        self.cycle(3 * 86400, backfill="skip")
+        self.assertEqual(sorted(self.hours()), [0, 1])
+
+    def test_other_rules(self):
+        self.older_version()
+        self.cycle()
+        self.cfg.update({"projects": [{"id": "rl", "name": "强化学习", "prefixes": ["agent"]}]})
+        self.cycle(30)
+        self.assertEqual((self.hours("agent"), sorted(self.hours("rl"))), ({}, [0, 1, 2, 3, 4, 5, 6]))
+
+    def test_to_keep_more_brings_nothing_back(self):
+        """The runs of the days before are gone. What was written down about these days must not go with them."""
+        self.older_version(days=20)
+        self.cfg.update({"retention_days": 7})
+        self.cycle()
+        self.assertEqual(self.hours()[6], 48)
+        self.cycle(2 * 86400)  # only the seven days before now have their runs
+        for days, rules in ((90, [{"id": "rl", "name": "强化学习", "prefixes": ["agent"]}]), (3, []), (90, [])):
+            self.cfg.update({"retention_days": days, "projects": rules})
+            snap = self.cycle(3600)
+            hours = self.hours()
+            self.assertEqual({hours[back] for back in range(-1, 7)}, {48.0}, days)
+        self.assertEqual(snap["sources"]["jobs_recent"]["coverage_from"], self.now[0] - 3600 - 3 * 86400)
+        daily = self.col.answers.value("usage", days=8)["daily"]  # and so are they told
+        self.assertEqual([d["gpu_hours"] for d in daily[:-1]], [48.0] * 7)
+
+    def test_a_run_nothing_is_heard_of(self):
+        """It has left the list, and what became of it the platform does not say. It must not run for ever."""
+        self.older_version()
+        self.cycle()
+        rec = self.sco.jobs.pop("pt-long0001")
+        self.sco.fail["acp jobs describe"] = "500 Internal Server Error"
+        for _ in range(30):
+            self.cycle(30)
+        self.cycle(3600)
+        seen = (NOW - self.today) / 1800
+        self.assertEqual(self.hours()[0], round(seen, 2))
+        for _ in range(3):
+            snap = self.cycle(3600)
+        self.assertEqual((self.hours()[0], self.hours()[1]), (round(seen, 2), 48))
+        self.assertEqual((snap["deltas"]["running_gpus_1h"], self.col.answers.value("usage", days=2)["totals"]["stopped"]),
+                         (0, 1))
+        # What the platform says later counts.
+        self.sco.add(dict(rec, state="SUCCEEDED", complete_time=iso(NOW + 1200)))
+        del self.sco.fail["acp jobs describe"]
+        self.cycle(3600)
+        self.assertAlmostEqual(self.hours()[0], seen + 2 / 3, 2)
+
+    def test_a_clock_that_was_ahead(self):
+        self.older_version()
+        self.cycle(400 * 86400)
+        self.assertGreater(self.store.kv_get("ws:coverage_from"), NOW)
+        self.now[0] = NOW
+        snap = self.cycle(60)
+        self.assertEqual(snap["sources"]["jobs_recent"]["coverage_from"], NOW + 60 - 48 * 3600)
+        self.assertLessEqual(self.store.kv_get("ws:watermark"), NOW + 60)
+        self.assertEqual(self.store.kv_get("ws:synced_at"), NOW + 60)
+
+    def test_what_is_older_than_the_runs_stays(self):
+        self.older_version()
+        self.store.upsert_usage([{"day": self.day(100), "project": "", "gpu_hours": 7.0}])
+        self.cfg.update({"retention_days": 3})
+        self.cycle()
+        self.assertEqual(sorted(self.hours()), [0, 1, 2, 100])
+
+    def test_without_an_account(self):
+        self.cfg.update({"user_name": ""})
+        self.cycle()
+        self.assertEqual(self.store.usage_since("2000-01-01"), [])
+
+
+class NowTests(CollectorTestCase):
+    """The small comparisons and what needs attention."""
+
+    def test_an_hour_ago(self):
+        self.sco.add(raw_job("pt-run00001", "RUNNING", NOW - 7200, started=NOW - 7100, gpus=2))
+        self.sco.add(raw_job("pt-run00002", "RUNNING", NOW - 7200, started=NOW - 60, gpus=4))
+        self.sco.add(raw_job("pt-end00001", "SUCCEEDED", NOW - 40 * 3600, started=NOW - 38 * 3600, completed=NOW - 28 * 3600))
+        self.store.add_gpu_point({"t": NOW - 3500, "util": 61.5, "gpus": 2})
+        self.assertEqual(set(self.cycle(backfill="skip")["deltas"].values()), {None, 61.5})
+        self.assertEqual(self.cycle()["deltas"], {"running_gpus_1h": 2, "queued_gpus_1h": 4, "gpu_hours_24h_prev": 10,
+                                                  "util_1h": 61.5})
+
+    def lose(self, n=6):
+        for i in range(n):
+            self.sco.add(raw_job("pt-lost000%d" % i, "FAILED", NOW - 9000, started=NOW - 8000, completed=NOW - 120 - i))
+
+    def test_what_needs_attention(self):
+        self.lose()
+        found = self.cycle()["insights"]
+        self.assertEqual((found[0]["kind"], found[0]["level"], found[0]["metric"]), ("wave", "critical", "−6"))
+
+    def test_a_request_of_a_size_that_is_seldom_asked_for(self):
+        """The pages mark it by the requests of two weeks, so the notice has to know of them as well."""
+        for i in range(12):
+            t = NOW - (5 + i % 5) * 86400
+            rec = raw_job("pt-big%05d" % i, "SUCCEEDED", t, started=t + 60 * (20 + i), completed=t + 9000, gpus=8)
+            self.store.upsert_jobs([model.normalize_job(rec, ME, t)], seen=t)
+        self.store.kv_set("workspace", "demo-ws")
+        self.sco.add(raw_job("pt-wait0001", "QUEUEING", NOW - 3 * 3600, gpus=8))
+        snap = self.cycle()
+        self.assertEqual([(x["title"], x["args"]["job"]) for x in snap["insights"] if x["kind"] == "overdue"],
+                         [("有个请求等得太久", model.job_key(snap["jobs"][0]))])
+        usual = self.col.answers.value("forecast")["jobs"][0]["usual"]
+        self.assertEqual((usual["n"], usual["days"]), (13, 14))  # the one that waits is among them
+
+    def test_a_rule_that_fails_costs_only_the_remarks(self):
+        self.lose()
+        with mock.patch.object(insights, "build", side_effect=ZeroDivisionError):
+            snap = self.cycle()
+        self.assertEqual((snap["insights"], len(snap["recent"])), ([], 6))
+
+    def test_an_old_list_says_nothing_about_now(self):
+        self.lose()
+        self.cycle()
+        self.sco.fail["acp jobs list"] = "500 Internal Server Error"
+        for _ in range(3):
+            snap = self.cycle(100)
+        self.assertEqual([x["kind"] for x in snap["insights"]], ["stale", "wave", "stale"])
+        for _ in range(4):
+            snap = self.cycle(100)
+        self.assertEqual([x["kind"] for x in snap["insights"]], ["stale", "stale"])
+
+
 class IdleSco(WorldSco):
     """WorldSco whose GPU query reports one idle GPU and one busy GPU."""
 
@@ -637,7 +1468,8 @@ class GpuCollectorTests(CollectorTestCase):
         self.assertEqual(self.sco.tty_calls, [])  # a collection round never execs
         self.assertNotIn("acp jobs get-workers", [" ".join(c[:3]) for c in self.sco.calls])
 
-    def test_idle_gpus_become_an_alert_and_no_notification_by_default(self):
+    def test_idle_gpus_become_an_alert_also_when_nobody_wants_to_be_told(self):
+        self.cfg.update({"notify": {"gpu_idle": False}})
         self.sco.add(raw_job("pt-mine0001", "RUNNING", NOW - 3600, started=NOW - 3000, gpus=2))
         self.cycle()
         self.col.gpu.run_round()
@@ -654,16 +1486,28 @@ class GpuCollectorTests(CollectorTestCase):
         # Only the Running worker of the fixture was sampled, and only my job.
         self.assertTrue(all(a[4].endswith("-worker-0") for a in self.sco.tty_calls))
 
-    def test_idle_notification_when_turned_on(self):
-        self.cfg.update({"notify": {"gpu_idle": True}})
+    def test_projects_have_the_figures_of_their_cards(self):
+        self.sco.add(raw_job("pt-mine0001", "RUNNING", NOW - 3600, started=NOW - 3000, gpus=2))
+        self.sco.add(named(raw_job("pt-mine0002", "RUNNING", NOW - 3600, started=NOW - 3000, gpus=2), "rm-1"))
+        self.cycle()
+        self.col.gpu.run_round()
+        snap = self.col.snapshot()  # made again when the round was over
+        rows = {p["id"]: (p["sampled_gpus"], p["util"], p["low_gpus"], p["idle_gpus"]) for p in snap["projects"]}
+        self.assertEqual(rows, {"exp": (2, 45, 1, 0), "rm": (2, 45, 1, 0)})
+        self.assertEqual(snap["gpu"]["summary"]["gpus"], 4)
+        self.assertEqual(len(self.store.gpu_samples_since(0)), 4)
+        self.now[0] += 300
+        self.col.gpu.run_round()
+        self.assertEqual({p["idle_gpus"] for p in self.col.snapshot()["projects"]}, {1})
+
+    def test_idle_cards_are_told_of(self):
         self.sco.add(raw_job("pt-mine0001", "RUNNING", NOW - 3600, started=NOW - 3000, gpus=2))
         self.cycle()
         for _ in range(3):
             self.col.gpu.run_round()
             self.now[0] += 300
         self.assertEqual(self.kinds().count("gpu_idle"), 1)
-        self.assertEqual(len(self.notifier.sent), 1)
-        self.assertIn("可能空闲", self.notifier.sent[0][0])
+        self.assertEqual([title for title, _ in self.notifier.sent], ["有卡没在算"])
 
     def test_workspace_change_resets_sampling(self):
         self.sco.add(raw_job("pt-mine0001", "RUNNING", NOW - 3600, started=NOW - 3000, gpus=2))
@@ -711,7 +1555,6 @@ class GpuCollectorTests(CollectorTestCase):
         self.assertEqual(len(self.store.gpu_history_since(0)), 1)
 
     def test_doctor_reports_gpu_sampling(self):
-        from scpanel import collector as collector_mod
         # A stand-in path: the check must not depend on sco being installed on this machine.
         self.sco.executable = lambda: "/fake/sco"
         checks = {c["name"]: c for c in collector_mod.doctor_checks(self.cfg.get(), self.sco, self.tmp.name)}
@@ -719,18 +1562,44 @@ class GpuCollectorTests(CollectorTestCase):
         supported = collector_mod.tty_supported()
         if supported:
             self.assertTrue(c["ok"])
-            self.assertIn("只读 exec", c["detail"])
+            self.assertEqual(c["detail"], "每 5 分钟读一轮，只在我自己的任务里运行 nvidia-smi。一轮最多 64 个任务，同时 3 个。")
         else:
             self.assertFalse(c["ok"])
             self.assertTrue(c["warn"])
         self.cfg.update({"gpu": {"enabled": False}})
         checks = {c["name"]: c for c in collector_mod.doctor_checks(self.cfg.get(), self.sco, self.tmp.name)}
         if supported:
-            self.assertIn("关闭", checks["显卡采样"]["detail"])
+            self.assertEqual(checks["显卡采样"]["detail"], "在设置里关掉了“读显卡”，别的页照常")
         self.assertEqual(self.sco.tty_calls, [])
 
+    def test_doctor_says_whether_sco_is_signed_in(self):
+        self.sco.executable = lambda: "/fake/sco"
+
+        def look(error=None):
+            self.sco.fail, self.sco.calls = {"acp jobs list": error} if error else {}, []
+            checks = collector_mod.doctor_checks(self.cfg.get(), self.sco, self.tmp.name)
+            return {c["name"]: c for c in checks}, [" ".join(c[:3]) for c in self.sco.calls]
+        checks, calls = look()
+        self.assertEqual([checks[name]["ok"] for name in ("sco 已登录", "工作空间可列任务", "CCI 容器可读")], [True] * 3)
+        # Without the account nothing can be read. One line says so, and no other question is asked.
+        checks, calls = look("401 Unauthorized")
+        self.assertEqual(calls, ["version", "acp jobs list"])
+        self.assertEqual((checks["sco 已登录"]["ok"], checks["sco 已登录"]["detail"]), (False, "auth：401 Unauthorized"))
+        self.assertEqual(checks["sco 已登录"]["text"], "平台不认这个 AccessKey：401 Unauthorized")
+        self.assertEqual(list(checks), ["找到 sco", "sco 版本", "sco 已登录", "显卡采样", "数据目录可写"])
+        self.assertFalse(look("403 SignatureDoesNotMatch")[0]["sco 已登录"]["ok"])
+        # The platform knows who asks and has no such workspace.
+        checks, _ = look("404 Not Found")
+        self.assertEqual([checks[name]["ok"] for name in ("sco 已登录", "工作空间可列任务")], [True, False])
+        self.assertEqual([checks["工作空间可列任务"][k] for k in ("detail", "text")],
+                         ["not_found：404 Not Found", "没有这个工作空间：404 Not Found"])
+        # These do not tell.
+        for error in ("403 Forbidden", "context deadline exceeded", "500 Internal Server Error"):
+            checks, _ = look(error)
+            self.assertNotIn("sco 已登录", checks)
+            self.assertFalse(checks["工作空间可列任务"]["ok"])
+
     def test_doctor_without_sco_still_says_when_sampling_cannot_work_here(self):
-        from scpanel import collector as collector_mod
         self.sco.executable = lambda: None
         with mock.patch.object(collector_mod, "tty_supported", lambda: False):
             checks = collector_mod.doctor_checks(self.cfg.get(), self.sco, self.tmp.name)

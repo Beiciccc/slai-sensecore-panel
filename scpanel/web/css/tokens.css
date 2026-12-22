@@ -1,0 +1,131 @@
+/* Colour, type and depth. Everything else refers to these names.
+ *
+ * The page is a chip seen from above. Plates of silicon lie side by side on the substrate, parted by narrow channels; what
+ * is cut into a plate is a basin, and what is set into a basin is a cell. Light comes from the cells only: rose is a card
+ * that computes, brighter the harder it works, and rose is used for nothing else. What waits is an outline or a hatching,
+ * a selection is drawn in ink, and the project colours are small and never glow.
+ *
+ * 1rem is 10 px, 11.6 px in a large window; the scripts read the size of the text from the page (core/size.js).
+ */
+
+:root {
+  --font: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, "Cascadia Mono", Consolas, "Noto Sans Mono CJK SC", monospace;
+
+  --side: 19.6rem;
+  --bar: 4.8rem;
+  --gap: .7rem;
+  --edge: 1rem;
+  --pad: 1.6rem;
+  --r: .4rem;
+  --r-tray: .2rem;
+
+  --ease: cubic-bezier(.3, .7, .2, 1);
+  --spring: cubic-bezier(.3, .9, .3, 1);
+
+  /* Room for the window buttons; the macOS app sets the real figures. */
+  --lights-w: 0px;
+  --lights-h: 0px;
+}
+
+html { font-size: 62.5%; }
+@media screen and (min-width: 1700px) and (min-height: 1004px) { html { font-size: 72.5%; } }
+
+/* ------------------------------------------------------------------ dark */
+html[data-theme="dark"] {
+  color-scheme: dark;
+
+  --win0: #0c0d0f; --win1: #0c0d0f;            /* the substrate */
+  --film: rgba(12, 13, 15, .62);               /* the substrate, thin: over the material of a popover */
+  --pan0: #191a1e; --pan1: #16171a;            /* a plate */
+  --surface: #17181b;                          /* a plate as one colour: gaps between the parts of a chart */
+  --raise: #17181b;                            /* behind a saved picture */
+  --well: #090a0b;                             /* a basin, cut in */
+  --thumb0: #32343a; --thumb1: #2a2c31;        /* set into a basin */
+  --ctl0: #26282d; --ctl1: #202226;            /* a button */
+  --pop: #212328; --tip: #212328;              /* above everything */
+  --veil: rgba(0, 0, 0, .58);
+
+  --ink: #f2f0f1; --ink-2: #abadb4; --ink-3: #8b8e96; --ink-4: #5e6168;
+  --on: #17181b;                               /* on a filled mark */
+  --line: rgba(255, 255, 255, .075); --line-2: rgba(255, 255, 255, .17);
+  --hover: rgba(255, 255, 255, .055); --press: rgba(255, 255, 255, .10); --track: rgba(255, 255, 255, .14);
+
+  --pick: #f2f0f1; --pick-soft: rgba(255, 255, 255, .14);   /* what is selected, what was searched for */
+  --switch-off: #0a0b0d; --switch-on: #6f7681;
+  --crit: #ff6d4e; --warn: #f5a63d; --good: #4cc38c;
+  --crit0: #2b1c19; --crit1: #241816; --warn0: #29221a; --warn1: #231e18; --good0: #18231e; --good1: #161e1b;
+
+  /* projects, by slot, and the basins their cards stand in */
+  --p0: #40a1fb; --p1: #989401; --p2: #008b77; --p3: #9a5fcc; --p4: #26acb4; --p5: #a75f39; --p6: #5771f4; --p7: #2b6899; --px: #8a8d95;
+  --t0: #0a0b0d; --t1: #0a0b0d; --t2: #0a0b0d; --t3: #0a0b0d; --t4: #0a0b0d; --t5: #0a0b0d; --t6: #0a0b0d; --t7: #0a0b0d; --tx: #0a0b0d;
+
+  /* a card that computes, from nothing to all it can; and any other measured value */
+  --u0: #1f1a20; --u1: #4a273f; --u2: #873468; --u3: #cf4f8b; --u4: #ff96b0;
+  --m0: #2b2d32; --m1: #44484f; --m2: #6f7681; --m3: #a7aeb8; --m4: #e2e8ef;
+  --none: #1b1c1f;                             /* measured, and nothing at all */
+  --strip: #565a63;
+  --on-fill: #ffffff;
+
+  --rim: inset 0 1px 0 rgba(255, 255, 255, .05), 0 0 0 1px #040405;
+  --drop: 0 1px 0 1px rgba(255, 255, 255, .06);
+  --cut: inset 0 0 0 1px #050506, 0 1px 0 rgba(255, 255, 255, .07);
+  --lift: inset 0 1px 0 rgba(255, 255, 255, .10), 0 0 0 1px #070708, 0 1px 2px rgba(0, 0, 0, .45);
+  --tile: inset 0 1px 0 rgba(255, 255, 255, .13);
+  --sheen: linear-gradient(rgba(255, 255, 255, .035), rgba(255, 255, 255, 0) 55%);
+  --float: 0 0 0 1px #3b3e45, 0 1.6rem 4rem -.8rem rgba(0, 0, 0, .8), 0 .3rem .8rem rgba(0, 0, 0, .35);
+  --hole: transparent; --holecut: 0 0 0 0 transparent;
+}
+
+/* ----------------------------------------------------------------- light */
+html[data-theme="light"] {
+  color-scheme: light;
+
+  --win0: #dfe0dc; --win1: #dfe0dc;
+  --film: rgba(232, 233, 229, .74);
+  --pan0: #f7f7f5; --pan1: #f3f3f0;
+  --surface: #f5f5f2;
+  --raise: #f5f5f2;
+  --well: #e2e3de;
+  --thumb0: #ffffff; --thumb1: #f8f8f6;
+  --ctl0: #fdfdfc; --ctl1: #f4f4f1;
+  --pop: #fcfcfa; --tip: #fcfcfa;
+  --veil: rgba(34, 35, 32, .32);
+
+  --ink: #17181a; --ink-2: #4b4d52; --ink-3: #5e6065; --ink-4: #8d8f95;
+  --on: #ffffff;
+  --line: rgba(23, 24, 26, .115); --line-2: rgba(23, 24, 26, .25);
+  --hover: rgba(23, 24, 26, .05); --press: rgba(23, 24, 26, .09); --track: rgba(23, 24, 26, .14);
+
+  --pick: #17181a; --pick-soft: rgba(23, 24, 26, .13);
+  --switch-off: #bfc1c2; --switch-on: #23282f;
+  --crit: #c5351a; --warn: #9c5b00; --good: #1b7a50;
+  --crit0: #f8e6e0; --crit1: #f4e0d9; --warn0: #f7ecd8; --warn1: #f3e6ce; --good0: #e6f1e8; --good1: #dfece2;
+
+  --p0: #267ee8; --p1: #919303; --p2: #0d8870; --p3: #7a37ad; --p4: #289abb; --p5: #833922; --p6: #9082e1; --p7: #085b87; --px: #7a7c82;
+  --t0: #dfe0db; --t1: #dfe0db; --t2: #dfe0db; --t3: #dfe0db; --t4: #dfe0db; --t5: #dfe0db; --t6: #dfe0db; --t7: #dfe0db; --tx: #dfe0db;
+
+  --u0: #dedad8; --u1: #e0b4bf; --u2: #d27a97; --u3: #ad3c6a; --u4: #6f1041;
+  --m0: #cfd0cd; --m1: #b3b6b9; --m2: #898f97; --m3: #555b64; --m4: #23282f;
+  --none: #d3d4cf;
+  --strip: #9a9da3;
+  --on-fill: #ffffff;
+
+  --rim: inset 0 1px 0 #ffffff, 0 0 0 1px #c3c4be;
+  --drop: 0 1px 0 1px rgba(255, 255, 255, .8), 0 1.4rem 2.6rem -2rem rgba(40, 42, 38, .38);
+  --cut: inset 0 0 0 1px #c6c7c1, 0 1px 0 rgba(255, 255, 255, .9);
+  --lift: inset 0 1px 0 #ffffff, 0 0 0 1px #bfc0ba, 0 1px 2px rgba(40, 42, 38, .16);
+  --tile: inset 0 1px 0 rgba(255, 255, 255, .22);
+  --sheen: linear-gradient(rgba(255, 255, 255, .05), rgba(255, 255, 255, 0) 55%);
+  --float: 0 0 0 1px #b4b5af, 0 1.6rem 3.8rem -1rem rgba(40, 42, 38, .42), 0 .3rem .8rem rgba(40, 42, 38, .10);
+  --hole: transparent; --holecut: 0 0 0 0 transparent;
+}
+
+/* ----------------------------------------------------------- more contrast */
+/* Asked for in the settings of the system. Only text and lines change; what is measured keeps its colour. */
+@media (prefers-contrast: more), (forced-colors: active) {
+  html[data-theme="dark"] { --ink: #ffffff; --ink-2: #dcdee2; --ink-3: #c3c6cc; --ink-4: #969aa2; --line: rgba(255, 255, 255, .26); --line-2: rgba(255, 255, 255, .5); --track: rgba(255, 255, 255, .3); }
+  html[data-theme="light"] { --ink: #000000; --ink-2: #2b2d31; --ink-3: #3c3e43; --ink-4: #5e6065; --line: rgba(23, 24, 26, .34); --line-2: rgba(23, 24, 26, .6); --track: rgba(23, 24, 26, .34); }
+}
+/* Windows would paint every surface in the colours of its contrast theme, and nothing would be left of the cards. */
+@media (forced-colors: active) { html { forced-color-adjust: none; } }

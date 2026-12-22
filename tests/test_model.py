@@ -119,6 +119,29 @@ class NormalizeTests(unittest.TestCase):
         self.assertEqual(j["image"], "img:1")
         self.assertEqual(j["cluster"], "")
 
+    def test_numbers_no_job_can_have(self):
+        """One record of somebody must not spoil the sums, nor keep the others out of the database."""
+        def counts(replicas, gpus):
+            spec = {"replicas": replicas, "requests": {"nvidia.com/gpu": gpus, "cpu": gpus, "memory": gpus}}
+            j = normalize_job({"roles": [{"total_replicas": replicas, "resource_spec": [spec]}]}, ME, NOW)
+            json.dumps(j, allow_nan=False)
+            return j["nodes"], j["ready"], j["gpus"], j["cpu"], j["mem_gib"]
+        self.assertEqual(counts(2, "8"), (2, 2, 16, 16, 16))
+        for odd in (10 ** 19, 10 ** 400, -3, float("nan"), float("inf"), "9" * 400, "1e9", True, None, [1]):
+            n = 1 if odd == "1e9" else 0
+            self.assertEqual(counts(2, odd), (2, 2, 2 * n, 2 * n, 2 * n), repr(odd)[:20])
+            self.assertEqual(counts(odd, 8), (n, n, 8 * n, 8 * n, 8 * n), repr(odd)[:20])
+
+    def test_text_that_cannot_be_sent(self):
+        half = "x\ud800"  # one half of an emoji, as JSON can carry it
+        j = normalize_job({"name": half, "uid": half, "display_name": half, "state": half,
+                           "ownership": {"user_name": half}, "resource_pool": {"name": half, "display_name": half},
+                           "scheduling": {"quota_type": half, "priority": half},
+                           "roles": [{"image_path": half, "resource_spec": [{"name": half, "description": half}]}]}, ME, NOW)
+        json.dumps(j, ensure_ascii=False).encode("utf-8")
+        self.assertEqual((j["display_name"], j["quota"], j["image"]), ("x?", "X?", "x?"))
+        self.assertEqual(normalize_job({"display_name": "评测 \U0001f600"}, ME, NOW)["display_name"], "评测 \U0001f600")
+
     def test_garbage_input(self):
         j = normalize_job({"roles": "x", "ownership": None, "state": None}, ME, NOW)
         self.assertEqual(j["phase"], "unknown")
@@ -151,6 +174,31 @@ class TimeAndPhaseTests(unittest.TestCase):
         self.assertEqual(phase_of("DELETED", None, 0), "deleted")
         self.assertEqual(phase_of("WEIRD", None, 0), "unknown")
         self.assertEqual(set(model.ACTIVE_PHASES), {"queued", "starting", "running", "recovering", "stopping"})
+
+    def test_a_state_that_nobody_knows(self):
+        """The run was still there when it was read: until then it went on, and not only until it began."""
+        raw = {"name": "pt-x", "uid": "u", "state": "MIGRATING", "create_time": "2026-12-07T10:30:00Z",
+               "start_time": "2026-12-07T18:30:00Z", "update_time": "2026-12-07T18:30:00Z"}
+        for now in (NOW, NOW + 600):  # it goes on as long as it is seen
+            j = normalize_job(raw, ME, now)
+            self.assertEqual((j["phase"], j["completed"], j["updated"]), ("unknown", now, NOW - 7200))
+            self.assertEqual((model.end_time(j), j["run_s"], j["maybe_preempted"]), (now, now - NOW + 7200, False))
+        # What the platform says about the end counts more, and no end comes before the start.
+        self.assertEqual(model.end_time(normalize_job(dict(raw, complete_time="2026-12-07T19:30:00Z"), ME, NOW)), NOW - 3600)
+        self.assertEqual(model.end_time(normalize_job(dict(raw, suspend_time="2026-12-07T19:30:00Z"), ME, NOW)), NOW - 3600)
+        self.assertEqual(normalize_job(raw, ME, NOW - 9000)["run_s"], 0)
+        self.assertIsNone(normalize_job(dict(raw, state="RUNNING"), ME, NOW)["completed"])
+
+    def test_mark_lost(self):
+        raw = {"name": "pt-x", "uid": "u", "state": "RUNNING", "create_time": "2026-12-07T10:30:00Z",
+               "start_time": "2026-12-07T18:30:00Z", "scheduling": {"quota_type": "SPOT"}}
+        j = model.mark_lost(normalize_job(raw, ME, NOW + 9000), NOW)
+        self.assertEqual((j["phase"], j["state"], j["completed"], j["run_s"], j["wait_s"], j["maybe_preempted"], j["mine"]),
+                         ("unknown", "RUNNING", NOW, 7200, 8 * 3600, False, False))
+        self.assertEqual(model.mark_lost(normalize_job(raw, ME, NOW), NOW - 9000)["run_s"], 0)
+        del raw["start_time"]
+        j = model.mark_lost(normalize_job(dict(raw, state="QUEUEING"), ME, NOW + 9000), NOW)
+        self.assertEqual((j["phase"], j["completed"], j["run_s"], j["wait_s"]), ("unknown", NOW, None, None))
 
     def test_mark_deleted(self):
         j = normalize_job(fixture_json("jobs_list.json")[9], ME, NOW)

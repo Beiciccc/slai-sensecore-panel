@@ -1,8 +1,10 @@
 """Shared helpers for the test suite."""
 
+import contextlib
 import json
 import logging
 import os
+import sqlite3
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -25,3 +27,35 @@ def fixture_text(name):
 
 def fixture_json(name):
     return json.loads(fixture_text(name))
+
+
+class _FullDisk:
+    """A database connection whose writes do not get through."""
+
+    def __init__(self, db):
+        self._db = db
+
+    def __getattr__(self, name):
+        return getattr(self._db, name)
+
+    def commit(self):
+        raise sqlite3.OperationalError("database or disk is full")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, error, *rest):
+        if error is None:
+            self.commit()
+        return self._db.__exit__(error, *rest)
+
+
+@contextlib.contextmanager
+def full_disk(store):
+    """There is no room for what ``store`` wants to write."""
+    db = store._db
+    store._db = _FullDisk(db)
+    try:
+        yield
+    finally:
+        store._db = db

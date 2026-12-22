@@ -1,0 +1,289 @@
+/* 显卡 */
+
+.p-wall { flex: 1 0 0px; min-height: 62rem; grid-template: minmax(0, 1fr) / minmax(0, 1fr) 30rem; align-content: stretch; }
+.w-none { grid-area: 1 / 1 / -1 / -1; }
+.w-cards { padding: 1.3rem 1.6rem 1.3rem; container: wall-head / inline-size; }
+.w-cards > .panel-head { gap: 2.4rem; align-items: flex-start; margin-bottom: 0; }
+.w-cards > .panel-head .panel-end { align-self: flex-start; padding-top: .3rem; }
+/* the chosen measure leads and gives the cells their colour, whichever of them it is */
+.w-lead { display: flex; align-items: last baseline; gap: 2.8rem; order: -1; text-align: left; }
+
+/* what the signs on the cells mean, and how the cells are grouped */
+.w-bar { display: flex; align-items: flex-start; justify-content: space-between; gap: 1.2rem; margin: 0 0 .9rem 3.3rem; }
+.w-signs { display: flex; flex-wrap: wrap; align-items: center; gap: .2rem .4rem; min-height: 2.9rem; }
+.w-signs > button { display: flex; align-items: center; gap: .5rem; height: 2.6rem; padding: 0 .7rem; border-radius: .3rem; color: var(--ink-2); font-size: 1.2rem; white-space: nowrap; }
+.w-signs > button:hover { background: var(--hover); }
+.w-signs > button[aria-pressed="true"] { background: var(--press); color: var(--ink); }
+.w-signs b { margin-left: .1rem; color: var(--ink); font-variant-numeric: tabular-nums; }
+.w-signs .ic { width: 1.4rem; height: 1.4rem; stroke-width: 2.2; }
+.w-signs .legend { margin-left: .7rem; }
+.corner-key { position: relative; width: 1.3rem; height: 1.3rem; border-radius: .2rem; box-shadow: inset 0 0 0 1px var(--ink-3); }
+.corner-key::after { content: ""; position: absolute; top: 0; right: 0; width: .6rem; height: .6rem; border-radius: .1rem; background: var(--ink-2); }
+
+.w-dist { flex: 0 1 32rem; min-width: 0; height: 6.6rem; margin: -.1rem 0 0 auto; display: flex; align-items: flex-end; gap: .7rem; color: var(--ink-3); font-size: 1.1rem; font-variant-numeric: tabular-nums; }
+.w-dist small { margin-bottom: .2rem; font: 500 1em/1 var(--font); white-space: nowrap; }
+.w-bins { flex: 1 1 0; min-width: 0; height: 100%; display: flex; }
+.w-dist .bin { position: relative; flex: 1 1 0; min-width: 0; height: 100%; outline: none; }
+.w-dist .bin[role] { cursor: pointer; }
+.w-dist .bin.is-lit, .w-dist .bin:focus-visible { background: linear-gradient(var(--press), var(--press)) 0 0 / 100% calc(100% - .2rem) no-repeat; }
+.w-dist .bin i { position: absolute; left: .1rem; right: .1rem; bottom: 1.2rem; height: calc(var(--h) * 4rem); min-height: .25rem; background: var(--c); }
+.w-dist .bin b { position: absolute; left: 50%; bottom: calc(100% + .3rem); translate: -50%; color: var(--ink); font: 640 1.1rem/1 var(--font); font-style: normal; }
+.w-dist .w-bins .bin::after { content: ''; position: absolute; left: .1rem; right: .1rem; bottom: .6rem; height: .3rem; background: var(--s); }
+.w-dist .is-still { flex: none; display: flex; align-items: flex-end; padding: 0 .3rem; margin-right: .5rem; }
+.w-dist .is-still small { margin-bottom: -.4rem; }
+.w-dist .is-still i { left: 50%; right: auto; width: .9rem; min-height: .4rem; translate: -50%; border: 1.5px solid var(--warn); background: none; }
+.w-dist.is-pinned .bin:not(.is-lit) { opacity: .4; }
+
+.w-cards .wall { flex: 1.62 1 0; }
+.w-cards.is-some .wall { flex-grow: 1; }
+.w-cards .tray-figures { justify-content: flex-start; gap: .8rem; }
+.w-cards .tray-figures b { font-size: 2rem; }
+.w-cards .tray-note { font-size: 1.2rem; }
+.weave { position: relative; flex: 1 1 0; min-height: 12rem; margin-top: .4rem; }
+.weave-in { position: absolute; inset: 0; }
+.weave .cv:focus-visible { outline-offset: 2px; border-radius: .2rem; }
+.weave.is-off { display: grid; place-items: center; }
+/* how to read the strips */
+.w-foot { display: flex; align-items: center; gap: 1.6rem; flex: none; margin: .7rem 0 0 4rem; color: var(--ink-2); font-size: 1.2rem; white-space: nowrap; overflow: hidden; }
+.w-foot > :nth-child(2) { overflow: hidden; text-overflow: ellipsis; }
+.w-foot b { color: var(--ink); font-variant-numeric: tabular-nums; }
+.w-key { display: flex; align-items: center; gap: .6rem; flex: none; }
+.gap-key { width: .1rem; height: 1.2rem; margin: 0 .3rem; background: var(--ink-3); }
+.rest-key { width: .7rem; height: 1.2rem; background: var(--warn); }
+.w-none { padding: 1rem; }
+
+.w-figs .fact > span { display: flex; align-items: center; gap: .5rem; }
+.w-figs .fact .ic { width: 1.4rem; height: 1.4rem; stroke-width: 2.2; }
+.w-word { display: block; margin-bottom: .7rem; font: 640 2rem/2.8rem var(--font); }
+
+/* a handful of cards: every job in a basin of its own, which opens as a whole */
+.p-wall:has(> .is-few) { grid-template-columns: minmax(0, 1fr); min-height: 63.4rem; }
+.w-few { container: w-few / size; flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; gap: .8rem; margin: .9rem -.3rem 0; padding: .3rem; overflow-y: auto; }
+/* The picture of a card is as high as the basins allow, and as high in all of them: so all names hang from one line. */
+.w-one {
+  --most: 16rem; --free: calc((100cqh - var(--gaps)) / var(--units)); --chip: clamp(5.8rem, var(--free) - 2.4rem, var(--most)); --more: 0rem;
+  container: w-one / size; position: relative; flex: var(--takes) 1 0; min-height: calc(var(--takes) * 8rem + var(--more));
+  display: grid; grid-template: max(0rem, (var(--free) - var(--chip)) / 2 - 1.2rem) minmax(0, 1fr) / calc(var(--chip) * 1.915) 28rem minmax(0, 1fr); align-items: start; gap: 0 2.4rem;
+  padding: 1.2rem 1.6rem 1rem 1.3rem; border-radius: .3rem; background: var(--well); box-shadow: var(--cut); cursor: pointer; transition: opacity .16s, box-shadow .12s;
+}
+/* The heads of the table and the hours stand in the margin of the first basin and of the last: the rows themselves are all alike. */
+.w-one.is-first { --more: 1.4rem; padding-top: 2.6rem; } .w-one.is-first > .scope { margin-top: -1.4rem; }
+.w-one.is-last { --more: 2rem; padding-bottom: 3rem; } .w-one.is-last > .scope { margin-bottom: -2rem; }
+.w-one:hover:not(:has(.btn:hover)), .w-one:has(.w-more:focus-visible) { box-shadow: var(--cut), 0 0 0 2px var(--ink); }
+.w-one.is-asked { box-shadow: var(--cut), 0 0 0 3px var(--pick); }
+.w-one.is-dim { opacity: .35; }
+.w-one .package { display: block; width: 100%; margin: 0; }
+.w-chip { grid-area: 2 / 1; }
+/* The word in a chip is written equally large however small the chip is drawn; where it has no room any more, the figure speaks for itself. */
+.w-chip, .w-chips > div { container: w-chip / inline-size; }
+.p-wall .package .word { font-size: 12px; }
+.w-card .package .word { font-size: 13px; }
+@container w-chip (max-width: 26rem) { .p-wall .package .word { font-size: 14px; } }
+@container w-chip (max-width: 22rem) { .p-wall .package .word { font-size: 16.5px; } }
+@container w-chip (max-width: 18rem) { .p-wall .package .word { font-size: 19px; } }
+.w-one .package .board { fill: var(--surface); fill-opacity: 1; }
+.w-one > :is(.scope, .w-fate, .fill) { grid-area: 1 / 3 / 3 / 4; align-self: stretch; }
+.scope { position: relative; min-width: 0; min-height: 0; }
+.scope .cv { position: absolute; inset: 0; width: 100%; height: 100%; }
+.scope .cv:focus-visible { outline-offset: 2px; border-radius: .2rem; }
+.scope.is-empty { display: grid; place-items: center; }
+
+.w-id { grid-area: 2 / 2; min-width: 0; display: flex; flex-direction: column; gap: .45rem; margin-top: -.3rem; font-variant-numeric: tabular-nums; }
+.w-name { display: flex; align-items: baseline; gap: 1.2rem; min-width: 0; }
+.w-name h3 { min-width: 0; font-size: 1.6rem; font-weight: 640; letter-spacing: -.01em; white-space: nowrap; }
+.w-more { display: inline-flex; align-items: center; gap: .1rem; flex: none; margin-left: auto; border-radius: .2rem; color: var(--ink-2); font-size: 1.2rem; white-space: nowrap; }
+.w-more .ic { width: 1.3rem; height: 1.3rem; margin-right: -.2rem; }
+.w-more:hover, .w-one:hover .w-more { color: var(--ink); }
+.w-one .w-more:focus-visible { outline: none; }
+.w-id p { word-break: keep-all; }                    /* what does not fit into a line goes on after a comma */
+.w-since, .w-stay { color: var(--ink-2); }
+.w-stay b { color: var(--ink); }
+.w-stay .ic { display: none; width: 1.4rem; height: 1.4rem; margin: 0 .35rem 0 -.1rem; vertical-align: -.2rem; }
+.w-lag { color: var(--ink); font-weight: 500; }
+.w-storm { display: flex; align-items: baseline; gap: .35rem; color: var(--ink-2); font-size: 1.2rem; }
+.w-storm .ic { width: 1.4rem; height: 1.4rem; margin-left: -.1rem; align-self: center; }
+.w-acts { display: flex; margin-top: .4rem; }
+
+/* the cards of one job */
+.w-chips { grid-area: 2 / 1; display: grid; grid-template-columns: repeat(var(--across), minmax(0, 1fr)); justify-items: start; gap: .8rem 1.2rem; }
+.w-chips > div { width: 100%; max-width: calc((100cqh - (var(--down) - 1) * .8rem) / var(--down) * 1.915); transition: opacity .12s; }
+.w-chips > .is-dim { opacity: .35; }
+.w-few:not(.is-alone) .w-chips .word { display: none; }
+.w-chips .package .big { font-size: 38px; transform: translateY(13px); }
+.package .nth { font-size: 21px; font-weight: 600; fill: var(--ink-2); font-variant-numeric: tabular-nums; }
+
+/* one job alone has room for its card above what is known about it, and so have two */
+.is-alone > .w-one:not(.is-job) { grid-template: auto minmax(0, 1fr) / 34rem minmax(0, 1fr); gap: 1.8rem 3.2rem; padding: 1.8rem 2rem 1.4rem 1.8rem; }
+.is-alone > .w-one:not(.is-job) > .w-chip { grid-area: 1 / 1; }
+.is-alone > .w-one:not(.is-job) > .w-id { grid-area: 2 / 1; align-self: stretch; min-height: 0; margin: 0; gap: .7rem; }
+.is-alone > .w-one:not(.is-job) > :is(.scope, .w-fate, .fill) { grid-area: 1 / 2 / 3 / 3; }
+.is-alone .w-name h3 { font-size: 1.9rem; }
+@container w-few (min-height: 50rem) {
+  .is-pair > .w-one { --under: 11.8rem; grid-template: auto minmax(0, 1fr) / clamp(28rem, (var(--free) - 2.6rem - var(--under)) * 1.915, 32rem) minmax(0, 1fr); gap: 1.4rem 3.2rem; padding: 1.4rem 2rem 1.2rem 1.6rem; }
+  .is-pair > .w-one.is-first { padding-top: 2.8rem; } .is-pair > .w-one.is-last { padding-bottom: 3.2rem; }
+  .is-pair > .w-one > .w-chip { grid-area: 1 / 1; width: min(100%, (100cqh - var(--under)) * 1.915); }
+  .is-pair > .w-one > .w-chips { grid-area: 1 / 1; }
+  .is-pair > .w-one > .w-chips > div { max-width: calc((100cqh - var(--under) - (var(--down) - 1) * .8rem) / var(--down) * 1.915); }
+  .is-pair > .w-one > .w-id { grid-area: 2 / 1; margin: 0; }
+  .is-pair > .w-one > :is(.scope, .w-fate, .fill) { grid-area: 1 / 2 / 3 / 3; }
+}
+/* one job with several cards: they lie in a row, and below them what each of them did */
+.is-alone > .w-one.is-job { grid-template: auto minmax(0, 1fr) / 30rem minmax(0, 1fr); gap: 2.2rem 3.2rem; padding: 1.8rem 2rem 1.4rem 1.8rem; }
+.is-alone > .w-one.is-job > .w-id { grid-area: 1 / 1; margin: 0; gap: .7rem; }
+.is-alone > .w-one.is-job > .w-chips { grid-area: 1 / 2; grid-template-columns: repeat(var(--across), minmax(0, 28rem)); }
+.is-alone > .w-one.is-job > .w-chips > div { max-width: none; }
+.is-alone .w-chips .package .big { font-size: 30px; transform: none; }
+@container w-chip (max-width: 15.6rem) { .p-wall .package .word { display: none; } .w-chips .package .nth { font-size: 25px; } .w-one .package .big, .is-alone .w-chips .package .big { font-size: 42px; transform: translateY(15px); } }
+@container w-chip (max-width: 10rem) { .w-chips .package .nth { display: none; } }
+.is-alone > .w-one.is-job > :is(.scope, .w-fate, .fill) { grid-area: 2 / 1 / 3 / 3; }
+
+/* In a low basin the lines that matter least give way: since when it runs, then why its chance is open (a sign in the line above says it), then the
+ * chance of a card that does not compute. */
+@container w-one (max-height: 12.8rem) { .w-id:has(.cid-state) .w-since { display: none; } }
+@container w-one (max-height: 11.6rem) { .w-id { gap: .3rem; } .w-id:has(.w-storm) .w-since, .w-id:has(.cid-state) .w-storm { display: none; } .w-id:has(.cid-state) .w-stay .ic { display: inline-block; } }
+@container w-one (max-height: 9.6rem) { .w-id .w-acts { display: none; } }
+@container w-one (max-height: 9rem) { .w-id .w-storm, .w-id:has(.w-stay) .w-since { display: none; } .w-stay .ic { display: inline-block; } }
+@container w-one (max-height: 8rem) { .w-id { gap: .15rem; } .w-id:has(.cid-state) .w-stay { display: none; } }
+@container w-few (max-width: 124rem) { .w-few > .w-one { --most: 12.4rem; } }
+@container w-few (max-width: 100rem) { .w-few > .w-one { --most: 9.6rem; } }
+@container w-few (min-width: 130rem) { .w-one { --most: 19rem; } }
+@container w-few (max-width: 78rem) { .w-few > .w-one { --most: 8.8rem; column-gap: 1.6rem; } }
+
+/* neither readings nor records: there is little to say, so they stand side by side, and the plate ends with them */
+.is-bare > .w-few { container-type: inline-size; flex: none; height: auto; display: grid; grid-template-columns: repeat(auto-fit, minmax(46rem, 1fr)); grid-auto-rows: 14.4rem; }
+.is-bare > .w-few > .w-one { --chip: 12rem; grid-template-rows: 0 minmax(0, 1fr); }
+
+/* why there are no readings */
+.w-why { display: flex; align-items: center; gap: .8rem; margin: .2rem 0 .3rem; color: var(--ink-2); }
+.w-why .ic { width: 1.6rem; height: 1.6rem; }
+.w-why .btn { margin-left: .8rem; } .w-why:has(.btn) + .w-bar { margin-top: .7rem; }
+
+/* what was taken within the last hour, and what there is to do about it */
+.w-lost { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: .2rem 2.4rem; margin-top: .9rem; padding: .5rem 1.3rem .5rem .5rem; border-radius: .3rem; box-shadow: inset 0 0 0 1px var(--line-2); }
+.w-lost ul { flex: 0 1 auto; min-width: 0; }
+.w-gone { display: grid; grid-template-columns: 1.6rem minmax(0, 17rem) minmax(0, 11rem) 8rem 18rem minmax(6.4rem, auto); align-items: center; gap: 1.2rem; width: 100%; height: 3rem; padding: 0 .9rem; border-radius: .3rem; color: var(--ink-2); font-size: 1.2rem; font-variant-numeric: tabular-nums; text-align: left; white-space: nowrap; }
+.w-gone:is(button):hover { background: var(--hover); color: var(--ink); }
+.w-gone > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.w-gone > .ic { width: 1.6rem; height: 1.6rem; overflow: visible; }
+.w-gone > b { color: var(--ink); font-size: 1.3rem; font-weight: 500; }
+.w-gone-then { color: var(--ink); font-weight: 500; }
+.w-gone.is-more { display: flex; gap: .4rem; width: auto; }
+.w-gone.is-more > .ic { width: 1.3rem; height: 1.3rem; }
+.w-then { display: flex; align-items: center; gap: 1.4rem; flex: none; min-height: 3rem; padding-left: .9rem; white-space: nowrap; }
+.panel-head > .w-then { flex-direction: column; align-items: flex-start; gap: .5rem; padding: .4rem 0 0 1.2rem; }
+
+/* nothing is left: the plate ends with the runs that were taken */
+.p-wall:has(> :is(.is-emptied, .is-few.is-bare)) { grid-template-rows: auto; align-content: start; min-height: 0; }
+.w-courses { margin-top: 1.2rem; padding: .6rem .5rem .4rem; border-radius: .3rem; background: var(--well); box-shadow: var(--cut); }
+.w-gone.is-drawn { grid-template-columns: 1.6rem minmax(0, 17rem) minmax(0, 11rem) 8rem minmax(0, 1fr) 18rem 9rem; }
+.w-courses button.w-gone { height: clamp(3rem, (100vh - 20.8rem) / var(--rows), 6.4rem); }
+.w-courses .w-gone > .w-course { position: relative; align-self: stretch; overflow: visible; }
+.w-course i { position: absolute; top: 50%; height: 32%; min-width: 1px; min-height: 1.2rem; transform: translateY(-50%); }
+.w-course .w-tick { top: 0; height: 100%; width: 1px; background: var(--line); transform: none; }
+.w-course .is-waited { box-shadow: inset 0 0 0 1px var(--c); opacity: .6; }
+.w-course .is-ran::before { content: ""; position: absolute; inset: 0 .3rem 0 0; background: var(--c); opacity: .7; }
+.w-course .is-ran::after { content: ""; position: absolute; top: -.3rem; bottom: -.3rem; right: 0; width: .3rem; background: var(--crit); }
+.w-gone.is-axis { height: 2.2rem; }
+.w-gone.is-axis > .w-course { grid-column: 5; }
+.w-gone.is-axis span span { position: absolute; top: .3rem; transform: translateX(-50%); color: var(--ink-3); }
+.w-gone.is-axis span .is-day { color: var(--ink); font-weight: 640; }
+.w-gone.is-axis b { position: absolute; top: .3rem; right: 0; color: var(--ink); font-size: 1.2rem; font-weight: 640; }
+
+/* one card closely */
+.w-card { padding: 1.4rem 1.6rem 1.2rem; overflow: hidden; }
+.cid { display: flex; align-items: center; gap: .2rem; margin-bottom: .4rem; }
+.cid h3 { flex: 1; min-width: 0; font-size: 1.9rem; font-weight: 640; letter-spacing: -.01em; }
+.cid h3 button { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cid h3 button:hover { text-decoration: underline; text-decoration-color: var(--line-2); text-underline-offset: .25em; }
+.cid .btn { width: 2.6rem; height: 2.6rem; padding: 0; }
+.cmeta { display: flex; align-items: center; gap: 1.2rem; min-height: 2rem; color: var(--ink-2); font-size: 1.2rem; white-space: nowrap; }
+.lent { display: flex; align-items: center; gap: .5rem; color: var(--ink-2); font-size: 1.2rem; white-space: nowrap; }
+.mates { display: flex; gap: .25rem; margin-left: auto; }
+.mates button { width: 1.5rem; height: 1.5rem; border-radius: .1rem; background: var(--b); box-shadow: var(--tile); }
+.mates .is-on { box-shadow: 0 0 0 1.5px var(--surface), 0 0 0 3px var(--pick); }
+.mates .is-off::after { content: ""; display: block; width: .6rem; height: .6rem; margin: auto; border-radius: 50%; border: .16rem solid var(--warn); }
+
+.cid-state { display: flex; align-items: center; gap: .5rem; white-space: nowrap; color: var(--ink-2); }
+.cid-state b { color: var(--ink); font-weight: 640; }
+:is(.w-one, .w-card) .cid-state { white-space: normal; }
+.cid-state .ic { width: 1.6rem; height: 1.6rem; margin: 0 -.15rem 0 -.3rem; stroke-width: 2.2; color: var(--ink-3); } /* what follows a sign stands where the name of the project does */
+.cid-state .ic.is-small { width: 1rem; height: 1rem; margin: 0 .15rem 0 0; }
+.cid-state.is-warn .ic { color: var(--warn); }
+
+.w-card h4 { margin: 1.1rem 0 .4rem; color: var(--ink-2); font-size: 1.2rem; font-weight: 500; }
+.w-card h4 + .rugs { margin-top: .1rem; }
+.w-who, .w-what { display: contents; }
+.w-what > .fill { flex: 1 1 12rem; min-height: 9rem; max-height: 19rem; }
+.w-what > .w-fate { flex-basis: 18rem; min-height: 15.5rem; } .w-fate > .fill { min-height: 8rem; }
+.w-what > .w-fate:not(:has(.fill)) { flex: none; min-height: 0; }
+.w-fate { display: flex; flex-direction: column; gap: 1.2rem; }
+.w-fate p { color: var(--ink-2); font-size: 1.2rem; font-variant-numeric: tabular-nums; }
+.w-fate b { color: var(--ink); font-weight: 640; }
+.cfacts { flex: none; margin: .7rem 0 0; }
+.cfacts.facts { grid-template-columns: max-content minmax(0, 1fr); gap: .3rem 1.6rem; }
+.cfacts.facts > div { display: contents; }
+.cfacts.facts dd { font-weight: 500; }
+/* the runs of the same name */
+.w-before { flex: 0 1 auto; display: flex; flex-direction: column; min-height: 0; margin-top: 1rem; }
+.w-before h4 { white-space: nowrap; display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; margin: 0 0 .5rem; color: var(--ink); font-size: 1.3rem; font-weight: 640; }
+.w-before h4 span { overflow: hidden; min-width: 0; text-overflow: ellipsis; color: var(--ink-2); font-size: 1.2rem; font-weight: 400; }
+.w-one .past [aria-current] { background: var(--hover); }
+.w-before > .past { min-height: 0; margin: 0 -.8rem; padding: 0 .8rem; overflow: auto; }
+.w-one .past { --row: clamp(2.4rem, (100cqh - 33rem) / var(--runs), 3rem); } .w-card .past { --row: clamp(2.4rem, (100cqh - 46rem) / var(--runs), 3rem); } .w-card.is-bare .past { --row: clamp(2.4rem, (100cqh - 34rem) / var(--runs), 3.6rem); }
+.w-card .w-before h4 { display: grid; gap: .2rem; }
+.lazy { flex: 0 1 auto; display: flex; flex-direction: column; min-height: 0; margin-top: .2rem; }
+.lazy ul { min-height: 0; margin: 0 -.8rem; overflow: auto; }
+.lazy button { display: grid; grid-template-columns: 1.6rem minmax(0, 1fr) auto minmax(5.4rem, auto); align-items: center; gap: .7rem; width: 100%; height: 2.5rem; padding: 0 .8rem; border-radius: .3rem; text-align: left; }
+.lazy button:hover { background: var(--hover); }
+.lazy [aria-current] { background: var(--press); }
+.lazy .ic { width: 1.5rem; height: 1.5rem; color: var(--warn); stroke-width: 2.3; }
+.lazy b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.lazy span { white-space: nowrap; color: var(--ink-2); font-size: 1.2rem; text-align: right; font-variant-numeric: tabular-nums; }
+
+/* A list of which only the heading would be seen is left out. */
+.w-card { container: wall-card / size; }
+.w-card .facts dt { white-space: nowrap; }
+@container wall-card (max-height: 71rem) { .lazy { display: none; } }
+@container wall-head (max-width: 82rem) { .w-dist { max-width: 26rem; } .w-cards > .panel-head { gap: 1.2rem; } }
+@container wall-head (max-width: 72rem) { .w-dist, .w-signs span i { display: none; } }
+@container wall-head (max-width: 104rem) { .w-lost .w-gone { grid-template-columns: 1.6rem minmax(0, 17rem) 18rem minmax(6.4rem, auto); } .w-lost .w-gone > :is(.ptag, .w-gone-at), .w-courses .w-gone-at { display: none; } .w-gone.is-drawn { grid-template-columns: 1.6rem minmax(0, 17rem) minmax(0, 11rem) minmax(0, 1fr) 18rem 9rem; } .w-gone.is-axis > .w-course { grid-column: 4; } }
+
+/* The figures at the head choose the measure as well. */
+@media screen and (max-width: 1199px) { .w-paint { display: none; } }
+@media screen and (max-width: 1239px) { .p-wall { grid-template-columns: minmax(0, 1fr) 27rem; } }
+@media screen and (max-width: 1023px) {
+  .p-wall { flex: none; min-height: 0; grid-template: 62rem 50rem / minmax(0, 1fr); }
+  .w-card { display: grid; grid-template: auto minmax(0, 1fr) / 30rem minmax(0, 1fr); gap: 1rem 3.2rem; }
+  .w-who, .w-what { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+  .w-what { grid-area: 1 / 2 / 3 / 3; } .w-what > .fill { max-height: none; } .w-what > h4:first-child { margin-top: .5rem; }
+  .w-card > .lazy { display: flex; }
+  .p-wall:has(> .is-few) { min-height: 0; grid-template-rows: auto; }
+  .w-few { flex: none; height: max(52rem, var(--units) * 13rem + var(--gaps)); }
+}
+
+/* slices of cards: a line for each, with a cell for every GiB of its memory */
+.w-slices { flex: none; display: grid; gap: .2rem; margin-top: .9rem; padding: .5rem; border-radius: .3rem; box-shadow: inset 0 0 0 1px var(--line-2); }
+.w-slice { display: grid; grid-template-columns: minmax(0, 17rem) minmax(0, 11rem) 18rem minmax(0, 1fr) max-content max-content max-content max-content 1.3rem; align-items: center; gap: 1.6rem; width: 100%; min-height: 3rem; padding: 0 .9rem; border-radius: .3rem; color: var(--ink-2); font-size: 1.2rem; }
+.w-slice:hover { background: var(--hover); color: var(--ink); }
+.w-slice > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.w-slice > b { color: var(--ink); font-size: 1.3rem; font-weight: 500; }
+.w-slice > span b { color: var(--ink); }
+.w-slice > .ic { width: 1.3rem; height: 1.3rem; }
+.w-gib { display: flex; gap: 2px; height: 1.4rem; }
+.w-gib i { flex: 0 1 .9rem; min-width: 1px; border-radius: 1px; background: var(--none); box-shadow: inset 0 0 0 1px var(--line); }
+.w-gib .is-used { background: var(--m3); box-shadow: none; }
+.w-slices.is-alone { flex: 0 1 auto; gap: .8rem; padding: 0; box-shadow: none; }
+.is-alone > li > .w-slice { min-height: 6.4rem; padding: 0 1.6rem; background: var(--well); box-shadow: var(--cut); }
+.is-alone > li > .w-slice:hover { background: var(--well); filter: brightness(1.12); }
+.is-alone .w-gib { height: 2.4rem; }
+.w-slice-note { flex: none; margin-top: 1rem; color: var(--ink-2); }
+.w-shares { flex: 1; min-height: 0; display: grid; grid-auto-rows: minmax(0, 1fr); gap: .8rem; margin-top: .8rem; }
+.w-share { display: grid; grid-template-columns: 24rem minmax(0, 1fr); gap: 2.4rem; min-height: 0; padding: 1.8rem; border-radius: .3rem; background: var(--well); box-shadow: var(--cut); cursor: pointer; overflow: hidden; }
+.w-share > div:first-child { display: flex; flex-direction: column; align-items: flex-start; gap: .5rem; min-width: 0; }
+.w-share h3 { font-size: 1.5rem; }
+.w-share .w-more { margin-left: 0; }
+.w-share .fact { margin-top: auto; }
+.w-gibs { display: grid; grid-template-columns: repeat(var(--cols), minmax(0, 1fr)); grid-auto-rows: minmax(0, 1fr); gap: .4rem; min-height: 0; }
+.w-gibs i { border-radius: .3rem; background: var(--none); box-shadow: inset 0 0 0 1px var(--line); transition: background .3s; }
+.w-gibs .is-used { background: var(--m3); box-shadow: none; }
+@container wall-head (max-width: 104rem) { .w-slice { grid-template-columns: minmax(0, 15rem) 16rem minmax(0, 1fr) max-content max-content 1.3rem; gap: 1.2rem; } .w-slice > .ptag, .w-slice > span:nth-last-of-type(1) { display: none; } }

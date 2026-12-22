@@ -1,0 +1,98 @@
+/* The page itself: the reset, text, focus, scroll bars, and the few helpers used everywhere. */
+
+*, *::before, *::after { box-sizing: border-box; }
+html, body, #root { height: 100%; }
+body {
+  margin: 0; height: 100%; overflow: hidden;
+  background: linear-gradient(var(--win0), var(--win1)) fixed; color: var(--ink);
+  font: 400 1.3rem/1.4 var(--font); font-synthesis: none; -webkit-font-smoothing: antialiased; -webkit-text-size-adjust: 100%;
+  cursor: default;
+}
+button, input, select, textarea { font: inherit; color: inherit; letter-spacing: inherit; background: none; border: 0; padding: 0; margin: 0; cursor: default; border-radius: 0; }
+button { text-align: inherit; -webkit-user-select: none; user-select: none; }
+input, select, textarea { min-width: 0; }
+input[type="search"] { -webkit-appearance: none; appearance: none; }
+input[type="search"]::-webkit-search-decoration, input[type="search"]::-webkit-search-cancel-button { display: none; }
+a { color: inherit; text-decoration: none; }
+:is(button, [role="button"], [role="option"]):not(:disabled, [aria-disabled="true"]), a[href], tr.is-link, label:has(input, select), select { cursor: pointer; }
+input:not([type="checkbox"], [type="radio"]), textarea { cursor: text; }
+h1, h2, h3, h4, p, dl, dd, dt, ul, ol, figure { margin: 0; padding: 0; font: inherit; list-style: none; }
+b, strong { font-weight: 640; }
+small { font-size: inherit; }
+i { font-style: normal; }
+svg { display: block; }
+table { border-collapse: collapse; border-spacing: 0; }
+hr { border: 0; height: 1px; margin: 0; background: var(--line); }
+mark { background: var(--pick-soft); color: inherit; border-radius: .1rem; box-shadow: 0 0 0 1px var(--pick-soft); }
+::selection { background: var(--pick-soft); }
+[hidden] { display: none !important; }
+
+:focus { outline: none; }
+:focus-visible { outline: 2px solid var(--pick); outline-offset: 2px; }
+
+/* Text that is data can be selected; the names of things around it cannot. */
+.side, .bar, .panel-head, .seg, .legend, th, .tick { -webkit-user-select: none; user-select: none; }
+
+* { scrollbar-width: thin; scrollbar-color: var(--line-2) transparent; }
+
+/* -------------------------------------------------------------- helpers */
+
+/* Read-outs are wide, names in narrow columns are narrow, everything else is as it is. */
+.num { font-stretch: 125%; font-weight: 600; letter-spacing: -.02em; line-height: 1; }
+.num.is-nil { font-stretch: 100%; }                  /* a wide 0 alone would be read as the letter O */
+td.num, th.num { font: inherit; font-stretch: 100%; font-weight: inherit; letter-spacing: 0; }
+.tab { font-variant-numeric: tabular-nums; }
+.dim { color: var(--ink-2); }
+.mono { font-family: var(--mono); font-size: .92em; }
+.narrow { font-stretch: 84%; }
+.grow { flex: 1; min-width: 0; }
+.sr { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.offscreen { position: fixed; top: 0; left: -200vw; }
+.none { padding: 1.4rem 0; color: var(--ink-3); }
+.nowrap { white-space: nowrap; }
+kbd { font: 500 1.2rem/1 var(--font); letter-spacing: .03em; color: var(--ink-3); }
+
+.ic { width: 1.8rem; height: 1.8rem; flex: none; overflow: visible; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.ic .f { fill: currentColor; stroke: none; }
+.ic .on { stroke: var(--on); stroke-width: 1.7; }
+.ic .w { stroke-width: 2.7; }
+.ic.warn { color: var(--warn); }
+.ic.crit { color: var(--crit); }
+
+.sw { display: inline-block; width: 1rem; height: 1rem; flex: none; border-radius: .2rem; background: var(--c); }
+:is(.sw, .key, .tip-key).is-hollow { background: none; border: 1.5px solid var(--c); }
+@media (-webkit-max-device-pixel-ratio: 1.9) { :is(.sw, .key, .tip-key).is-hollow { border-width: 2px; } }
+
+/* ------------------------------------------------------------- movement */
+
+@keyframes rise { from { opacity: 0; transform: translateY(.6rem); } }
+@keyframes appear { from { opacity: 0; } }
+@keyframes spin { to { transform: rotate(360deg); } }
+@keyframes breathe { 50% { opacity: .45; } }
+
+.no-move, .no-move *, .no-move *::before, .no-move *::after { transition: none !important; animation: none !important; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; animation: none !important; scroll-behavior: auto !important; }
+}
+
+/* ---------------------------------------------------------------- paper */
+
+/* A page on paper is the whole page, in the colours of the screen, with its time and without what one can press. How large the sheet is says
+ * main.js. */
+@media print {
+  html, body, #root, .main { height: auto !important; overflow: visible !important; }
+  html { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
+  /* WebKit prints a gradient that fades out as one to black, and what is masked by it as a black box. */
+  html[data-theme] { --sheen: none !important; }
+  html, body { background: var(--win0) !important; }
+  #main, #main * { -webkit-mask: none !important; mask: none !important; }
+  .sockets > svg, .sockets.is-lanes::before { display: none !important; }
+  .app { display: block !important; height: auto !important; min-width: 0 !important; }
+  .side, .strip-note, .drawer, .scrim, #pop, .toasts, .tools, .bar-end, .live, .panel-end .more { display: none !important; }
+  .bar { position: static !important; }
+  .bar h1::after { content: attr(data-at); margin-left: 1.4rem; color: var(--ink-2); font-size: 1.3rem; font-weight: 400; letter-spacing: 0; font-variant-numeric: tabular-nums; }
+  html { min-height: 100vh; }
+  .main { margin: 0 auto !important; background: none !important; box-shadow: none !important; }
+  .page { padding: 0 0 1.6rem !important; animation: none !important; }
+  .panel { box-shadow: none !important; }
+}

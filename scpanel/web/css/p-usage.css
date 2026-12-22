@@ -1,0 +1,126 @@
+/* 用量. The plate with the piles of days takes whatever height a window has to spare, the rest keeps its size. */
+
+.p-usage { grid-template: minmax(36.5rem, 1fr) minmax(33rem, auto) / minmax(0, 1fr) 40rem; grid-template-areas: "days days" "who side"; align-content: stretch; }
+.u-days { grid-area: days; } .u-who { grid-area: who; } .u-side { grid-area: side; }
+/* a single project has no table: a day stands in its place */
+.p-usage:not(:has(> .u-who)) > .is-day { grid-area: who; }
+.p-usage:not(:has(> .u-who)):not(:has(> #panel-calendar)) > .is-day { grid-area: who / 1 / who / 3; }
+/* one plate alone, when there is nothing to show or no history to read */
+.p-usage:has(> .u-none) { grid-template: minmax(48rem, 1fr) / minmax(0, 1fr); grid-template-areas: none; }
+.p-usage:has(> .u-off) { grid-template: auto / minmax(0, 1fr); grid-template-areas: none; align-content: start; }
+.p-usage .waiting-box { min-height: 100%; }
+
+/* the head: the sum and what it comes to in cards */
+:is(.u-days, .u-off) { padding: 1.3rem 1.6rem 1.1rem; }
+:is(.u-days, .u-off) > .panel-head { align-items: flex-start; margin-bottom: 0; }
+:is(.u-days, .u-off) .panel-end { align-self: flex-start; padding-top: .3rem; }
+.p-usage .lead { flex: 1; flex-wrap: wrap; row-gap: 1.2rem; min-width: 0; }
+.u-facts { display: flex; align-items: last baseline; gap: inherit; }
+.p-usage .lead-cap span { margin-left: .8rem; color: var(--ink-2); font-size: 1.3rem; font-weight: 400; }
+.p-usage .fact > span { display: flex; align-items: center; gap: .5rem; }
+/* whose they are, within the words below a figure */
+.u-worst { position: relative; z-index: 0; display: flex; align-items: center; gap: .5rem; color: var(--ink); }
+.u-worst::before { content: ""; position: absolute; z-index: -1; inset: -.3rem -.5rem; border-radius: .3rem; }
+.u-worst:is(:hover, .is-on)::before { background: var(--hover); }
+.u-worst b { font-weight: 500; }
+.u-only { display: inline-flex; align-items: center; gap: .5rem; height: 2.2rem; margin: -.5rem .9rem -.4rem -.6rem; padding: 0 .4rem 0 .6rem; border-radius: .3rem; background: var(--pick-soft); color: var(--ink); font-size: 1.2rem; font-weight: 500; }
+.u-only b { max-width: 18rem; overflow: hidden; text-overflow: ellipsis; font-weight: 500; }
+.u-only i { display: flex; }
+.u-only .ic { width: 1.3rem; height: 1.3rem; color: var(--ink-2); }
+.u-only:hover .ic { color: var(--ink); }
+.u-to { margin: -1rem 0 -1rem -1.3rem; }
+
+.u-key { display: flex; align-items: center; gap: 1.8rem; flex: none; margin-bottom: .8rem; }
+.u-key > .is-end { margin-left: auto; }
+/* a layer of the piles by project: silver under a line of its colour */
+.u-key .key.is-layer { background: linear-gradient(var(--c) .3rem, var(--m2) 0); }
+.u-cell { color: var(--ink-3); font-size: 1.2rem; white-space: nowrap; }
+.p-usage .cv:focus-visible { outline-offset: 3px; border-radius: .2rem; }
+.u-canvas { position: relative; display: block; width: 100%; height: 100%; }
+.u-canvas > .cv { position: absolute; inset: 0; }
+
+/* the projects: one grid for all rows, so that every column has the width its longest figure needs */
+.u-who { padding-bottom: 1rem; }
+.u-table { flex: 1; display: grid; grid-template: auto repeat(var(--rows), minmax(2.6rem, 1fr)) auto / var(--cols); column-gap: 1.5rem; min-height: 0; margin: 0 -.9rem; }
+.u-line { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: center; padding: 0 .9rem; border-radius: .3rem; text-align: right; white-space: nowrap; }
+.u-line > span { min-width: 0; }
+.u-line > .is-left { text-align: left; }
+.u-line .tab:not(b) { color: var(--ink-2); }
+.u-line :is(.is-zero, .u-same).tab { color: var(--ink-3); }
+.u-line.is-picked :is(.is-zero, .u-same).tab { color: var(--ink-2); }
+.u-line .u-more.tab { color: var(--ink); }
+.u-line .u-canvas > b { position: absolute; top: 50%; left: 0; transform: translateY(-50%); font-weight: 500; }
+.u-line .u-cell b { margin-right: 1.2rem; color: var(--ink); font-size: 1.3rem; font-weight: 500; }
+.u-line a { padding: .3rem 0; }
+.u-line a:hover { color: var(--ink); text-decoration: underline; text-decoration-color: var(--line-2); text-underline-offset: .3em; }
+.u-line.is-head { height: 2.4rem; color: var(--ink-3); font-size: 1.2rem; }
+.u-line.is-row > .is-chart { align-self: stretch; }
+.u-line.is-row:is(:hover, .is-on) { background: var(--hover); }
+.u-line.is-row.is-picked { background: var(--pick-soft); }
+.u-line.is-sum { position: relative; height: 3rem; margin-top: .3rem; border-radius: 0; }
+.u-line.is-sum::before { content: ""; position: absolute; inset: -.2rem .9rem auto; height: 1px; background: var(--line); }
+.u-pick { display: flex; align-items: center; gap: .7rem; width: 100%; max-width: 15rem; height: 2.4rem; border-radius: .3rem; text-align: left; }
+.u-pick b { overflow: hidden; text-overflow: ellipsis; font-weight: 500; }
+
+/* the months, or a day in their place */
+.u-side { padding-bottom: 1.2rem; scroll-margin: var(--bar) 0 var(--edge); }
+.u-month { position: absolute; display: flex; align-items: center; justify-content: space-between; height: 2rem; padding: 0 .3rem; border-radius: .3rem; color: var(--ink-2); font-size: 1.2rem; white-space: nowrap; }
+.u-month b { color: var(--ink); font-weight: 500; }
+.u-month:hover { background: var(--hover); color: var(--ink); }
+.u-month[aria-pressed="true"] { background: var(--pick-soft); color: var(--ink); }
+.u-step { display: flex; margin-left: -.6rem; }
+.u-step .icon-btn { width: 2.4rem; }
+.u-figs { width: 100%; margin-bottom: .9rem; font-size: 1.2rem; line-height: 2rem; white-space: nowrap; }
+.u-figs :is(th, td) { padding: 0 0 0 .8rem; color: var(--ink-2); font-weight: 400; text-align: right; }
+.u-figs :is(th, td):first-child { padding-left: 0; text-align: left; }
+.u-figs thead th { color: var(--ink-3); font-size: 1.1rem; }
+.p-usage:not(:has(> .u-who)) .u-figs { width: auto; }
+.p-usage:not(:has(> .u-who)) .u-figs :is(th, td) + :is(th, td) { padding-left: 2.4rem; }
+.u-figs tbody tr:first-child > td { color: var(--ink); font-size: 1.3rem; font-weight: 640; }
+.u-side > .legend { margin-top: .8rem; }
+.u-usual { fill: none; stroke: var(--ink-2); stroke-width: 1.25; }
+.u-split { display: grid; align-content: start; gap: 1.6rem; margin-top: .6rem; }
+.u-split ul { display: grid; gap: 1rem; }
+.u-split li { display: grid; grid-template-columns: minmax(0, 1fr) auto; row-gap: .4rem; }
+.u-split li > i { grid-column: 1 / -1; height: .8rem; }
+.u-split i > i { display: block; height: 100%; }
+
+/* without the history: the last 24 hours */
+.u-late { display: flex; align-items: center; gap: .7rem; margin-bottom: 1rem; color: var(--ink-2); }
+.u-late .ic { width: 1.6rem; height: 1.6rem; color: var(--warn); }
+.u-off > .u-table { grid-template-rows: auto repeat(var(--rows), 7.2rem) auto; }
+
+@media screen and (min-height: 1004px) { .p-usage { grid-template-rows: minmax(40rem, 1fr) minmax(38rem, auto); } }
+@media screen and (min-width: 1240px) and (max-width: 1439px) {
+  .p-usage { grid-template-columns: minmax(0, 1fr) 37rem; }
+  .u-table { column-gap: 1.2rem; }
+}
+/* two plates side by side still, but no room for every way a run can end */
+@media screen and (min-width: 1240px) and (max-width: 1359px) {
+  .u-table { grid-template-columns: var(--few); }
+  .u-line > .is-extra { display: none; }
+}
+@media screen and (max-width: 1239px) {
+  .p-usage { grid-template: 46rem auto auto / minmax(0, 1fr); grid-template-areas: "days" "who" "side"; align-content: start; }
+  .u-side { height: clamp(21rem, 23vw, 25rem); }
+  .u-side.is-day { height: 33rem; }
+  .u-table { grid-template-rows: auto repeat(var(--rows), minmax(2.6rem, 4.6rem)) auto; }
+}
+@media screen and (max-width: 1023px) {
+  .u-table { column-gap: 1rem; }
+  .u-pick { max-width: 13rem; }
+}
+
+.pop.is-report { width: min(64rem, calc(100vw - 1.6rem)); padding: 0; }
+.u-report header { position: sticky; top: 0; display: flex; justify-content: space-between; padding: 1.2rem 1.4rem; background: var(--pop); }
+.u-report article { padding: .4rem 2rem 2rem; line-height: 1.7; -webkit-user-select: text; user-select: text; }
+.u-report h2 { font-size: 1.9rem; font-weight: 640; }
+.u-report h3 { margin-top: 1.6rem; font-size: 1.5rem; font-weight: 640; }
+.u-report ul { margin-top: .5rem; }
+.u-report li { padding-left: 1.4rem; text-indent: -1.4rem; }
+.u-report li::before { content: ""; display: inline-block; width: .5rem; height: .5rem; margin: 0 .9rem .25rem 0; border-radius: .1rem; background: var(--ink-3); }
+.u-report .table { margin-top: .5rem; }
+.u-report .table + p { margin-top: .8rem; }
+.u-report th { background: var(--pop); }
+.u-report td { vertical-align: baseline; }
+.u-report td:first-child { padding-block: .35rem; white-space: normal; overflow-wrap: anywhere; line-height: 1.45; }

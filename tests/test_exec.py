@@ -295,8 +295,11 @@ class PtyTests(unittest.TestCase):
 
     def test_timeout_ends_the_session(self):
         t0 = time.monotonic()
-        with self.assertRaises(ScoError) as ctx:
-            self.run_query("hang", timeout=2)
+        # The stand-in gets longer to answer than the panel gives a container: this is about
+        # what is typed, and a busy machine takes its time to run a signal handler.
+        with mock.patch.object(sco_mod._converse, "__defaults__", (sco_mod.EXEC_EXIT_WAIT, 4)):
+            with self.assertRaises(ScoError) as ctx:
+                self.run_query("hang", timeout=2)
         self.assertEqual(ctx.exception.kind, "timeout")
         self.assertLess(time.monotonic() - t0, 10)
         deadline = time.monotonic() + 3

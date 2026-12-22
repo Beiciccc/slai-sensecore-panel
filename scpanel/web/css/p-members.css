@@ -1,0 +1,166 @@
+/* 成员 */
+
+.p-members { flex: 1 0 0px; min-height: 59rem; grid-template: minmax(0, 1fr) / minmax(0, 1fr) 28rem; align-content: stretch; }
+.mem-none { grid-area: 1 / 1 / -1 / -1; }
+.mem-wait > .waiting-box { flex: 1; margin: .6rem 0; }
+.mem-wait + .panel { min-height: 20rem; }
+.mem-main { padding: 1.3rem 1.6rem .9rem; container: members / inline-size; }
+.mem-main:only-child { grid-column: 1 / -1; }
+.mem-main > .panel-head { align-items: flex-start; margin-bottom: 0; }
+.mem-main > .panel-head .panel-end { padding-top: .3rem; }
+.mem-why { display: flex; align-items: center; gap: .6rem; margin-bottom: .8rem; color: var(--ink-2); }
+.mem-why .ic { color: var(--warn); }
+
+/* what has changed stands behind what it was counted from, as on 用量 */
+.p-members .lead-cap span { margin-left: .8rem; color: var(--ink-2); font-size: 1.3rem; font-weight: 400; }
+
+/* the sheet: one grid for the heads, the members, all of them together and the axis, over one basin */
+.people { flex: 1; min-height: 0; margin: 0 -.8rem; padding: 0 .8rem; overflow: hidden auto; }
+.people-sheet { position: relative; }
+.people-basin { position: absolute; left: var(--side); right: 0; }
+.people-basin, .people-whole .course, .is-long .is-mine .course { background: var(--well); }
+.people-line { position: relative; display: grid; grid-template: minmax(0, 1fr) / var(--cols); align-items: center; width: 100%; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.course { grid-area: 1 / 6 / 2 / 11; align-self: stretch; position: relative; min-height: 0; }
+:is(.course, .people-flags > span) > .cv, .people-flags > span { position: absolute; inset: 0; }
+.people-flags > span { left: var(--lean); }
+.people .end { display: flex; justify-content: flex-end; align-items: center; color: var(--ink-2); }
+.people .is-same { color: var(--ink-3); }
+.people .is-running { z-index: 1; grid-area: 1 / 8; }
+.people .is-ran { z-index: 1; grid-area: 1 / 9; }
+.people .is-queued { z-index: 1; grid-area: 1 / 10; padding-right: .9rem; }
+
+/* The heads stand on one line with the numbers of the flags. */
+.people-top { color: var(--ink-2); font-size: 1.2rem; }
+.people-top > :not(.course) { align-self: start; line-height: 1.8rem; }
+.people-top .course { grid-column-end: 8; }
+.people-flags:focus-visible { outline-offset: -2px; }
+.people-top .sort { display: inline-flex; align-items: center; gap: .3rem; line-height: inherit; }
+.people-top .sort:hover { color: var(--ink); }
+.people-top .sort.is-on { color: var(--ink); font-weight: 640; }
+.people-top .sort.is-on::before { content: ""; border: .35rem solid transparent; border-top-color: currentColor; border-bottom-width: 0; }
+
+/* What is pointed at or picked has a ground up to the basin, no higher than a line of a list; the others together cannot be picked. */
+.member { text-align: left; }
+.member::before { content: ""; position: absolute; left: -.8rem; width: calc(var(--side) + .8rem); top: calc(50% - min(50%, 1.7rem)); height: min(100%, 3.4rem); border-radius: .3rem 0 0 .3rem; }
+button.member:hover::before { background: var(--hover); }
+.member[aria-pressed="true"]::before { background: var(--press); }
+.member:focus-visible { outline: none; }
+.member:focus-visible::before { outline: 2px solid var(--pick); outline-offset: -2px; }
+.member > .end, .member-name { position: relative; }
+.member-name { overflow: hidden; text-overflow: ellipsis; font-weight: 500; }
+.member .is-share { color: var(--ink); font-weight: 640; }
+.people .num { color: var(--ink); font-size: 1.6rem; }
+.people .num.is-none { color: var(--ink-4); font-stretch: 100%; }
+.is-mine .member-name { font-size: 1.5rem; font-weight: 640; }
+:is(.is-mine, .people-whole) .num { font-size: 2rem; }
+
+.people-foot { display: flow-root; }
+.people-whole { margin-top: .7rem; }
+.people-who { position: absolute; z-index: 1; top: 50%; translate: 0 -50%; display: grid; gap: .3rem; font-size: 1.2rem; line-height: 1.6rem; }
+.people-who li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: .7rem; color: var(--ink-2); }
+.people-who span { overflow: hidden; text-overflow: ellipsis; }
+.people-who b { color: var(--ink); font-weight: 640; }
+.people-captions { color: var(--ink-2); font-size: 1.2rem; }
+.people-captions ul { grid-column: 6 / 7; grid-row: 1; align-self: end; display: flex; flex-wrap: wrap; gap: .8rem 2rem; height: 1.7rem; overflow: hidden; }
+.people-captions .is-early { grid-column: 1 / 7; }
+.people-captions .is-now { grid-column: 7 / 11; padding-left: 1rem; }
+.people-captions li { display: flex; align-items: center; gap: .7rem; height: 1.7rem; }
+/* a piece of a band: its two edges, the ground between them and one of the lines that part it */
+.band-key { position: relative; width: 1.6rem; height: 1.1rem; border: solid var(--c); border-width: 1px 0; flex: none; }
+.band-key::before { content: ""; position: absolute; inset: 0; background: var(--c); opacity: .3; }
+.band-key::after { content: ""; position: absolute; left: 0; right: 0; top: calc(50% - .5px); height: 1px; background: var(--well); }
+
+/* More members than the window has room for: the heads, my row and the foot stay. They overlap by a pixel, so that nothing shows between them,
+   and cover the ground of a picked row that sticks out at the left. */
+.is-long :is(.people-top, .is-mine, .people-foot) { position: sticky; z-index: 3; background: var(--surface); box-shadow: -.8rem 0 var(--surface); }
+.is-long .people-top { top: 0; }
+.is-long .people-foot { bottom: -1px; }
+.people-sheet.is-long .is-mine { z-index: 2; top: calc(var(--top) - 1px); bottom: calc(var(--foot) - 2px); }
+.is-long .member { scroll-margin: calc(var(--top) + 6rem) 0 calc(var(--foot) + 6rem); }
+
+/* one member closely: parts under each other, one of them with a list that gets as long as the plate allows */
+.mem-one { padding: 1.4rem 0 0; overflow: hidden; container: member / size; }
+.mem-name { flex: none; display: flex; align-items: baseline; gap: 1rem; padding: 0 1.6rem 1.1rem; white-space: nowrap; }
+.mem-name h3 { overflow: hidden; text-overflow: ellipsis; font-size: 1.9rem; font-weight: 640; }
+.mem-more { display: flex; align-items: center; gap: .2rem; margin-left: auto; color: var(--ink-2); }
+.mem-more:hover { color: var(--ink); }
+.mem-more .ic { width: 1.4rem; height: 1.4rem; }
+.mem-shut { align-self: center; display: grid; place-items: center; width: 2.4rem; height: 2.4rem; margin: -.4rem -.6rem -.4rem -.4rem; border-radius: .3rem; color: var(--ink-3); }
+.mem-shut:hover { background: var(--hover); color: var(--ink); }
+.mem-shut .ic { width: 1.5rem; height: 1.5rem; }
+.mem-body { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 0 1.6rem .8rem; overflow: hidden auto; }
+.mem-part { min-width: 0; }
+.mem-part, .mem-part > * { flex: none; }
+.mem-part:has(> .is-free) { display: contents; }
+.mem-part + .mem-part h4 { margin-top: 1.1rem; padding-top: 1rem; border-top: 1px solid var(--line); }
+.mem-part h4 { display: flex; justify-content: space-between; align-items: baseline; gap: .8rem; margin-bottom: .7rem; white-space: nowrap; }
+.mem-part h4 > b { font-weight: 640; }
+.mem-part h4 span { color: var(--ink-2); font-size: 1.2rem; font-weight: 400; }
+.mem-part h4 span b { color: var(--ink); font-weight: 500; }
+:is(.mem-part h4, .mem-where) a:hover { color: var(--ink); text-decoration: underline; text-decoration-color: var(--line-2); text-underline-offset: .3em; }
+.mem-say { color: var(--ink-3); }
+
+.alone { position: relative; height: 11.6rem; }
+.alone > .cv { position: absolute; inset: 0; }
+/* where the cards are: solid what runs, hollow what waits */
+.mem-where { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; gap: .8rem 1rem; }
+.mem-where li { grid-column: 1 / -1; display: grid; grid-template-columns: subgrid; align-items: center; font-variant-numeric: tabular-nums; }
+.mem-where a { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mem-where b { font-weight: 640; text-align: right; }
+.mem-where > li > span:last-child { display: flex; align-items: center; justify-content: flex-end; gap: .5rem; color: var(--ink-2); font-size: 1.2rem; }
+.mem-where .hole-key { width: 1rem; height: 1rem; }
+.mem-bar { display: flex; gap: .2rem; height: 1rem; }
+.mem-bar i { flex: 0 1 auto; border-radius: .1rem; background: var(--px); }
+.mem-bar i.is-hollow { background: none; box-shadow: inset 0 0 0 1.25px var(--ink-3); }
+.is-mine .mem-bar i:not(.is-hollow) { background: var(--ink); }
+.mem-axis { display: flex; justify-content: space-between; margin-top: .4rem; color: var(--ink-3); font-size: 1.1rem; }
+
+/* a name in every line: what runs, what waits, what ended last */
+.mem-list { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; column-gap: .8rem; align-content: start; margin: 0 -.8rem; }
+.mem-list :is(li, button) { grid-column: 1 / -1; display: grid; grid-template-columns: subgrid; align-content: center; align-items: center; }
+.mem-list button { position: relative; min-height: 2.6rem; padding: .4rem .8rem; border-radius: .3rem; text-align: left; }
+.mem-list button:hover { background: var(--hover); }
+.mem-list button:focus-visible { outline-offset: -2px; }
+.mem-list b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.mem-list :is(button > span, time) { color: var(--ink-2); font-size: 1.2rem; white-space: nowrap; text-align: right; font-variant-numeric: tabular-nums; }
+.mem-list small { grid-column: 2 / -1; display: flex; gap: 1rem; color: var(--ink-3); font-size: 1.2rem; }
+.mem-list small i { position: absolute; right: .8rem; bottom: .2rem; max-width: calc(100% - 1.6rem); height: .4rem; background: var(--px); }
+.mem-list.is-mine small i { background: var(--ink); }
+:is(.mem-list, .mem-outs) .phase .ic { width: 1.4rem; height: 1.4rem; }
+.mem-list.is-few button { padding-bottom: .9rem; }
+.mem-look { display: flex; align-items: center; gap: .4rem; }
+.mem-look .ic { width: 1.3rem; height: 1.3rem; color: var(--warn); }
+
+.mem-outs { display: flex; gap: 2.4rem; }
+.mem-outs small { display: block; margin-top: .3rem; color: var(--ink-3); font-size: 1.1rem; white-space: nowrap; }
+/* All four ways to end take the whole width, and the part of the last figure reaches back under the others. */
+.mem-outs:has(> :nth-child(4)) { justify-content: space-between; gap: .6rem; }
+.mem-outs > :nth-child(4) small { margin-left: -8rem; text-align: right; }
+.mem-outs a { display: block; margin: -.5rem -.6rem; padding: .5rem .6rem; border-radius: .3rem; }
+.mem-outs a:hover { background: var(--hover); }
+.mem-outs b { display: block; font-size: 1.6rem; }
+.mem-outs b.is-none { color: var(--ink-4); font-stretch: 100%; }
+.mem-outs a > span { display: flex; align-items: center; gap: .5rem; margin-top: .5rem; color: var(--ink-2); font-size: 1.2rem; white-space: nowrap; }
+/* The free list is as long as it is, or as the plate allows; then its last lines fade out. */
+.mem-part > .mem-list.is-free { flex: 0 1 auto; min-height: 7.8rem; padding-bottom: 1.8rem; overflow-y: auto; -webkit-mask-image: linear-gradient(#000 calc(100% - 1.8rem), transparent); mask-image: linear-gradient(#000 calc(100% - 1.8rem), transparent); }
+:is(.mem-where, .mem-outs) + .mem-list { margin-top: .8rem; }
+
+/* A narrow plate: the head leaves out what the rows and the flags say as well. */
+@container members (max-width: 76rem) { .mem-also { display: none; } }
+/* A low plate leaves out who waits where the bars say how much does; 任务 has the names. */
+@container member (max-height: 74rem) { .is-holds:has(.mem-where) + .is-asks:not(:has(.is-free)) { display: none; } }
+@media screen and (min-width: 1024px) { .is-asks .mem-list:not(.is-free) > :nth-child(n + 4) { display: none; } }
+@media screen and (max-width: 1239px) { .p-members { grid-template-columns: minmax(0, 1fr) 26rem; } }
+@media screen and (max-width: 1023px) {
+  .p-members { flex: none; min-height: 0; grid-template: 58rem auto / minmax(0, 1fr); }
+  .mem-one { container-type: inline-size; }
+  .mem-body { flex: none; display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 1.6rem 2.6rem; }
+  .mem-part, .mem-part:has(> .is-free) { display: block; }
+  .mem-part + .mem-part h4 { margin-top: 0; padding: 0; border: 0; }
+  .mem-list.is-free { max-height: 15.6rem; }
+  /* Four of them are too many for one line: what was and what is stand under each other. */
+  .mem-body:has(> :nth-child(4)) { grid-template-rows: auto 1fr; }
+  .mem-body:has(> :nth-child(4)) > .is-holds { grid-area: 2 / 1; }
+  .mem-body:has(> :nth-child(4)) > :nth-child(n + 3) { grid-row: 1 / -1; }
+  .is-asks .mem-list:not(.is-free) > :nth-child(n + 6) { display: none; }
+}

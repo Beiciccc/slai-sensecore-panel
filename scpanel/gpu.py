@@ -23,10 +23,15 @@ from .sco import (DEFAULT_TIMEOUT, EXEC_ABORT_WAIT, EXEC_EXIT_WAIT, MARK_APPS, M
 log = logging.getLogger("scpanel.gpu")
 
 # A GPU counts as "low" below this utilisation, and as "possibly idle" when it is low and
-# its memory is mostly free in IDLE_STREAK samples in a row.
+# its memory is mostly free in IDLE_STREAK samples in a row. Whether a card is at rest, which
+# the pages show and the notices tell, is up to analytics.standing.
 LOW_UTIL_PCT = 5.0
 IDLE_MEM_PCT = 10.0
 IDLE_STREAK = 2
+SETTLE_S = 900            # a job that started less than this ago is still loading: analytics.standing
+IDLE_TITLE = "有卡没在算"
+LONG_REST_S = 12 * 3600   # less than the samples go back at the least, which is a day
+MAX_MISSED = 256          # nodes that could not be read, as the snapshot names them
 MANUAL_MIN_INTERVAL = 60
 # Per-node rows in the database are kept this long; the averaged trend follows retention_days.
 DETAIL_RETENTION = 6 * 3600
@@ -44,6 +49,7 @@ LIST_CONCURRENCY = max(1, MAX_CONCURRENCY - 1)
 ABORT_KINDS = ("auth", "rate_limited", "not_installed")
 # A worker whose RESOURCE column says it has no accelerator (a CPU role of a job) is never sampled.
 _NO_ACCELERATOR_RE = re.compile(r"加速芯片\s*[:：]\s*0(?![0-9])")
+_WORKER_NUMBER_RE = re.compile(r"-worker-(\d{1,6})$")
 
 ERROR_LABELS = {
     "timeout": "超时",
@@ -219,6 +225,30 @@ def node_key(job_key, worker):
     return "%s|%s" % (job_key, worker)
 
 
+def _node_name(job, worker):
+    """"第 2 个节点" for a worker of a job that has several, else nothing."""
+    number, nodes = _WORKER_NUMBER_RE.search(worker), sum(n for _, n in model.node_gpu_pairs(job))
+    return "第 %d 个节点" % (int(number.group(1)) + 1) if number and nodes > 1 else ""
+
+
+def rest_text(job, cards, now):
+    """Which cards of a job do not compute, and for how long: "rm-7b 的第 2 张卡占着显存没在算，已经 2 小时".
+
+    ``cards``: ``[(worker, index of the card, analytics.Standing)]``, at least one."""
+    from .analytics import span_text  # that module needs this one
+    workers = {worker for worker, _, _ in cards}
+    node = _node_name(job, cards[0][0]) if len(workers) == 1 else ""
+    which = ("%d 张卡" % len(cards) if len(cards) > 1 else
+             "第 %d 张卡" % (cards[0][1] + 1) if (job.get("gpus") or 0) > 1 else "卡")
+    held, begun = sum(1 for _, _, s in cards if s.state == "stall"), min(s.low_since for _, _, s in cards)
+    what = "空着" if not held else "占着显存没在算" if held == len(cards) else "没在算，其中 %d 张占着显存" % held
+    first = [s for _, _, s in cards if s.low_since == begun]
+    return "%s %s的%s%s，%s%s %s" % (
+        job.get("display_name") or job["name"], node, " " + which if which[0].isdigit() else which, what,
+        "" if len(first) == len(cards) else "最久的", "至少" if any(s.longer for s in first) else "已经",
+        span_text(max(1.0, (now - begun) / 60.0)))
+
+
 def summarize(nodes):
     """Averages over the latest good sample of each node in ``nodes``."""
     gpus = [g for n in nodes for g in (n.get("gpus") or [])]
@@ -252,6 +282,12 @@ def trend_point(t, summary):
     return {"t": t, "util": summary["avg_util"], "mem_pct": summary["avg_mem_pct"],
             "mem_util": summary["avg_mem_util"], "gpus": summary["gpus"], "nodes": summary["nodes"],
             "low": summary["low_gpus"], "idle": summary["idle_gpus"]}
+
+
+def card_samples(records):
+    """The reading of every card in the good ones of ``records``, as rows for store.add_gpu_samples."""
+    return [(r["key"], g["index"], r["job_key"], g.get("util"), g.get("mem_pct"), g.get("temp_c"), g.get("power_w"))
+            for r in records if r["ok"] for g in r["gpus"]]
 
 
 def downsample(points, max_points=600):
@@ -762,7 +798,7 @@ class GpuSampler:
             if not current:
                 log.info("the workspace or account changed during a GPU round; its results are dropped")
             elif saved:
-                self._announce_idle(cfg, now, records)
+                self._announce_idle(cfg, now)
         finally:
             with self._lock:
                 self._running = False
@@ -1064,11 +1100,10 @@ class GpuSampler:
         self._nodes[key] = merged
 
     def _persist(self, now, records, summary, info):
-        """Save the round; True on success."""
+        """Save the round; True on success. All readings of a round carry the time it ended."""
         try:
-            self.store.add_gpu_nodes(now, [self._nodes[r["key"]] for r in records if r["key"] in self._nodes])
-            self.store.add_gpu_point(trend_point(now, summary))
-            self.store.kv_set("ws:gpu_round", info)
+            self.store.add_gpu_round(now, [self._nodes[r["key"]] for r in records if r["key"] in self._nodes],
+                                     trend_point(now, summary), card_samples(records), info)
             return True
         except Exception:
             log.exception("cannot save GPU samples")
@@ -1085,27 +1120,52 @@ class GpuSampler:
         except Exception:
             log.debug("cannot clear the GPU round mark", exc_info=True)
 
-    def _announce_idle(self, cfg, now, records):
+    def _at_rest(self, cfg, now):
+        """``[(node key, job, [(worker, index of the card, Standing)])]``: the cards of my running jobs that do not
+        compute, whether they hold memory or not. The verdict is that of the pages, on the same samples."""
+        from . import analytics  # that module needs this one
+        with self._lock:
+            jobs = dict(self._jobs)
+            if not any(g.get("low") for n in self._fresh_nodes(cfg, now) for g in n["gpus"]):
+                return []
+        try:
+            cards = analytics.by_card(self.store.gpu_samples_since(analytics.matrix_since(now, 0)))
+            fresh = analytics.fresh_for(cards, cfg["gpu"]["interval_seconds"])
+            older, out = analytics.LookBack(self.store.gpu_samples_since, now), {}
+            for node, gpu, key, some in cards:
+                job = jobs.get(key)
+                if job is None or job.get("started") is None:
+                    continue
+                verdict = analytics.standing(some, job["started"], now, fresh, older)
+                if verdict.state in ("idle", "stall"):
+                    out.setdefault(node, (node, job, []))[2].append((node.split("|", 1)[1], gpu, verdict))
+        except Exception:
+            log.exception("cannot tell which cards are at rest")
+            return []
+        return list(out.values())
+
+    def _announce_idle(self, cfg, now):
+        """One message per stretch and node. The stretch is named by when it began. That moves with the oldest
+        sample once a stretch goes back that far, so a long one is only told for a node of which nothing was
+        said before."""
         if self.emit is None or not cfg["notify"].get("gpu_idle"):
             return
-        for rec in records:
-            node = self._nodes.get(rec["key"])
-            if not node or not rec["ok"]:
+        for node, job, cards in self._at_rest(cfg, now):
+            first = min((v for _, _, v in cards), key=lambda v: (v.low_since, not v.longer))
+            name, long = "gpu_idle:%s:" % node, first.longer or now - first.low_since > LONG_REST_S
+            if long and self.store.was_told(name):
                 continue
-            idle = [g for g in node.get("gpus") or [] if g.get("maybe_idle")]
-            if not idle:
-                continue
-            job = self._jobs.get(node["job_key"]) or {}
-            # One event per idle stretch of a node: the stretch is named by when it began.
-            since = int(min(g.get("idle_since") or now for g in idle))
-            label = job.get("display_name") or node["job"]
-            self.emit(cfg, now, "gpu_idle", "warn", "显卡可能空闲",
-                      "%s（%s）有 %d 张卡连续两次利用率低于 %d%%、显存占用低于 %d%%（GPU %s）" % (
-                          label, worker_label(node["worker"]), len(idle), LOW_UTIL_PCT, IDLE_MEM_PCT,
-                          "、".join(str(g["index"]) for g in idle)),
-                      job=node["job"], dedupe="gpu_idle:%s:%d" % (node["key"], since))
+            self.emit(cfg, now, "gpu_idle", "warn", IDLE_TITLE, rest_text(job, cards, now), job=job["name"],
+                      dedupe=name + ("long" if long else str(int(first.low_since))))
 
     # ---------------------------------------------------------------- views
+
+    def fresh_nodes(self, cfg, now):
+        """The nodes of my running jobs whose last good sample still says what they do now."""
+        if self.unavailable(cfg) is not None:
+            return []
+        with self._lock:
+            return self._fresh_nodes(cfg, now)
 
     def _fresh_nodes(self, cfg, now, span=None):
         span = self._fresh_span(cfg) if span is None else span
@@ -1148,6 +1208,7 @@ class GpuSampler:
             for k, n in self._nodes.items():
                 if k.split("|", 1)[0] in self._jobs and n.get("ok") is False:
                     errors[n["error_kind"]] = errors.get(n["error_kind"], 0) + 1
+            missed = self._missed() if why is None else []
             nodes_known = sum(len(w["running"]) for w in self._workers.values())
             info = dict(self._round) if self._round else None
             if info is not None:
@@ -1179,8 +1240,19 @@ class GpuSampler:
             "round": info,
             "summary": summary,
             "errors": errors,
-            "thresholds": {"low_util_pct": LOW_UTIL_PCT, "idle_mem_pct": IDLE_MEM_PCT, "idle_streak": IDLE_STREAK},
+            "missed": missed,
+            "thresholds": {"low_util_pct": LOW_UTIL_PCT, "idle_mem_pct": IDLE_MEM_PCT, "idle_streak": IDLE_STREAK,
+                           "settle_seconds": SETTLE_S},
         }
+
+    def _missed(self):
+        """The nodes of my running jobs that could not be read the last time, the newest first (caller holds the
+        lock). A job whose workers could not even be listed has one entry without a worker."""
+        out = [{"run": n["job_key"], "worker": n["worker"], "t": n["t"], "kind": n["error_kind"]}
+               for n in self._nodes.values() if n["job_key"] in self._jobs and n.get("ok") is False]
+        out += [{"run": key, "worker": "", "t": w["at"], "kind": "workers"}
+                for key, w in self._workers.items() if key in self._jobs and w["failed"] and not w["running"]]
+        return sorted(out, key=lambda m: (-(m["t"] or 0), m["run"], m["worker"]))[:MAX_MISSED]
 
     def nodes_view(self, cfg, now):
         """One row per known node of my running jobs, sampled or not, for the detail page."""
@@ -1220,40 +1292,19 @@ class GpuSampler:
         return row
 
     def idle_alerts(self, cfg):
-        """One alert per job with GPUs that look idle (current state, rebuilt every time)."""
+        """One alert per job with cards that do not compute (current state, rebuilt every time)."""
         if self.unavailable(cfg) is not None:
             return []
-        now = self.clock()
-        by_job = {}
-        with self._lock:
-            for n in self._fresh_nodes(cfg, now):
-                idle = [g for g in n.get("gpus") or [] if g.get("maybe_idle")]
-                if idle:
-                    by_job.setdefault(n["job_key"], []).append((n, idle))
-            jobs = dict(self._jobs)
-        out = []
-        for key, items in sorted(by_job.items()):
-            job = jobs.get(key) or {}
-            count = sum(len(idle) for _, idle in items)
-            where = "；".join("%s：GPU %s" % (worker_label(n["worker"]), "、".join(str(g["index"]) for g in idle))
-                             for n, idle in items[:3])
-            out.append({"kind": "gpu_idle", "level": "warn", "title": "显卡可能空闲",
-                        "body": "%s 有 %d 张卡连续两次利用率低于 %d%%、显存占用低于 %d%%（%s）" % (
-                            job.get("display_name") or job.get("name") or key, count,
-                            LOW_UTIL_PCT, IDLE_MEM_PCT, where),
-                        "job": job.get("name") or key.split(":", 1)[0]})
-        return out
+        now, by_job = self.clock(), {}
+        for node, job, cards in self._at_rest(cfg, now):
+            by_job.setdefault(node.split("|", 1)[0], (job, []))[1].extend(cards)
+        return [{"kind": "gpu_idle", "level": "warn", "title": IDLE_TITLE, "body": rest_text(job, cards, now),
+                 "job": job["name"]} for _, (job, cards) in sorted(by_job.items())]
 
 
 REASON_TEXT = {
     "unsupported": UNSUPPORTED_TTY,
-    "disabled": "显卡采样已在设置里关闭",
+    "disabled": "在设置里关掉了“读显卡”",
     "no_workspace": "还没有设置工作空间",
-    "no_user": "还没有设置账号名，不知道哪些节点是你的",
+    "no_user": "还没有设置账号，分不出哪些任务是我的",
 }
-
-
-def worker_label(worker):
-    """``pt-<hex>-worker-3`` -> ``worker-3``; other names unchanged."""
-    i = (worker or "").rfind("-worker-")
-    return worker[i + 1:] if i >= 0 else (worker or "")

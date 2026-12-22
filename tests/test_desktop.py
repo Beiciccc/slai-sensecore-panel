@@ -197,26 +197,26 @@ class StatusTextTests(unittest.TestCase):
 
         lines = status_lines("ready", summary(alerts=2), 0, None, False)
         self.assertEqual(lines[0], "数据正常 · 更新于 " + local_clock("2026-12-07T20:30:00Z"))
-        self.assertEqual(lines[1], "我的：运行 3 任务 / 8 卡 · 排队 1 任务 / 2 卡")
-        self.assertEqual(lines[2], "全空间：运行 12 任务 / 40 卡 · 排队 5 任务 / 8 卡")
-        self.assertEqual(lines[3], WARN + " 当前告警 2 条，打开面板查看")
+        self.assertEqual(lines[1], "我的：在跑 3 个任务 / 8 张卡 · 在排队 1 个 / 2 张")
+        self.assertEqual(lines[2], "所有人：在跑 12 个任务 / 40 张卡 · 在排队 5 个 / 8 张")
+        self.assertEqual(lines[3], WARN + " 有 2 件事要留意，打开面板看")
 
         lines = status_lines("ready", summary(status="stale", mine=False, demo=True), 0, None, True)
         self.assertTrue(lines[0].startswith("数据可能已过期 · 更新于 "))
         self.assertTrue(lines[0].endswith(" · 演示数据"))
-        self.assertEqual(lines[1], "未填写账号名，只显示全空间")
+        self.assertEqual(lines[1], "没有填账号，只显示所有人的")
         self.assertEqual(len(lines), 3)
 
         self.assertEqual(status_lines("ready", summary(updated_at=""), 0, None, False), ["正在采集第一轮数据…"])
         self.assertEqual(status_lines("ready", summary(updated_at=""), 0, None, True),
                          ["正在采集第一轮数据（演示数据）…"])
         self.assertEqual(status_lines("ready", summary(status="error", updated_at=""), 0, None, False),
-                         ["还没有采集到数据", "打开面板，在“设置”页运行自检查看原因"])
+                         ["还没有采集到数据", "打开面板，在“设置 → 自检”里看原因"])
         self.assertEqual(status_lines("ready", summary(status="setup", updated_at=""), 0, None, False),
-                         ["尚未设置工作空间", "打开面板完成首次设置"])
+                         ["还没有设置工作空间", "打开面板完成首次设置"])
         unresponsive = status_lines("ready", summary(updated_at=""), 3, None, False)
         self.assertEqual(unresponsive[0], "本地服务暂时无响应")
-        self.assertEqual(status_lines("ready", summary(status="error"), 0, None, False)[0][:5], "数据源出错")
+        self.assertEqual(status_lines("ready", summary(status="error"), 0, None, False)[0][:7], "取不到活跃任务")
         self.assertEqual(status_lines("ready", summary(status="weird"), 0, None, False)[0][:4], "状态未知")
         # A summary without "mine" at all (older backend) shows no mine line.
         s = summary()
@@ -229,9 +229,9 @@ class StatusTextTests(unittest.TestCase):
 
     def test_tooltip(self):
         tip = tooltip_text("ready", summary(alerts=1), 0, None, False)
-        self.assertEqual(tip.split("\n"), [APP_NAME, "我的：运行 3 任务 / 8 卡 · 排队 1 任务 / 2 卡",
-                                           "全空间：运行 12 任务 / 40 卡 · 排队 5 任务 / 8 卡",
-                                           WARN + " 当前告警 1 条"])
+        self.assertEqual(tip.split("\n"), [APP_NAME, "我的：在跑 3 个任务 / 8 张卡 · 在排队 1 个 / 2 张",
+                                           "所有人：在跑 12 个任务 / 40 张卡 · 在排队 5 个 / 8 张",
+                                           WARN + " 有 1 件事要留意"])
         self.assertTrue(tooltip_text("starting", None, 0, None, True).startswith(APP_NAME + "（演示数据）\n"))
         self.assertIn("正在启动本地服务", tooltip_text("stopped", None, 0, None, False))
         self.assertIn("后端出错：boom", tooltip_text("failed", None, 0, "boom", False))
@@ -585,6 +585,24 @@ class ShellModelTests(unittest.TestCase):
         self.assertTrue(sh.tray.stopped.is_set())
         sh.quit()  # twice is fine
 
+    def test_quit_tells_what_was_held_back(self):
+        """The collector holds back what it sums up. When the panel is closed, the tray still has to be there."""
+        b, seen = FakeBackend("ready", summary()), []
+        sh = self.make(b)
+        sh.notifier.send("请求等得太久", "一")  # in the queue of the notifier for less than two seconds
+        b.collector = mock.Mock()
+        b.collector.last_words.side_effect = lambda: seen.append(sh.notifier.send("10 分钟里 3 件事", "二"))
+        sh.tray.notify = lambda title, body: seen.append((title, sh.tray.stopped.is_set())) or True
+        with mock.patch.dict(os.environ, {core.NO_NOTIFICATIONS_ENV: ""}):
+            sh.quit()
+            sh.quit()
+        self.assertEqual(seen, [True, ("请求等得太久", False), ("10 分钟里 3 件事", False)])
+        b.collector.last_words.side_effect = RuntimeError("no database")
+        other = self.make(b)
+        with self.assertLogs("scpanel.desktop", "ERROR"):
+            other.quit()
+        self.assertTrue(other.tray.stopped.is_set())
+
     def test_headless_tray(self):
         sh = self.make(FakeBackend("ready", summary()))
         tray = core.HeadlessTray(sh)
@@ -659,14 +677,6 @@ class NotifierTests(unittest.TestCase):
         self.assertEqual([t for t, _ in n.flush()], ["t0", "t1", "t2", "另有 3 条新事件"])
         n.close()
         self.assertFalse(n.send("late", "x"))
-
-    def test_demo_prefix(self):
-        got = []
-        n = notifier.ShellNotifier(lambda t, b: got.append(t), demo=True, start=False)
-        for i in range(5):
-            n.send("t%d" % i, "b")
-        n.flush()
-        self.assertEqual(got, ["（演示）t0", "（演示）t1", "（演示）t2", "（演示）另有 2 条新事件"])
 
     def test_delivery_errors_do_not_stop_the_batch(self):
         got = []

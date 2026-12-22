@@ -24,8 +24,8 @@ from .notifier import ShellNotifier
 log = logging.getLogger("scpanel.desktop")
 
 APP_NAME = "SLAI 算力面板"
-# Marks a demo copy in its tooltip and window title, as in the macOS app (the web page adds
-# the same mark to its title, see scpanel/web/app.js).
+# Marks a demo copy in its tooltip and window title, as in the macOS app (the server puts the
+# same mark into the title of the page, and scpanel/web/js/main.js keeps it).
 DEMO_MARK = "（演示数据）"
 MenuItem = collections.namedtuple("MenuItem", "kind label action enabled checked default")
 SEPARATOR = MenuItem("separator", "", None, False, False, False)
@@ -100,7 +100,7 @@ def never_collected(s):
 
 
 def counts_text(d):
-    return "运行 %d 任务 / %d 卡 · 排队 %d 任务 / %d 卡" % (
+    return "在跑 %d 个任务 / %d 张卡 · 在排队 %d 个 / %d 张" % (
         _int(d.get("running_jobs")), _int(d.get("running_gpus")),
         _int(d.get("queued_jobs")), _int(d.get("queued_gpus")))
 
@@ -111,7 +111,7 @@ def mine_line(s):
     if isinstance(s.get("mine"), dict):
         return "我的：" + counts_text(s["mine"])
     if "mine" in s and s["mine"] is None:
-        return "未填写账号名，只显示全空间"
+        return "没有填账号，只显示所有人的"
     return None
 
 
@@ -143,8 +143,8 @@ def status_lines(state, summary, failures, error, demo):
     if s is None:
         return ["正在读取数据…"]
     status = s.get("status") or ""
-    head = {"ok": "数据正常", "stale": "数据可能已过期", "error": "数据源出错",
-            "setup": "尚未设置工作空间"}.get(status, "状态未知")
+    head = {"ok": "数据正常", "stale": "数据可能已过期", "error": "取不到活跃任务",
+            "setup": "还没有设置工作空间"}.get(status, "状态未知")
     if failures >= FAILURES_UNRESPONSIVE:
         head = "本地服务暂时无响应"
     updated = clock_text(s.get("updated_at"))
@@ -159,15 +159,15 @@ def status_lines(state, summary, failures, error, demo):
     if awaiting_first_round(s) and failures < FAILURES_UNRESPONSIVE:
         return ["正在采集第一轮数据（演示数据）…" if demo else "正在采集第一轮数据…"]
     if never_collected(s) and failures < FAILURES_UNRESPONSIVE:
-        return ["还没有采集到数据", "打开面板，在“设置”页运行自检查看原因"]
+        return ["还没有采集到数据", "打开面板，在“设置 → 自检”里看原因"]
     mine = mine_line(s)
     if mine:
         lines.append(mine)
     if isinstance(s.get("ws"), dict):
-        lines.append("全空间：" + counts_text(s["ws"]))
+        lines.append("所有人：" + counts_text(s["ws"]))
     alerts = _int(s.get("alerts"))
     if alerts > 0:
-        lines.append("%s 当前告警 %d 条，打开面板查看" % (WARN, alerts))
+        lines.append("%s 有 %d 件事要留意，打开面板看" % (WARN, alerts))
     return lines
 
 
@@ -185,7 +185,7 @@ def tooltip_text(state, summary, failures, error, demo):
     elif failures >= FAILURES_UNRESPONSIVE:
         lines.append("本地服务暂时无响应")
     elif s.get("status") == "setup":
-        lines.append("尚未设置工作空间，打开面板完成首次设置")
+        lines.append("还没有设置工作空间，打开面板完成首次设置")
     elif awaiting_first_round(s):
         lines.append("正在采集第一轮数据…")
     elif never_collected(s):
@@ -195,10 +195,10 @@ def tooltip_text(state, summary, failures, error, demo):
         if mine:
             lines.append(mine)
         if isinstance(s.get("ws"), dict):
-            lines.append("全空间：" + counts_text(s["ws"]))
+            lines.append("所有人：" + counts_text(s["ws"]))
         alerts = _int(s.get("alerts"))
         if alerts > 0:
-            lines.append("%s 当前告警 %d 条" % (WARN, alerts))
+            lines.append("%s 有 %d 件事要留意" % (WARN, alerts))
     # Drop whole lines from the end first (keeping the first status line), so a cut rarely
     # leaves half a number.
     while len(lines) > 2 and utf16_len("\n".join(lines)) > TOOLTIP_LIMIT:
@@ -353,7 +353,7 @@ class Shell:
         self.background = bool(getattr(args, "background", False)) or bool(self.self_test_path)
         self.base = shell_base(self.data_dir, self.demo)
         self.icons_dir = icons_dir()
-        self.notifier = ShellNotifier(self.deliver, demo=self.demo, start=False)
+        self.notifier = ShellNotifier(self.deliver, start=False)
         self.backend = backend or Backend(self.data_dir, self.demo, self.notifier,
                                           log_to_stderr=_stderr_tty())
         self.tray = None
@@ -532,9 +532,20 @@ class Shell:
         log.info("quitting")
         self._quitting.set()
         self._poke.set()
+        self._last_words()
         tray = self.tray
         if tray is not None:
             tray.stop()
+
+    def _last_words(self):
+        """Show what the collector has held back so far, while there still is a tray that can."""
+        try:
+            collector = getattr(self.backend, "collector", None)
+            if collector is not None:
+                collector.last_words()
+            self.notifier.flush()
+        except Exception:
+            log.exception("cannot tell what was held back")
 
     def notification_clicked(self):
         self.open_panel()
@@ -575,7 +586,7 @@ class Shell:
         if b.state == "ready" and not b.alive() and not self._quitting.is_set():
             if b.fail_if_dead("本地网页服务意外停止"):
                 log.error("the panel server thread has exited")
-                self.notifier.send(APP_NAME + "：后端已退出",
+                self.notifier.send(APP_NAME + (DEMO_MARK if self.demo else "") + "：后端已退出",
                                    "托盘里的数据已停止更新。可在托盘图标的菜单里点“重启后端”。")
         summary, ok = None, False
         if b.state == "ready":
@@ -766,9 +777,9 @@ class Shell:
     def _shutdown(self):
         self._quitting.set()
         self._poke.set()
-        self.notifier.close()
         with self._backend_ops:
             self.backend.stop()
+        self.notifier.close()  # after the backend: a round that was still going on may have had something to say
         for t in self._threads:
             if t is not threading.current_thread() and t.name != "self-test":
                 t.join(timeout=2)

@@ -1,0 +1,175 @@
+/* 回放 */
+
+.p-replay { flex: 1 0 0px; min-height: 60rem; grid-template: auto minmax(0, 1fr) auto / minmax(0, 1fr) 30.4rem; grid-template-areas: "stage projects" "stage story" "bar bar"; align-content: stretch; }
+.r-alone { grid-area: 1 / 1 / -1 / -1; justify-content: center; }
+.r-stage { grid-area: stage; padding: 1.3rem 1.6rem 1.2rem; container: r-stage / inline-size; }
+.r-projects { grid-area: projects; } .r-story { grid-area: story; } .r-transport { grid-area: bar; }
+
+/* the moment */
+.r-stage > .panel-head { align-items: flex-start; gap: 2rem; margin-bottom: 0; }
+.r-stage .lead { flex: 1; min-width: 0; }
+.r-stage .panel-end { padding-top: .3rem; }
+.r-stage .lead-cap { flex: none; min-width: 7.6rem; }
+.r-stage .lead-cap small { display: flex; align-items: center; gap: .4rem; }
+.r-stage .lead-cap .ic { width: 1.4rem; height: 1.4rem; }
+.is-against > .lead-cap { min-width: 11rem; }
+.r-stage .fact > span { display: flex; align-items: center; gap: .6rem; }
+.p-replay .num.is-nil { color: var(--ink-4); }
+.r-stage .fact i { font-style: normal; }
+.r-wave .ic { width: 2.2rem; height: 2.2rem; color: var(--crit); }
+/* three requests side by side, as in the lane below the cards */
+.r-lane { display: inline-flex; gap: .15rem; }
+.r-lane > i { width: .45rem; height: 1.2rem; border-radius: .1rem; box-shadow: inset 0 0 0 1px var(--ink-2); }
+.r-why { display: flex; align-items: center; gap: .6rem; margin: -.4rem 0 1.2rem; color: var(--ink-2); }
+.r-why .ic { width: 1.5rem; height: 1.5rem; }
+.r-stage > .waiting-box { flex: 1; }
+/* nine columns of figures in the place of the stage */
+.r-stage .figures :is(th, td) { padding: 0 .7rem; }
+/* In a narrow plate the words go before the figures get smaller; what all have together is what the list beside it adds up to. */
+@container r-stage (max-width: 84rem) {
+  .r-stage .lead { gap: 2rem; }
+  .r-stage .lead-cap { margin-left: -.9rem; }
+}
+@container r-stage (max-width: 76rem) {
+  .r-stage :is(.is-third, .is-extra, .is-name, .r-day), .r-stage .lead-cap .ic + span { display: none; }
+  .r-stage .lead { gap: 1.6rem; }
+  .r-stage .lead-cap { margin-left: -.6rem; }
+  .r-stage .lead:not(.is-against) > .lead-cap { min-width: 4.4rem; }
+}
+@container r-stage (max-width: 60rem) {
+  .r-stage .lead { gap: 1.4rem; }
+  .r-stage .fact > .num { font-size: 2rem; }
+  .r-stage :is(.r-lane, .is-rest, .is-among) { display: none; }
+  .r-stage .is-name { display: inline; }
+  .is-against > .lead-cap { min-width: 0; }
+  /* the menu goes into the corner, above the figures */
+  .r-stage .panel-end { position: absolute; top: .4rem; right: .6rem; padding: 0; }
+}
+
+/* the signs of a comparison, as they stand on the cards; drawn so that a saved picture has them too */
+.r-sign { display: grid; place-items: center; width: 1.3rem; height: 1.3rem; border-radius: .15rem; box-shadow: inset 0 0 0 1.25px var(--ink-2); flex: none; }
+.r-sign.is-less { background: linear-gradient(var(--ink-2), var(--ink-2)) center / .6rem .16rem no-repeat; }
+.r-sign.is-more { background: linear-gradient(var(--surface), var(--surface)) center / .6rem .16rem no-repeat, linear-gradient(var(--surface), var(--surface)) center / .16rem .6rem no-repeat, var(--ink); box-shadow: none; }
+.r-sign.is-same { background: var(--ink-4); box-shadow: none; }
+.r-sign > .ic { width: 1rem; height: 1rem; color: var(--crit); }
+
+/* the stage */
+.stage { position: relative; flex: 1; min-width: 0; min-height: 0; margin: 0 -1.1rem; }
+.stage > .cv, .stage-words { position: absolute; inset: 0; }
+.stage-words { pointer-events: none; }
+.stage-words > div { position: absolute; white-space: nowrap; }
+.field-head > b { display: block; line-height: 2rem; overflow: hidden; text-overflow: ellipsis; }
+.field-head > span { display: flex; align-items: baseline; gap: .7rem; color: var(--ink-2); font-size: 1.2rem; }
+.field-head .num { color: var(--ink); font-size: 2.8rem; }
+.field-head .is-was { color: var(--ink-3); }
+.field-head .is-was::after { content: "→"; margin-left: .7rem; font: 400 1.5rem var(--font); }
+.field-hit { align-self: center; } .field-hit .ic { width: 2rem; height: 2rem; color: var(--crit); }
+.field-line { color: var(--ink-2); font-size: 1.2rem; line-height: 1.5rem; }
+.field-line b { color: var(--ink); font-variant-numeric: tabular-nums; }
+
+/* the projects at this moment */
+.r-projects { padding-top: .9rem; padding-bottom: 1.1rem; }
+.r-projects:empty { height: 19rem; }
+.r-parts { display: grid; grid-template-columns: auto fit-content(14rem) minmax(4rem, 1fr) minmax(3rem, auto) auto; column-gap: .8rem; margin: 0 -.8rem; }
+.r-parts.has-diff { grid-template-columns: auto minmax(0, 1fr) repeat(4, minmax(3rem, auto)); }
+.r-parts.is-people { grid-template-columns: fit-content(14rem) minmax(4rem, 1fr) auto; }
+.r-parts > * { grid-column: 1 / -1; display: grid; grid-template-columns: subgrid; align-items: center; padding: 0 .8rem; }
+.r-parts > p { color: var(--ink-3); font-size: 1.2rem; line-height: 1.8rem; text-align: right; }
+.r-parts > p > :first-child { grid-column-start: 4; }
+.r-parts:is(.has-diff, .is-people) > p > :first-child { grid-column-start: 3; }
+.r-parts > :not(p) { height: 2.6rem; }
+.r-parts > .r-sum { height: 2.34rem; }
+.r-parts button { border-radius: .35rem; text-align: left; transition: opacity .15s; }
+.r-parts button:hover { background: var(--hover); }
+.r-parts button[aria-pressed="true"] { background: var(--pick-soft); }
+.r-parts .is-back { opacity: .4; }
+.r-parts .tab { text-align: right; }
+.r-parts :is(button, .r-sum) > span.tab { color: var(--ink-2); }
+.r-sum > .r-name { grid-column: 1 / 3; }
+.r-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.r-share { display: flex; height: .7rem; }
+.r-share > i { min-width: .3rem; height: 100%; border-radius: .1rem; background: var(--c); }
+/* how a card settles, and what stands in the place of one that was taken */
+.r-tones { display: flex; align-items: center; gap: .2rem; margin-top: .8rem; color: var(--ink-3); font-size: 1.1rem; white-space: nowrap; }
+.r-tones > i { flex: none; width: .9rem; height: .9rem; border-radius: .1rem; }
+.r-tones > i:first-of-type { margin-left: .4rem; } .r-tones > i:last-of-type { margin-right: .4rem; }
+.r-tones > span { display: flex; align-items: center; gap: .5rem; margin-left: auto; }
+
+/* the hour after: the last column, a fifth of the width, stands over the starts, the others over the ends; the word of three signs has more room */
+.r-outs { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr) repeat(2, minmax(0, .9fr)) minmax(0, 1fr); margin-bottom: 1.2rem; white-space: nowrap; }
+.r-outs > div { display: flex; flex-direction: column-reverse; gap: .5rem; }
+.r-outs > :last-child { padding-left: .5rem; }
+.r-outs dt { display: flex; align-items: center; gap: .4rem; color: var(--ink-2); font-size: 1.2rem; }
+.r-outs dd { font-size: 2rem; }
+.r-key { flex: none; display: grid; place-items: center; width: 1.2rem; height: 1.2rem; border-radius: .15rem; background: var(--ink-2); }
+.r-key > .ic { width: 1.3rem; height: 1.3rem; color: var(--ink); stroke-width: 2.4; }
+.r-key.is-done { background: var(--ink-4); }
+.r-key.is-stopped { background: linear-gradient(var(--ink-4), var(--ink-4)) center / 100% .5rem no-repeat; }
+.r-key:is(.is-taken, .is-failed) { background: none; }
+.r-key.is-taken { box-shadow: inset 0 0 0 1px var(--ink-3); }
+.r-key.is-taken > .ic { width: 1rem; height: 1rem; color: var(--crit); }
+.track { position: relative; flex: 1; min-height: 0; }
+.track > .cv { position: absolute; inset: 0; }
+
+/* what a wave took, and what two moments differ in */
+.r-note { margin: -.4rem 0 1.2rem; color: var(--ink-2); }
+.r-words { display: grid; gap: .4rem; margin-bottom: 1.4rem; }
+:is(.r-note, .r-words, .r-foot, .r-story h3) span { display: inline-block; }
+.r-lists { flex: 1; min-height: 0; display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; column-gap: .8rem; align-content: start; overflow-y: auto; margin: 0 -.8rem; padding: 0 .8rem; white-space: nowrap; }
+.r-lists :is(section, ul, li, button) { grid-column: 1 / -1; display: grid; grid-template-columns: subgrid; }
+.r-lists section { align-items: baseline; }
+.r-lists section + section { margin-top: 1.2rem; }
+.r-lists h4 { grid-column: span 2; margin-bottom: .3rem; font-weight: 640; }
+.r-lists .is-short h4 { grid-column: span 3; } .r-lists .is-short b { grid-column: 2 / 4; }
+.r-lists h4 span { color: var(--ink-2); font-weight: 400; }
+.r-of { color: var(--ink-3); font-size: 1.1rem; text-align: right; }
+.r-lists button { align-items: center; height: 2.4rem; margin: 0 -.8rem; padding: 0 .8rem; border-radius: .35rem; }
+/* Without names of columns every row has its own, so that a long time takes no room from the names of the others. */
+.r-lists.is-loose, .r-lists.is-loose :is(section, ul, li) { display: block; }
+.r-lists.is-loose button { grid-template-columns: auto minmax(0, 1fr) auto; column-gap: .8rem; width: calc(100% + 1.6rem); }
+.r-lists button:hover { background: var(--hover); }
+.r-lists button:focus-visible { outline-offset: -2px; }
+.r-lists b { display: flex; gap: .8rem; min-width: 0; font-weight: 500; }
+.r-lists b > span:not(:first-child) { flex: none; color: var(--ink-2); font-weight: 400; }
+.r-lists button > .tab { color: var(--ink-2); text-align: right; }
+.r-foot { grid-column: 1 / -1; display: grid; justify-items: start; gap: .3rem; margin-top: .3rem; color: var(--ink-2); font-size: 1.2rem; white-space: normal; }
+.r-foot > .link { color: var(--ink); text-decoration: underline; text-decoration-color: var(--line-2); text-underline-offset: .3em; }
+.r-foot > .link:hover { text-decoration-color: currentColor; }
+
+/* the transport */
+.r-transport { padding: 1rem 1.6rem .9rem; container: r-transport / inline-size; }
+.r-transport:empty { height: 13.9rem; }
+.r-ctl { display: flex; align-items: center; gap: .7rem; margin-bottom: .4rem; white-space: nowrap; }
+.r-play { display: grid; place-items: center; width: 4.6rem; height: 3.6rem; margin-right: .3rem; border-radius: .4rem; background: var(--ink); color: var(--surface); }
+.r-play .ic { width: 2.2rem; height: 2.2rem; }
+.r-step { width: 3rem; padding: 0; }
+.r-far { gap: .5rem; padding: 0 1rem 0 .8rem; }
+.r-far > .ic:not(.r-way) { color: var(--crit); }
+.r-way { display: none; }
+.r-pace { margin-left: 1.4rem; color: var(--ink-2); }
+.r-count { flex: 1; display: flex; align-items: center; min-width: 0; margin-left: 1.4rem; overflow: hidden; color: var(--ink-2); }
+.r-count .ic { width: 1.6rem; height: 1.6rem; margin-right: .5rem; color: var(--crit); }
+@container r-transport (max-width: 112rem) { .r-count > span { display: none; } }
+@container r-transport (max-width: 115rem) { .r-count.is-tight > span { display: none; } }
+@container r-transport (max-width: 88rem) { .r-count > * { display: none; } .r-count { visibility: hidden; } }
+@container r-transport (max-width: 78rem) { .r-far > span { display: none; } .r-far { gap: .2rem; padding: 0 .6rem; } .r-way { display: block; } }
+.scrub { position: relative; height: 8rem; margin-left: -.6rem; -webkit-user-select: none; user-select: none; touch-action: none; }
+.scrub > .cv { position: absolute; inset: 0; }
+
+@media screen and (max-width: 1239px) {
+  .p-replay { grid-template-columns: minmax(0, 1fr) 26.4rem; }
+  /* the signs of the hour stand above their words, which take the whole column */
+  .r-outs dt { flex-direction: column; align-items: flex-start; }
+  .r-tones > i:nth-of-type(3) { display: none; }
+  /* The names need the room that a group without days keeps free. */
+  .r-lists section { grid-template-columns: auto minmax(0, 1fr) auto auto; column-gap: .8rem; }
+}
+@media screen and (max-width: 1039px) {
+  .p-replay { grid-template-columns: minmax(0, 1fr) 24rem; }
+  .r-tones { flex-wrap: wrap; row-gap: .3rem; } .r-tones > span { margin-left: 0; }
+  .r-story .fromto i { display: none; } .r-story h3 { white-space: normal; }
+  .r-parts { column-gap: .6rem; }
+  /* what each had stands in the heads of the clusters; the names need the room */
+  .r-parts.has-diff { grid-template-columns: auto minmax(0, 1fr) repeat(3, minmax(3rem, auto)); }
+  .r-parts.has-diff .is-was { display: none; } .r-parts.has-diff > p > :nth-child(2) { grid-column-start: 3; }
+}

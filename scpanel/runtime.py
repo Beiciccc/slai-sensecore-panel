@@ -67,7 +67,7 @@ def build(args, log_to_stderr=False, notifier=None):
         sco = FakeSco(latency=0.2, exec_latency=0.3)
         cfg = cfg_store.get()
         seed_history(store, sco.world, cfg["user_name"], time.time())
-        seed_aoss_history(store, time.time(), cfg["aoss"]["max_pages"])
+        seed_aoss_history(store, time.time())
         aoss_opener = FakeAossOpener(latency=0.05)
     else:
         cfg = cfg_store.get()

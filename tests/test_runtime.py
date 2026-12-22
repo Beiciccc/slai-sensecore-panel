@@ -68,6 +68,9 @@ class BuildTests(unittest.TestCase):
         _, _, _, _, notifier, collector = self.build(notifier=mine)
         self.assertIs(notifier, mine)
         self.assertIs(collector.notifier, mine)
+        # This is the demo: nothing that happens there is shown by anybody.
+        self.assertFalse(collector.tell("任务跑完", "eval-1 跑了 2 小时"))
+        self.assertEqual((mine.sent, len(collector.messages()["messages"])), ([], 1))
 
 
 class LoggingTests(unittest.TestCase):

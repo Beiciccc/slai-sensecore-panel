@@ -1,0 +1,254 @@
+/* 卡池: the board over the whole width; below it the scarce cards, the lent ones, and what waits. */
+
+.p-pool { flex: 1 0 0px; min-height: 76rem; grid-template: minmax(0, 517fr) minmax(31.8rem, 318fr) / minmax(0, 27fr) minmax(0, 47.5fr) minmax(0, 38.5fr); grid-template-areas: "die die die" "scarce lent line"; }
+.p-pool:has(.x-none) { display: flex; flex-direction: column; min-height: 0; }
+.x-none { flex: 1; }
+/* When nothing is lent, what stands below the board takes only the room it needs, up to a bit less than half. */
+.p-pool:has(.x-die.is-quiet) { grid-template: minmax(0, 1fr) fit-content(max(31.8rem, 45vh - 3rem)) / minmax(0, 27fr) minmax(0, 86.7fr); grid-template-areas: "die die" "scarce lent"; }
+.p-pool:has(.x-die.is-bare) { min-height: 60rem; grid-template: minmax(0, 1fr) auto / minmax(0, 1fr); grid-template-areas: "die" "scarce"; }
+.x-die { grid-area: die; padding: 1.3rem 1.8rem 1.1rem; }
+.x-die > .panel-head { align-items: flex-start; margin-bottom: 0; }
+.x-die > .panel-head .panel-end { padding-top: .3rem; }
+/* The last figure names a project: a long name gives way. */
+.x-die :is(.lead, .lead > .fact:last-child) { min-width: 0; }
+.x-die .lead > .fact:last-child > span { display: block; overflow: hidden; text-overflow: ellipsis; }
+.x-die .fact b:not(.num) { color: var(--ink); font-weight: 640; }
+.x-die .fact > .is-nil { color: var(--ink-4); }
+.x-die a.fact:hover > span { text-decoration: underline; text-decoration-color: var(--line-2); text-underline-offset: .3em; }
+.x-said { display: flex; align-items: center; justify-content: space-between; gap: 2.8rem; flex: none; margin-bottom: 1.2rem; color: var(--ink-2); }
+.x-said > span { display: flex; align-items: center; gap: .9rem; flex: none; font-size: 1.2rem; }
+.x-scarce { grid-area: scarce; }
+.x-lent { --who: 9.6rem; grid-area: lent; container: lists / inline-size; }
+.x-line { --who: 9.6rem; --few: 6.6rem; --span: 7.8rem; --start: 9.2rem; grid-area: line; container: lists / inline-size; }
+/* Nobody has a standard card or a debug one here: the lent ones take their place as well. */
+.p-pool:not(:has(.x-scarce)) > .x-lent { grid-column-start: scarce-start; }
+
+/* the exchange */
+.x { --tray: var(--well); position: relative; flex: 1; min-height: 0; }
+.x > .cv { position: absolute; inset: 0; }
+.x-layer { position: relative; }
+.x-layer > * { position: absolute; top: 0; left: 0; }
+.x-layer > :not(.tile, .tray) { transition: translate .46s var(--spring), color .15s; }
+.x.is-still .x-layer > * { transition: none; }
+.x .tray { pointer-events: none; }
+.x .tray.is-picked { box-shadow: var(--cut), 0 0 0 2px var(--pick); }
+.x .tile:not(:hover, .is-over, :focus-visible) { z-index: 1; }
+.x .tile:not(.is-large) > .ic { max-width: 84%; }
+.x .tile.is-none.is-slim { background-size: 50% .2rem, auto; }
+.x .tile.is-dim { opacity: .3; }
+.x .tile.is-close { font-size: 1.1rem; font-stretch: 80%; font-variant-numeric: proportional-nums; letter-spacing: -.02em; }
+.x .tile.is-close.is-long { padding-right: .1em; letter-spacing: -.08em; }
+.x-row { color: var(--ink-2); font-size: 1.2rem; line-height: 1.8rem; white-space: nowrap; }
+.x-home { display: flex; align-items: flex-end; justify-content: center; color: var(--ink-3); font-size: 1.2rem; line-height: 1.8rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.x-home:hover { background: var(--hover); color: var(--ink); }
+.x-head, .x-foot { white-space: nowrap; text-align: left; }
+.x-name { display: flex; align-items: center; gap: .6rem; height: 1.8rem; font-weight: 500; }
+.x-name > span { overflow: hidden; text-overflow: ellipsis; }
+.x-head > b { display: inline-block; margin-top: .3rem; font-size: 2.8rem; }
+.x-foot { display: flex; align-items: baseline; gap: 1rem; height: 2.8rem; font-size: 2.8rem; }
+.x-foot > span { color: var(--ink-2); }
+.x-foot > small { margin-left: -.5rem; color: var(--ink-2); font-size: 1.2rem; }
+.x-foot.is-bare > small { display: none; }
+.x-foot.is-small { align-items: center; gap: .6rem; font-size: 2rem; }
+.x-layer > button:is(.x-head, .x-foot, .x-wait)::before { content: ""; position: absolute; inset: -.4rem -.7rem; border-radius: .3rem; transition: background-color .12s; }
+.x-layer > button:is(.x-head, .x-foot, .x-wait):is(:hover, .is-on)::before { background: var(--hover); }
+.x-wait { display: flex; color: var(--ink-2); font-size: 1.2rem; line-height: 1.8rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.x-count { border-radius: .2rem; background: var(--surface); font-size: 1.6rem; line-height: 1; text-align: center; }
+.x-count.is-dim { color: var(--ink-3); }
+.x-count:hover { box-shadow: 0 0 0 1.5px var(--ink-3); }
+.x-count.is-on { box-shadow: 0 0 0 2px var(--pick); }
+
+/* below it: the last day, and who does not take part */
+.x-day { display: flex; flex: none; margin-top: 1.2rem; color: var(--ink-2); font-size: 1.2rem; line-height: 2rem; white-space: nowrap; container: day / inline-size; }
+.x-day-name { flex: none; width: 9.6rem; }
+.x-day ul { flex: 1; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .2rem 4rem; min-width: 0; }
+.x-day li { display: grid; grid-template-columns: minmax(0, 1fr) auto 7.2rem; align-items: center; column-gap: 1.2rem; }
+.x-day li > span { overflow: hidden; text-overflow: ellipsis; }
+.x-day b { color: var(--ink); font-size: 1.6rem; }
+.x-day b i { margin-left: .3rem; color: var(--ink-2); font: 400 1.2rem var(--font); letter-spacing: 0; }
+@container day (max-width: 104rem) { .x-day ul { gap: .2rem 2.8rem; } .x-day li { grid-template-columns: minmax(0, 1fr) auto; } .x-day .spark { display: none; } }
+@container day (max-width: 84rem) { .x-day ul { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.x-foot-line { display: flex; flex-wrap: wrap; gap: .4rem 2.8rem; flex: none; margin-top: 1.2rem; padding: .9rem .9rem 0; border-top: 1px solid var(--line); color: var(--ink-2); font-size: 1.2rem; font-variant-numeric: tabular-nums; }
+.x-foot-line a:hover { color: var(--ink); text-decoration: underline; text-underline-offset: .3em; }
+.x-foot-line .is-lines { margin-left: auto; }
+.x-foot-line .is-said { display: flex; align-items: center; gap: .6rem; color: var(--ink); }
+.x-foot-line .is-said .ic { width: 1.6rem; height: 1.6rem; }
+
+/* what waits, with the room of the exchange */
+.x-ahead { --names: 26rem; --ends: 15rem; --lane: clamp(2.2rem, 26cqh, 5rem); display: flex; flex-direction: column; flex: 1; min-height: 0; }
+/* The lines, and what is pointed at, reach a little beyond the text, as they do in the lists. */
+.x-axis, .x-ahead ul, .x-foot-line, .x-ahead + .x-day { margin-inline: -.9rem; }
+.x-axis, .x-ahead li > button { display: grid; grid-template-columns: var(--names) minmax(0, 1fr) var(--ends); column-gap: 2.4rem; padding: 0 .9rem; }
+.x-axis { align-items: end; flex: none; height: 3.2rem; padding-bottom: .7rem; box-shadow: inset 0 -1px 0 var(--line-2); }
+.x-axis h3 { font-size: 1.5rem; font-weight: 640; line-height: 1.2; }
+.x-times { position: relative; container: times / inline-size; height: 1.5rem; color: var(--ink-3); font-size: 1.2rem; line-height: 1.5rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.x-times > * { position: absolute; top: 0; translate: -50% 0; }
+.x-times > b { color: var(--ink); font-weight: 500; }
+@container times (max-width: 56rem) { .x-times > :is(.is-near, span:nth-child(even)) { display: none; } }
+.x-ahead ul { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; }
+.x-ahead li { flex: 1 0 5.6rem; max-height: 14rem; }
+.x-ahead li + li { border-top: 1px solid var(--line); }
+.x-ahead li > button { width: 100%; height: 100%; text-align: left; }
+.x-ahead li > button:not(:disabled):hover { background: var(--hover); }
+:is(.x-ahead li > button, .x-unit):focus-visible { outline-offset: -2px; }
+.x-who, .x-when { align-self: center; display: grid; gap: .3rem; min-width: 0; white-space: nowrap; }
+.x-who > b { overflow: hidden; text-overflow: ellipsis; font-size: 1.5rem; }
+.x-who > span { display: flex; align-items: center; gap: .6rem; color: var(--ink-2); font-size: 1.2rem; }
+.x-who > span > span { overflow: hidden; text-overflow: ellipsis; }
+.x-when { justify-items: end; color: var(--ink-2); }
+.x-when .num { color: var(--ink); font-size: 2rem; }
+.x-when small { font-size: 1.2rem; }
+.x-lane { position: relative; container-type: size; }
+.x-lane > * { position: absolute; }
+.x-lane > .is-now { top: 0; bottom: 0; width: 1px; margin-left: -.5px; background: var(--ink-3); }
+.x-lane > :not(.is-now) { top: calc(50% - var(--lane) / 2); height: var(--lane); }
+.x-lane > .is-was { border: 1.25px solid var(--ink-3); border-right: 0; border-radius: .2rem 0 0 .2rem; }
+.x-lane > .is-cut { border-left: 0; border-radius: 0; -webkit-mask-image: linear-gradient(90deg, transparent, #000 4rem); mask-image: linear-gradient(90deg, transparent, #000 4rem); }
+/* The hatching is laid out of tiles of eight pixels: a gradient that repeats over the whole length is drawn uneven by Safari. */
+.x-lane > .is-may { background: linear-gradient(135deg, transparent 0 .18px, var(--ink-4) 0 1.24px, transparent 0 5.83px, var(--ink-4) 0 6.89px, transparent 0) 0 0 / 8px 8px; }
+/* The outlines are borders: those have whole pixels and are alike on all four sides, which a shadow of a pixel and a half is not in Safari. */
+.x-asks { --edge: 1.5px; display: grid; grid-auto-flow: column; gap: .2rem; padding: 0 .4rem; background: var(--surface); }
+.x-asks > i { display: grid; place-items: center; width: var(--lane); height: var(--lane); border: var(--edge) solid var(--ink); border-radius: .25rem; font-size: 1.2rem; font-weight: 640; font-variant-numeric: tabular-nums; }
+.x-asks.is-parted { grid-template-rows: auto auto; }
+.x-asks.is-parted > i { width: calc(var(--lane) / 2 - .1rem); height: calc(var(--lane) / 2 - .1rem); }
+.x-asks > .is-many { width: auto; min-width: calc(var(--lane) * 2); padding: 0 .8rem; }
+.x-ahead + .x-foot-line { margin-top: 0; }
+.x-ahead + .x-day { margin-top: 0; padding: .8rem .9rem 0; border-top: 1px solid var(--line); }
+
+/* up to three requests take all the room */
+.x-ahead.is-few { --names: 30rem; --ends: 18rem; --lane: clamp(3.6rem, 22cqh, 7rem); }
+.x-ahead.is-few li { max-height: none; }
+.is-few .x-who > b { font-size: 1.9rem; line-height: 1.25; }
+.is-few :is(.x-who > span, .x-when small) { font-size: 1.3rem; }
+.is-few .x-when .num { font-size: 2.8rem; }
+.is-few .x-asks > i { font-size: 1.6rem; }
+
+/* the cards with their last hours, when nothing waits either */
+.x-axis > p { justify-self: end; color: var(--ink-2); font-size: 1.2rem; white-space: nowrap; }
+.x-ahead.is-work { --lane: min(46%, 20rem); }
+.x-ahead.is-work.is-blind { --lane: 1.6rem; }
+.is-work .x-lane > .is-was { border-right: 1.25px solid var(--ink-3); border-radius: .2rem; }
+.x-lane > .x-course { left: 0; width: 100%; border-bottom: 1px solid var(--line-2); }
+.x-lane > .is-ran:not(.is-cut) { border-radius: .2rem 0 0 .2rem; }
+.x-when i { margin-left: .2rem; }
+
+/* and the projects with all of theirs, when they are many */
+.is-stock > .x-axis > p { grid-column: 2 / 4; }
+.is-stock .x-cells { --pitch: min(3.8rem, 100cqw / var(--most)); container-type: size; align-items: center; }
+.is-stock .x-cells > i { height: var(--lane); font-size: 1.3rem; }
+@supports (width: round(down, 1px, 1px)) { .is-stock .x-cells { --pitch: min(3.8rem, round(down, 100cqw / var(--most), 1px)); } }
+
+/* more requests than have a large row each */
+.x-ahead.is-tight { --names: 38rem; --lane: clamp(1.4rem, 32cqh, 2.4rem); }
+.x-ahead.is-tight li { flex: 1 0 3.2rem; max-height: 7rem; }
+.is-tight .x-who { grid-template-columns: minmax(0, 1fr) 21.4rem; column-gap: 1.2rem; }
+.is-tight .x-who > * { font-size: 1.3rem; font-weight: 500; }
+.is-tight .x-who > span { font-weight: 400; }
+.is-tight .x-asks > i { border-radius: .16rem; }
+.is-tight .x-when .num { font-size: 1.3rem; }
+.is-tight .x-when small { display: none; }
+
+/* the lists */
+:is(.x-scarce, .x-lent, .x-line) { padding-bottom: 0; }
+:is(.x-scarce, .x-lent, .x-line) > .panel-head { min-height: 3rem; margin-bottom: 0; }
+.x-scroll { flex: 1; min-height: 0; margin: 0 -1rem; padding: 0 1rem 1rem; overflow: auto; overscroll-behavior: contain; }
+.x-scroll th { top: 0; }
+.x-scroll td { --row: 3rem; }
+.x-scroll td small { margin-left: .15rem; color: var(--ink-2); font-size: 1.2rem; }
+/* Over the whole width the columns part it among them, or a name would stand far from what belongs to it. */
+@container lists (min-width: 66rem) { .x-scroll { --who: 24%; --few: 13%; --span: 16%; --start: 18%; } }
+:is(.x-lent, .x-line) .ptag { max-width: 100%; }
+.is-all .x-scroll td { --row: var(--high); }
+.x-lent.is-all :is(th, td):nth-child(4) { padding-left: 4rem; }
+.x-bits { display: flex; align-items: center; gap: 1rem; }
+.x-bits > :first-child { flex: none; min-width: 4rem; text-align: right; }
+.x-bits > .is-nil { color: var(--ink-3); }
+/* Cells side by side, in whole pixels: as wide as the row is high, or as narrow as the longest line of them needs. */
+.x-cells { --pitch: min(2rem, 100cqw / var(--most)); --slit: 1px; display: flex; flex: 1; container-type: inline-size; min-width: 0; }
+.x-cells > i { --rad: min(.22rem, var(--pitch) / 5); position: relative; flex: none; width: calc(var(--n, 1) * var(--pitch) - var(--slit)); height: 1.8rem; margin-right: var(--slit); border-radius: var(--rad); }
+.x-cells > .is-asked { border: 1.25px solid var(--ink-3); }
+.x-cells > .is-asked:hover { border-color: var(--ink); box-shadow: inset 0 0 0 1px var(--ink); }
+.x-cells > .is-asked::after { content: ""; position: absolute; inset: calc(-.17rem - 1.25px); }
+/* A sign has its place only in a cell that is wide enough: below that its width falls to nothing at once. It is cut there, because Safari
+ * draws one without a width as large as it was made. */
+.x-cells .ic { width: clamp(0px, (var(--pitch) - .9rem) * 99, 1.4rem); max-width: 84%; overflow: hidden; }
+.x-cells > .tile.is-none { background-size: clamp(0px, (var(--pitch) - .9rem) * 99, 40%) .2rem, auto; }
+@supports (width: round(down, 1px, 1px)) { .x-cells { --pitch: min(2rem, round(down, 100cqw / var(--most), 1px)); --slit: clamp(1px, round(var(--pitch) / 7, 1px), .2rem); } }
+.x-one { display: flex; align-items: baseline; gap: .8rem; }
+.x-one > small { flex: none; }
+.x-off { display: inline-flex; align-items: center; gap: .4rem; color: var(--ink-2); }
+.x-off .ic { width: 1.3rem; height: 1.3rem; stroke-width: 2.2; }
+.x-off.is-idle { color: var(--ink); } .x-off.is-idle .ic { color: var(--warn); }
+
+/* the scarce ones; the line under the title is that of the lists beside it */
+.x-under { flex: none; height: 3.2rem; margin: 0 -.9rem; padding: 0 .9rem; color: var(--ink-2); font-size: 1.2rem; line-height: 3.2rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; box-shadow: inset 0 -1px 0 var(--line-2); }
+.x-units { display: grid; grid-auto-rows: minmax(7.2rem, 1fr); flex: 1; min-height: 0; max-height: calc(var(--n) * 9rem + .6rem); margin: 0 -.9rem; padding-bottom: .6rem; }
+.x-units li { display: flex; min-width: 0; }
+.x-units li + li { border-top: 1px solid var(--line); }
+.x-unit { position: relative; display: grid; grid-template-columns: 4.4rem minmax(0, 1fr); column-gap: 1.2rem; align-content: center; width: 100%; padding: .4rem .9rem; line-height: 1.34; text-align: left; }
+button.x-unit:not(:disabled):hover { background: var(--hover); }
+.x-unit > * { grid-column: 2; }
+.x-unit > .tile, .x-place { grid-column: 1; grid-row: 1 / 5; align-self: center; width: 4.4rem; height: 4.4rem; font-size: 1.6rem; }
+.x-place { grid-row: 1 / 3; border: 1.25px solid var(--line-2); border-radius: .24rem; }
+.x-unit > .tile.is-slice { background: var(--m1); color: var(--ink); font-size: 1.2rem; }
+.x-unit > b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 1.5rem; }
+.x-by { display: flex; align-items: center; gap: .7rem; min-width: 0; color: var(--ink-2); white-space: nowrap; }
+.x-by > .ptag { color: var(--ink); }
+.x-by > span:last-child:not(:first-child) { flex: none; }
+.x-until { overflow: hidden; text-overflow: ellipsis; color: var(--ink-2); font-size: 1.2rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.x-turn { display: flex; gap: .2rem; margin-top: .4rem; }
+.x-turn i { flex: 1; height: .4rem; background: linear-gradient(90deg, var(--ink-2) calc(var(--k) * 100%), var(--track) 0); }
+
+/* More than three: the name and whose it is share a line, and what still has no room is scrolled to. */
+.x-units.is-many { grid-auto-rows: minmax(5.8rem, 1fr); overflow: auto; overscroll-behavior: contain; }
+.is-many .x-unit { grid-template-columns: 4.4rem auto minmax(0, 1fr); }
+.is-many .x-unit > .x-by { grid-column: 3; justify-content: flex-end; }
+.is-many .x-unit > :is(.x-until, .x-turn) { grid-column: 2 / 4; }
+
+/* Without a debug cluster there is only the one. */
+.x-units.is-one { max-height: none; }
+.is-one > li > .x-unit { grid-template-columns: 7.2rem minmax(0, 1fr); align-content: start; row-gap: .2rem; max-width: 44rem; padding-top: 1.4rem; }
+.is-one > li > .x-unit > :is(.tile, .x-place) { grid-row: 1 / 3; width: 7.2rem; height: 7.2rem; font-size: 2.8rem; }
+.is-one > li > .x-unit > b { align-self: end; }
+.is-one .x-place + .x-by { align-self: center; grid-row: 1 / 3; }
+.is-one .x-turn { grid-column: 1 / 3; grid-row: 3; margin-top: 1.4rem; }
+.is-one .x-until { grid-column: 1 / 3; grid-row: 4; margin-top: .6rem; }
+.is-one .x-turn i { height: .7rem; }
+
+/* Below a board that has the whole width to itself they stand side by side. */
+.x-die.is-bare ~ .x-scarce > .x-units { grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); }
+.x-die.is-bare ~ .x-scarce li + li { border-top: 0; border-left: 1px solid var(--line); }
+
+/* A border has whole pixels of the screen: below two of them to one here, a pixel and a half would be as thin as what is waited already. */
+@media (-webkit-max-device-pixel-ratio: 1.9) { .x-ahead:not(.is-tight) .x-asks { --edge: 2px; } }
+
+/* A smaller window: the plates stand in two columns, those of a quiet page in one, and the page scrolls. */
+@media screen and (max-width: 1399px) {
+  .p-pool:has(.x-die) { flex: none; min-height: 0; grid-template: auto minmax(31.8rem, auto) auto / minmax(0, 1fr) minmax(0, 1.6fr); grid-template-areas: "die die" "scarce lent" "line line"; }
+  .p-pool:has(.x-die.is-quiet) { min-height: 0; grid-template: auto auto auto / minmax(0, 1fr); grid-template-areas: "die" "scarce" "lent"; }
+  .p-pool:has(.x-die.is-bare) { flex: 1 0 auto; grid-template: 1fr auto / minmax(0, 1fr); grid-template-areas: "die" "scarce"; }
+  .x-die { height: min(52rem, 100vh - 11rem); }
+  .x-die:has(.x-day) { height: min(56.4rem, 100vh - 11rem); }
+  /* Without the drawing the board is as high as what stands in it, and five or six requests with a large row each are all in sight. */
+  .x-die.is-quiet { --room: 30.3rem; height: auto; }
+  .x-die.is-quiet:has(.x-ahead:not(.is-tight) li:nth-child(5)) { --room: 31.2rem; }
+  .x-die.is-quiet:has(.x-ahead:not(.is-tight) li:nth-child(6)) { --room: 36.8rem; }
+  .x-die.is-quiet:not(.is-bare) > .x-ahead { flex: none; height: min(var(--room), 100vh - 27rem); }
+  .x-die.is-bare { min-height: min(46rem, 100vh - 11rem); }
+  /* The list of the lent ones is as high as the plate beside it, whatever their number; the other one is as long as it is. */
+  .x-lent:not(.is-all) { container-type: size; }
+  .x-scroll { overscroll-behavior: auto; }
+  .x-line > .x-scroll { flex: none; overflow: visible; -webkit-mask-image: none; mask-image: none; }
+  .x-die.is-quiet ~ .x-scarce > .x-units { grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); }
+  .x-die.is-quiet ~ .x-scarce li + li { border-top: 0; border-left: 1px solid var(--line); }
+}
+@media screen and (max-width: 959px) {
+  .x-die .lead { gap: 1.8rem; }
+  .x-ahead.is-few { --names: 22rem; --ends: 15rem; }
+  .x-ahead.is-tight { --names: 29rem; --ends: 12rem; }
+  .is-tight .x-who { grid-template-columns: minmax(0, 1fr) 14.6rem; }
+  .is-tight .x-who .sw + span { display: none; }
+  .x-die.is-quiet ~ .x-scarce .x-unit > .tile { grid-row: 1 / 3; }
+  .x-die.is-quiet ~ .x-scarce :is(.x-until, .x-turn) { grid-column: 1 / 3; }
+  .x-die.is-quiet ~ .x-scarce .x-until { margin-top: .5rem; }
+}

@@ -1,0 +1,131 @@
+/* 开始使用: the steps at the left; at the right the place of my cards, and under it a line for everything that is asked for. */
+
+.p-setup { flex: 1 0 auto; grid-template: 1fr / 40rem minmax(0, 1fr); align-content: stretch; }
+.start-late { animation: appear .3s .35s both; }
+
+/* ------------------------------------------------------------- the steps */
+
+/* The headline stands on the line of the large figures of all pages. */
+.start-steps { display: flex; flex-direction: column; padding: 3.2rem 2.8rem 2.2rem; }
+.start-steps h2 { margin-left: -.15rem; font-size: 4rem; font-weight: 640; line-height: 1.1; }
+.start-steps p { text-wrap: pretty; }
+
+.start-steps ol { display: grid; align-content: start; gap: 3rem; padding: 3.4rem 0 0; }
+.start-steps li { display: grid; grid-template-columns: 3rem minmax(0, 1fr); }
+.start-n { height: 2.2rem; color: var(--ink-3); font-size: 1.6rem; line-height: 2.2rem; }
+.start-n .ic { width: 2rem; height: 2.2rem; margin-left: -.3rem; stroke-width: 2.2; }
+.is-done > .start-n .ic { color: var(--good); }
+.start-steps .is-later { opacity: .45; }
+.start-steps h3, .start-steps li .set-name { font-size: 1.5rem; font-weight: 640; line-height: 2.2rem; }
+.start-steps li p:not(.set-wrong), .start-steps li .set-note { color: var(--ink-2); font-size: 1.2rem; line-height: 1.55; overflow-wrap: anywhere; }
+.start-line { margin-top: 1.4rem; }
+.start-line > .set-cmd { display: flex; width: 100%; justify-content: space-between; margin-top: .6rem; }
+
+.start-steps .set-row { display: block; min-height: 0; padding: 0; border: 0; }
+.start-steps .set-row .set-name::after { content: none; }
+/* What the platform answered takes the place of what the field explains. */
+.start-steps .set-end { gap: 0; }
+.start-steps .set-words { order: -1; width: 100%; color: var(--ink); font-size: 1.2rem; line-height: 1.55; }
+.start-steps .set-row:has(.set-words) .set-note { display: none; }
+.start-steps .set-field { flex: 1; width: auto; height: 4.2rem; margin-top: .9rem; padding: 0 1.3rem; border-radius: .3rem; font-size: 1.5rem; }
+.start-steps .set-field.is-number { flex: none; width: 13rem; }
+/* The step has the sign already. */
+.start-steps .is-bad .set-wrong > .ic { display: none; }
+.start-steps li > div > div > .set-row, .start-steps li > div > div > .btn { margin-top: 1.8rem; }
+
+.start-more { display: grid; grid-template-columns: minmax(0, 1fr); margin: 1.6rem 0 0 3rem; }
+.start-more .set-fold::before { content: none; }
+.start-more .set-row { margin-top: 1.8rem; }
+.start-more .set-field { height: 3.6rem; margin-top: .6rem; padding: 0 1.1rem; font-size: 1.3rem; }
+
+/* At the foot of the plate what the panel does not do, and the way on: the button stays where it is, whatever comes and goes above. */
+.start-promise { margin-top: auto; padding-top: 2.6rem; }
+.start-steps footer { display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: center; gap: 1.2rem 1.6rem; margin-top: 1.8rem; }
+.start-steps footer .btn { height: 4.2rem; padding: 0 2.8rem; border-radius: .3rem; font-size: 1.5rem; }
+.start-steps footer .set-wrong { grid-column: 1 / -1; }
+.start-steps footer p:not(.set-wrong), .start-promise { color: var(--ink-2); font-size: 1.2rem; line-height: 1.7; }
+.start-steps footer p:not(.set-wrong) { line-height: 1.5; }
+.start-promise b { color: var(--ink); font-weight: 640; }
+.start-promise span { display: inline-block; }           /* a line ends with a part of the sentence */
+
+/* ------------------------------------------------- the place of my cards */
+
+/* It takes the room that is left, whatever stands above the page, and stays in the window when the steps are longer than that. What it
+ * holds never has a say in how high it is: the window may become smaller. And all of it is as wide as the whole sockets that have room,
+ * which are 36 px large and 40 px apart. */
+.start-chip { position: sticky; top: var(--bar); display: flex; flex-direction: column; height: 100%; max-height: calc(100vh - var(--bar) - var(--edge)); min-height: 48rem; padding: 1.8rem; container: chip / inline-size; }
+/* Without the steps, in the place of a page that has nothing to show yet. */
+.start-chip.is-alone { grid-area: 1 / 1 / -1 / -1; }
+
+.start-chip > * { width: 100%; width: calc(round(down, 100% + 4px, 40px) - 4px); align-self: center; }
+.start-core { flex: 1 1 0; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.start-core > .lead { margin-top: -.5rem; animation: rise .4s var(--ease); }
+.start-core > .sockets { min-height: 0; }
+.start-core > .sockets > .empty > p { display: flex; align-items: center; gap: .9rem; }
+.start-core > .sockets > .empty > small { max-width: 48rem; }
+.start-halt { display: grid; justify-items: center; gap: 1.2rem; padding-top: .4rem; font-size: 1.3rem; }
+.start-do { display: flex; gap: .8rem; }
+.start-do > .btn { margin-top: 0; }
+
+.start-well { position: relative; flex: 1 1 0; min-height: 0; border-radius: var(--r-tray); background: var(--well); box-shadow: var(--cut); }
+.start-well > div { position: absolute; inset: 0; display: flex; width: calc(100% - 1rem); height: calc(100% - 1rem); margin: auto; }
+.start-well .basins { display: none; }
+/* A card in use is there before it has been read: silver, until it has its light. */
+.start-well .tile { transition-property: translate, width, height, background-color; transition-duration: .42s; }
+.start-well .tile.is-none { background: var(--sheen), var(--m2); color: #fff; }
+.start-well .tile.is-none .plate-word { color: inherit; opacity: .85; }
+.start-key { margin-top: .9rem; }
+.start-key .ic { width: 1.4rem; height: 1.4rem; stroke-width: 2.4; }
+.start-key b { color: var(--ink); font-weight: 500; }
+
+/* ----------------------------------------------------- what is asked for */
+
+.start-asked { flex: none; display: grid; grid-template-columns: 1.6rem max-content max-content max-content minmax(0, 1fr); column-gap: 2rem; margin-top: 1.4rem; }
+.start-row { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: center; height: 4rem; white-space: nowrap; }
+.start-row:not(:first-child) { border-top: 1px solid var(--line); }
+.start-row strong { font-weight: 640; }
+.start-row[href]:hover strong { text-decoration: underline; text-decoration-color: var(--line-2); text-underline-offset: .3em; }
+/* A light that is out, as beside the title of the page; the answer sets a tick into its place. */
+.start-sign { display: grid; align-items: center; }
+.start-sign i { width: .8rem; height: .8rem; margin-left: .3rem; box-shadow: inset 0 0 0 1.25px var(--ink-3); }
+.start-sign .ic { width: 1.8rem; height: 1.8rem; margin: 0 -.2rem; stroke-width: 2.2; color: var(--good); animation: appear .3s both; }
+.start-when, .start-row code { color: var(--ink-2); font-size: 1.2rem; }
+.start-row code { font-family: var(--mono); font-weight: 500; color: var(--ink-3); }
+.start-got { display: flex; align-items: baseline; gap: .5rem; min-width: 0; overflow: hidden; }
+.start-got b { font-size: 1.5rem; font-weight: 640; }
+.start-got small { margin-left: .9rem; color: var(--ink-2); font-size: 1.2rem; }
+.start-row:not(.is-here) .start-got { color: var(--ink-2); font-size: 1.2rem; }
+.is-off > .start-got { grid-column: 3 / -1; }
+
+/* Without room for both the answer takes the place of the command. */
+@container chip (max-width: 72rem) {
+  .start-asked { grid-template-columns: 1.6rem max-content max-content minmax(0, 1fr); column-gap: 1.6rem; }
+  .start-row :is(code, .start-got) { grid-area: 1 / 4; }
+  .is-off > .start-got { grid-column: 3 / -1; }
+  .start-row:has(.start-got:not(:empty)) code { display: none; }
+}
+@container chip (max-width: 44rem) {
+  .start-when { display: none; }
+  .start-row :is(code, .start-got) { grid-column: 3 / -1; }
+}
+
+/* ------------------------------------------------------------- narrow windows */
+
+@media screen and (max-width: 1239px) {
+  .p-setup { grid-template-columns: 36rem minmax(0, 1fr); }
+  .start-steps { padding: 3.2rem 2.2rem 2rem; }
+}
+@media screen and (max-height: 779px) {
+  .start-steps { padding-bottom: 1.6rem; }
+  .start-steps ol { gap: 1.7rem; padding-top: 2.4rem; }
+  .start-more { margin-top: 1rem; }
+  .start-steps footer { margin-top: 1.4rem; }
+  .start-promise { padding-top: 1.8rem; }
+  .start-row { height: 3.4rem; }
+}
+@media screen and (max-width: 1023px) {
+  .p-setup { grid-template-columns: 35rem minmax(0, 1fr); }
+}
+
+/* On paper it is as high as the steps beside it: there is no window to go by. */
+@media print { .start-chip { position: relative; top: 0; height: auto; max-height: none; } }
