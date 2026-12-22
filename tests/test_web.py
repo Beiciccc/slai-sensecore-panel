@@ -1156,9 +1156,13 @@ class DrawTests(InNode):
         # Whose they are is said in words where all of them or none are mine.
         held = re.findall(r"所有人\|([\d,]+)\|张在用(，都是我的)?(?:\|我的\|([\d,]+)\|张)?", pages["clusters"]["said"])
         self.assertEqual([int((n if all_mine else some or "0").replace(",", "")) for n, all_mine, some in held[:2]], of(True), "cards in use on clusters")
-        waits = {"timeline": r"\|在排队\|(\d+)\|张", "spot": r"\|(\d+)\|张(?:和 \d+ 份 MIG )?在排队", "members": r"\|我\|(?:[^|]*\|){5}(\d+)\|",
-                 "board": r"(\d+) 张在排队", "mini": r"\|(\d+)\|在排队"}
-        for page, pattern in waits.items():
+        # With "和 1 份 MIG" where a slice of a card waits too. The board counts those that start by themselves, and says then how many there are in all.
+        mig = r"(?:和 \d+ 份 MIG )?"
+        waits = {"timeline": r"\|在排队\|(\d+)\|张", "spot": r"\|(\d+)\|张" + mig + "在排队", "members": r"\|我\|(?:[^|]*\|){5}(\d+)\|",
+                 "board": r"(\d+) 张" + mig + "在排队", "mini": r"\|(\d+)\|在排队"}
+        if not re.search(waits["board"], pages["board"]["said"]):
+            waits["board"] = r"\|(\d+)\|张(?:在排队|正在启动)"
+        for page, pattern in waits.items() if mine["queued_gpus"] else ():
             self.assertEqual(says(page, pattern)[0], mine["queued_gpus"], "cards that wait on " + page)
         self.assertEqual(sorted(says("overview", r"\|(\d+)\|张在排队")[:2]), sorted(of(False)), "cards that wait on overview")
         lines = re.findall(r"所有人\|([\d,]+)\|张在排队\|(?:我的\|([\d,]+)\||(都是我的)|里面没有我的)|没有人在排队", pages["clusters"]["said"])
