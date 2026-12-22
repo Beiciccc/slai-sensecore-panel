@@ -169,6 +169,8 @@ STREAM_POLL = 0.2  # how often a running call looks whether it has to stop
 STREAM_BUFFER = 1 << 20  # bytes held for the reader; past this the tool has to wait
 STREAM_EXIT_WAIT = 2.0  # from the end of the output to the exit of the process
 STREAM_KILL_WAIT = 5.0  # until a killed process is gone
+# When the panel ends: a killed process that is still there after this long is left alone.
+EXIT_KILL_WAIT, EXIT_KILL_POLL = 1.0, 0.02
 # How an error message of sco itself starts. When it fails, that is the last line it prints.
 _ERROR_STARTS = (b'{"level":"error"', b'{"level":"fatal"')
 _ERROR_MAX = 1 << 16
@@ -1164,29 +1166,49 @@ class Sco:
 
     @classmethod
     def _kill(cls, proc):
-        cls._signal(proc)
-        try:
-            proc.communicate(timeout=5)
-        except Exception:
-            pass
+        """Kill the process group of ``proc`` and read its output to the end. Again and again, for the reason
+        given in _stop. Windows has no groups: with the launcher gone, taskkill finds nothing more."""
+        deadline = time.monotonic() + STREAM_KILL_WAIT
+        while True:
+            cls._signal(proc)
+            try:
+                proc.communicate(timeout=STREAM_KILL_WAIT if _WINDOWS else STREAM_POLL)
+            except subprocess.TimeoutExpired:
+                if time.monotonic() < deadline:
+                    continue
+            except Exception:
+                pass
+            return
 
     def kill_all(self):
-        """Kill every sco process still running and refuse to start new ones (used on exit)."""
+        """Kill every sco process still running and refuse to start new ones (used on exit). A child that is being
+        started at that moment can survive and keep the call waiting, so this goes on for a moment until all calls
+        have ended."""
         with self._procs_lock:
             self._closed = True
-            procs = list(self._procs)
-            ttys = list(self._tty_pids)
-            # Signalled under the lock: a pid is removed from the set (under the same lock)
-            # as it is reaped, so every pid here still belongs to our child.
-            for pid in ttys:
-                for kill in (os.killpg, os.kill):
-                    try:
-                        kill(pid, signal.SIGKILL)
-                        break
-                    except OSError:
-                        continue
-        for proc in procs:
-            self._signal(proc)
+            procs, ttys = set(self._procs), set(self._tty_pids)
+        left, open_ttys = procs, ttys
+        deadline = time.monotonic() + EXIT_KILL_WAIT
+        while left or open_ttys:
+            for proc in left:
+                self._signal(proc)
+            with self._procs_lock:
+                # Signalled under the lock: a pid is removed from the set (under the same lock)
+                # as it is reaped, so every pid here still belongs to our child.
+                for pid in open_ttys & self._tty_pids:
+                    for kill in (os.killpg, os.kill):
+                        try:
+                            kill(pid, signal.SIGKILL)
+                            break
+                        except OSError:
+                            continue
+            if _WINDOWS or time.monotonic() >= deadline:
+                break
+            time.sleep(EXIT_KILL_POLL)
+            with self._procs_lock:
+                # A process that was waited for is over, and its number can be somebody else's by now.
+                left = {proc for proc in procs & self._procs if proc.returncode is None}
+                open_ttys = ttys & self._tty_pids
         return len(procs) + len(ttys)
 
     def run(self, args, timeout=None):

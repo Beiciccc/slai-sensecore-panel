@@ -2,6 +2,7 @@ import json
 import os
 import signal
 import stat
+import subprocess
 import tempfile
 import threading
 import time
@@ -656,6 +657,51 @@ class ErrorTests(unittest.TestCase):
                 s.version()
             self.assertEqual(ctx.exception.kind, "timeout")
             self.assertLess(time.time() - t0, 10)
+
+    @unittest.skipIf(os.name == "nt", "uses a shell script as sco")
+    def test_what_survives_is_killed_again(self):
+        """A child that is being started at the moment its group is killed can survive that. It has the pipe, so the call goes on."""
+        def group_is_gone(pid):  # a dead child counts as long as nobody has waited for it
+            try:
+                os.killpg(pid, 0)
+            except OSError:
+                return True
+
+        for end in ("its time is up", "the panel ends"):
+            with self.subTest(end), tempfile.TemporaryDirectory() as d:
+                script = os.path.join(d, "sco")
+                with open(script, "w", encoding="utf-8") as f:
+                    f.write("#!/bin/sh\nsleep 600 &\n: > \"%s/there\"\nwait\n" % d)
+                os.chmod(script, stat.S_IRWXU)
+                s, tries, kill = Sco(path=script), [], Sco._signal
+                proc = s._start(["version"], stderr=subprocess.PIPE)
+                wait_for(lambda: os.path.exists(os.path.join(d, "there")), "the child is there")
+
+                def only_the_first(proc):
+                    tries.append(proc.pid)
+                    if len(tries) == 1:
+                        os.kill(proc.pid, signal.SIGKILL)
+                    else:
+                        kill(proc)
+
+                def call():  # as in _exec
+                    proc.communicate()
+                    with s._procs_lock:
+                        s._procs.discard(proc)
+
+                with mock.patch.object(Sco, "_signal", staticmethod(only_the_first)):
+                    if end == "the panel ends":
+                        t = threading.Thread(target=call)
+                        t.start()
+                        self.assertEqual(s.kill_all(), 1)
+                        t.join(WAIT)
+                        self.assertFalse(t.is_alive())
+                    else:
+                        s._kill(proc)
+                self.assertGreaterEqual(len(tries), 2)
+                self.assertEqual(set(tries), {proc.pid})
+                self.assertIsNotNone(proc.returncode)
+                wait_for(lambda: group_is_gone(proc.pid), "nobody is left in its group")
 
     def test_not_installed(self):
         with tempfile.TemporaryDirectory() as d:
