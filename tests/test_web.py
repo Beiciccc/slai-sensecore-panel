@@ -287,6 +287,7 @@ class StyleTests(unittest.TestCase):
 # As much of a browser as the modules without a page need.
 PAGE = """
 globalThis.window = globalThis;
+Object.defineProperty(globalThis, 'navigator', { value: { platform: 'Linux x86_64', userAgent: '' }, configurable: true });
 globalThis.document = { hidden: false, documentElement: { dataset: {}, getAttribute: () => null }, querySelector: () => null, addEventListener() {} };
 globalThis.location = new URL('http://127.0.0.1:1/');
 globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
@@ -325,7 +326,7 @@ class InNode(unittest.TestCase):
 const { install } = await import(process.argv[2]);
 let answer = () => null;
 const w = install({ html: '<html lang="zh-CN"><meta name="scpanel-token" content=""><title>x</title></html>', tokens: {}, base: 'http://127.0.0.1:1', token: 'x', width: 440, height: 126, answers: (method, path) => answer(path) });
-const { h, render } = await import(process.cwd() + '/js/core/dom.js'), { state } = await import(process.cwd() + '/js/core/data.js');
+const { h, render } = await import('./js/core/dom.js'), { state } = await import('./js/core/data.js');
 """ + src + """
 process.stdout.write(JSON.stringify([out, w.faults]), () => process.exit(0));
 """, pathlib.Path(os.path.join(HERE, "browser.mjs")).as_uri())
@@ -506,7 +507,7 @@ process.exit(0);
 
     def test_lines_for_a_terminal(self):
         """What is copied calls the same program with the same profile as the panel, and no name can break out of its place."""
-        r = self.node(PAGE + """
+        src = """
 const { state } = await import('./js/core/data.js'), { containerCommand, quoted, scoLine, stopCommand } = await import('./js/core/runs.js'), out = {};
 state.snap = { config: { workspace: 'demo-ws' } };
 out.plain = [stopCommand('pt-1'), containerCommand('app', true), containerCommand('app', false), scoLine('init', '/opt/R&D/sco')];
@@ -515,11 +516,16 @@ out.own = [stopCommand('pt-1'), scoLine('init', '/elsewhere')];
 out.odd = ["a'b", 'a b', 'x;rm', '$(x)', '~/ok', 'demo-ws'].map(quoted);
 process.stdout.write(JSON.stringify(out));
 process.exit(0);
-""")
+"""
+        r = self.node(PAGE + src)
         self.assertEqual(r["plain"], ["~/.sco/bin/sco acp jobs stop --workspace-name=demo-ws pt-1", "~/.sco/bin/sco cci apps stop app -w demo-ws",
                                       "~/.sco/bin/sco cci apps start app -w demo-ws", "'/opt/R&D/sco' init"])
         self.assertEqual(r["own"], ["'/opt/my tools/sco' acp jobs stop --workspace-name=demo-ws pt-1 --profile=work", "'/opt/my tools/sco' init --profile=work"])
         self.assertEqual(r["odd"], ["'a'\\''b'", "'a b'", "'x;rm'", "'$(x)'", "~/ok", "demo-ws"])
+        r, sco = self.node(PAGE + "navigator.platform = 'Win32';" + src), '& "$env:USERPROFILE\\.sco\\bin\\sco.exe" '      # for PowerShell
+        self.assertEqual(r["plain"], [sco + "acp jobs stop --workspace-name='demo-ws' 'pt-1'", sco + "cci apps stop 'app' -w 'demo-ws'",
+                                      sco + "cci apps start 'app' -w 'demo-ws'", "& '/opt/R&D/sco' init"])
+        self.assertEqual(r["odd"], ["'a''b'", "'a b'", "'x;rm'", "'$(x)'", "'~/ok'", "'demo-ws'"])
 
     def test_what_a_card_does(self):
         """When a card rests, and what became of a name after a loss."""
@@ -733,7 +739,7 @@ process.exit(0);
     def test_names_on_a_curve(self):
         """Wherever two moments lie on a curve, their names touch neither each other nor the edge."""
         (names, width), faults = self.drawn("""
-const { CurveChart } = await import(process.cwd() + '/js/charts/curve.js');
+const { CurveChart } = await import('./js/charts/curve.js');
 const box = document.createElement('div'), names = [];
 w.root.appendChild(box);
 for (let at = 0; at <= 40; at += 0.5) {
@@ -760,7 +766,7 @@ const out = [names, 440];
     def test_a_curve_with_a_hole(self):
         """Where nothing was measured the line breaks off, and nothing is said about it. Values that differ in their last digits only end in a drawing as well."""
         out, faults = self.drawn("""
-const { CurveChart } = await import(process.cwd() + '/js/charts/curve.js'), { CourseChart } = await import(process.cwd() + '/js/charts/course.js');
+const { CurveChart } = await import('./js/charts/curve.js'), { CourseChart } = await import('./js/charts/course.js');
 const box = document.createElement('div'), points = [[0, 0.5], [1, 0.6], [2, 0.7], [3, null], [4, 0.2], [5, 0.3]], key = (k) => box.querySelector('svg').dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true })), out = [];
 w.root.appendChild(box);
 const draw = (more = 0) => render(box, h(CurveChart, { label: 'x', height: 126, x0: 0, x1: 5, max: 1, axis: (v) => v * 100 + '%', format: (v) => v.toFixed(2), series: [{ id: 'a', name: 'a', color: 'red', fill: true, points: points.map(([x, y]) => [x, y === null ? null : y + more]) }] }));
@@ -785,7 +791,7 @@ await w.settle();
     def test_waiting_cards_stay_in_their_channel(self):
         """On the large screen the cards that wait never lie on each other or above their channel, and stand in the order they start in."""
         rounds, faults = self.drawn("""
-const { places } = await import(process.cwd() + '/js/charts/pulse.js');
+const { places } = await import('./js/charts/pulse.js');
 let seed = 7;
 const any = (n) => (seed = (seed * 48271) % 2147483647) % n, out = [];
 for (let round = 0; round < 400; round++) {
@@ -809,7 +815,7 @@ function sum(queue) { return queue.reduce((n, q) => n + q.gpus, 0); }
         out, faults = self.drawn("""
 state.snap = { clusters: [{ name: 'gpu-cluster-a', display_name: 'gpu_cluster_a' }], projects: [], config: {} };
 answer = (path) => path.startsWith('/api/forecast') ? { now: Date.now() / 1000, supply: [], whatif: [], jobs: [['a', 40], ['fresh', 40], ['few', 4], ['other', 40]].map(([uid, n]) => ({ key: 'pt-1:' + uid, usual: { gpus: 1, n, p50: 60, p80: 120, days: 3 } })) } : null;
-const { requestTip } = await import(process.cwd() + '/js/parts/cards.js'), { forecast } = await import(process.cwd() + '/js/core/queue.js');
+const { requestTip } = await import('./js/parts/cards.js'), { forecast } = await import('./js/core/queue.js');
 forecast();
 await w.settle();
 const ask = (o) => { const of = Object.assign({ name: 'pt-1', uid: 'a', phase: 'queued', quota: 'SPOT', cluster: 'gpu-cluster-a', gpus: 1, created: Date.now() / 1000 - 3 * 3600, mine: true }, o); return { of, title: 'x-1', project: 'p', cluster: of.cluster, gpus: of.gpus }; };
@@ -830,7 +836,7 @@ const out = { known: said(ask(), { p20: 5, p50: 30, p80: 90 }), none: said(ask()
     def test_the_way_back(self):
         """Back finds a page as it was left, the large screen goes back to where it was opened, and Escape takes back what was chosen last."""
         out, faults = self.drawn("""
-const r = await import(process.cwd() + '/js/core/router.js'), { undoes, undo, forgetChoices } = await import(process.cwd() + '/js/core/keys.js');
+const r = await import('./js/core/router.js'), { undoes, undo, forgetChoices } = await import('./js/core/keys.js');
 const went = [], told = [], done = [];
 window.history.go = (n) => went.push(n);
 r.startRouter(['one', 'two', 'board'], 'one', (moved, place) => told.push([moved, place.length]));
@@ -848,7 +854,7 @@ r.setArgs({ project: 'rm' });
 for (let i = 0; i < 4; i++) { draw(); undo(); }
 r.go('one', { state: 'failed', project: 'rm' });
 draw(); undo(); undoes(() => done.push('inner')); undo();
-const { score } = await import(process.cwd() + '/js/parts/palette.js');
+const { score } = await import('./js/parts/palette.js');
 const out = { byAddress, went, told, done, loose: score('agent-node-s01-j', 'anoj').value > 0, hidden: score('dark theme waiguan', 'mig', true).value, whole: score('dark theme waiguan', 'theme', true).value > 0 };
 """)
         self.assertEqual(faults, [])
@@ -862,7 +868,7 @@ const out = { byAddress, went, told, done, loose: score('agent-node-s01-j', 'ano
     def test_what_asks_for_me(self):
         """The notices: the worst first, one entry for all requests that wait too long, and nothing twice."""
         out, faults = self.drawn("""
-const { leads, notices } = await import(process.cwd() + '/js/frame.js');
+const { leads, notices } = await import('./js/frame.js');
 const t = Math.floor(Date.now() / 1000), ask = (name, hours) => ({ name, uid: 'u', display_name: 'run-' + name, phase: 'queued', mine: true, gpus: 1, quota: 'SPOT', cluster: 'a', created: t - hours * 3600 });
 const long = ['pt-1', 'pt-2', 'pt-3'].map((job) => ({ kind: 'queue_long', level: 'warn', title: '排队时间过长', body: 'x', job })), idle = { kind: 'gpu_idle', level: 'warn', title: '显卡可能空闲', body: 'x', job: 'pt-9' };
 const due = { id: 'overdue', kind: 'overdue', level: 'warning', title: '有个请求等得太久', body: '它等了 5 小时。', page: 'jobs', args: { state: 'queued', job: 'pt-2' } }, resting = { id: 'idle_cards', kind: 'idle_cards', level: 'warning', title: '2 张卡没在算', body: 'x', page: 'wall', args: {} };
@@ -891,7 +897,7 @@ const out = { three: told([], long), one: told([], long.slice(0, 1)), due: told(
     def test_whose_work_it_is(self):
         """Without an account nothing is mine, and the pages about my own work say so instead of showing that there is none."""
         out, faults = self.drawn("""
-const { isMine } = await import(process.cwd() + '/js/core/runs.js'), { needsMe, whoAmI } = await import(process.cwd() + '/js/parts/first.js');
+const { isMine } = await import('./js/core/runs.js'), { needsMe, whoAmI } = await import('./js/parts/first.js');
 const as = (user, setup) => { state.snap = { config: { user_name: user }, setup_required: setup, clusters: [], projects: [] }; }, rows = [{ mine: true }, { mine: false, user: 'me' }, { user: 'me' }, { user: 'you' }, {}], pages = ['overview', 'wall', 'timeline', 'usage', 'jobs', 'clusters', 'events'], out = {};
 as('me'); out.me = [rows.map(isMine), pages.filter(needsMe)];
 as(''); out.nobody = [rows.map(isMine), pages.filter(needsMe)];
@@ -913,7 +919,7 @@ as(''); render(box, whoAmI()); out.said = box.textContent;
 const near = { p20: 20, p50: 60, p80: 150 };
 answer = (path) => path.startsWith('/api/forecast') ? { now: Date.now() / 1000, supply: [], whatif: [], jobs: [{ key: 'a', name: 'a', ...near }, { key: 'b', name: 'b', ...near }, { key: 'c', name: 'c', p20: null, p50: null, p80: null }] } : null;
 state.snap = { generated_at: 1, config: {}, clusters: [], projects: [] };
-const { ahead, forecast } = await import(process.cwd() + '/js/core/queue.js');
+const { ahead, forecast } = await import('./js/core/queue.js');
 const ask = (key, cards, starting = false) => ({ key, cards, slices: 0, gpus: cards, project: 'p', starting }), told = (...asks) => { const a = ahead(asks); return a && { hours: a.hours, cards: a.cards, say: a.say, steps: a.steps.map((x) => x.name), tip: a.tip(3600) }; };
 const early = told(ask('a', 1));
 forecast();
@@ -936,7 +942,7 @@ const out = { early, none: told(), one: told(ask('a', 4)), two: told(ask('a', 1)
     def test_a_record_with_too_much_in_it(self):
         """事件: cells as long as they have room, columns when they do not, and every card is counted once either way."""
         out, faults = self.drawn("""
-const { arrange, cellsOf } = await import(process.cwd() + '/js/charts/bursts.js');
+const { arrange, cellsOf } = await import('./js/charts/bursts.js');
 const KINDS = ['start', 'done', 'taken', 'failed', 'stopped'], H = 3600;
 const sheet = (bands, each, most) => Array.from({ length: bands }, (_, i) => { const t0 = (bands - i) * H; return { t0, t1: t0 + H, a: t0, b: t0 + H, day: null, strikes: [], moments: Array.from({ length: each }, (_, k) => { const kind = KINDS[k % 5]; return { key: i + '-' + k, run: {}, t: t0 + (k * 977) % H, up: kind === 'start', kind, n: k === 3 ? most : 1 }; }) }; });
 const told = (lines) => {
@@ -960,7 +966,7 @@ const out = { few: told(sheet(24, 10, 1)), many: told(sheet(24, 1600, 1)), spike
     def test_answers_and_accounts(self):
         """An answer is kept when it was asked for before the first snapshot, and dropped when it is about another account."""
         out, faults = self.drawn("""
-const { use, loadSnapshot, beginRender, endRender, trouble } = await import(process.cwd() + '/js/core/data.js');
+const { use, loadSnapshot, beginRender, endRender, trouble } = await import('./js/core/data.js');
 const held = [], out = [], shot = (user) => ({ generated_at: Math.random(), config: { workspace: 'w', user_name: user, ui_refresh_seconds: 5 } });
 let user = 'a';
 globalThis.fetch = (path) => path.startsWith('/api/snapshot') ? Promise.resolve(new Response(JSON.stringify(shot(user)), { status: 200, headers: { 'Content-Type': 'application/json' } }))
@@ -1009,7 +1015,7 @@ out.push(look(['/api/four', { scope: 'mine', hours: 2 }]));                     
     def test_short_words(self):
         """The figure of a notice beside the name of its page, and whose clock a log tells."""
         out, faults = self.drawn("""
-const { brief } = await import(process.cwd() + '/js/frame.js'), { zoneOf } = await import(process.cwd() + '/js/parts/logview.js');
+const { brief } = await import('./js/frame.js'), { zoneOf } = await import('./js/parts/logview.js');
 const t = Date.now() / 1000, H = 3600, zone = (at, o) => { const z = zoneOf(at, o); return [z.zone, z.sure]; };
 const out = {
   brief: [['afs', '今天'], ['afs', '约 12-26'], ['afs', '4 天'], ['idle_cards', '2 张'], ['overdue', '7.4 小时'], ['wave', '−11'], ['hard', '3 小时', '最久的请求已经等了 3 小时'], ['hard', '2 小时', '现在要等 2 小时，一般等 1 小时'], ['other', '12']].map(([kind, metric, body = '']) => brief({ kind, metric, body })),

@@ -245,12 +245,14 @@ class StoreTests(unittest.TestCase):
 
     def test_a_write_that_fails_leaves_nothing_behind(self):
         other = sqlite3.connect(self.path, timeout=.1)
-        self.addCleanup(other.close)
-        for write in self.writers():
-            with full_disk(self.store):
-                self.assertRaises(sqlite3.OperationalError, write)
-            other.execute("BEGIN IMMEDIATE")  # another copy of the panel can write
-            other.rollback()
+        try:  # closed before the folder goes: on Windows an open file stays
+            for write in self.writers():
+                with full_disk(self.store):
+                    self.assertRaises(sqlite3.OperationalError, write)
+                other.execute("BEGIN IMMEDIATE")  # another copy of the panel can write
+                other.rollback()
+        finally:
+            other.close()
         self.assertEqual((self.store.count_jobs(), self.store.last_event_id(), self.store.kv_get("x")), (0, 0, None))
         for write in self.writers():
             write()

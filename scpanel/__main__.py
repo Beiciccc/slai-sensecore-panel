@@ -461,6 +461,7 @@ def cmd_doctor(args):
     else:
         print("自检通过。")
     collector.stop()
+    store.close()
     return 1 if hard else 0
 
 
