@@ -1153,21 +1153,26 @@ class DrawTests(InNode):
                 "mini": r"^(\d+)\|" + ago + "张卡在用"}
         for page, pattern in used.items():
             self.assertEqual(says(page, pattern)[0], mine["running_gpus"], "cards in use on " + page)
-        self.assertEqual(says("clusters", r"\|张在用\|我的\|(\d+)\|张")[:2], of(True), "cards in use on clusters")
-        waits = {"timeline": r"\|在排队\|(\d+)\|张", "spot": r"\|(\d+)\|张在排队", "members": r"\|我\|(?:[^|]*\|){5}(\d+)\|",
+        # Whose they are is said in words where all of them or none are mine.
+        held = re.findall(r"所有人\|([\d,]+)\|张在用(，都是我的)?(?:\|我的\|([\d,]+)\|张)?", pages["clusters"]["said"])
+        self.assertEqual([int((n if all_mine else some or "0").replace(",", "")) for n, all_mine, some in held[:2]], of(True), "cards in use on clusters")
+        waits = {"timeline": r"\|在排队\|(\d+)\|张", "spot": r"\|(\d+)\|张(?:和 \d+ 份 MIG )?在排队", "members": r"\|我\|(?:[^|]*\|){5}(\d+)\|",
                  "board": r"(\d+) 张在排队", "mini": r"\|(\d+)\|在排队"}
         for page, pattern in waits.items():
             self.assertEqual(says(page, pattern)[0], mine["queued_gpus"], "cards that wait on " + page)
-        for page, pattern in (("overview", r"\|(\d+)\|张在排队"), ("clusters", r"\|张在排队\|我的\|(\d+)\|张")):
-            self.assertEqual(sorted(says(page, pattern)[:2]), sorted(of(False)), "cards that wait on " + page)
+        self.assertEqual(sorted(says("overview", r"\|(\d+)\|张在排队")[:2]), sorted(of(False)), "cards that wait on overview")
+        lines = re.findall(r"所有人\|([\d,]+)\|张在排队\|(?:我的\|([\d,]+)\||(都是我的)|里面没有我的)|没有人在排队", pages["clusters"]["said"])
+        self.assertEqual([int((n if all_mine else some or "0").replace(",", "")) for n, some, all_mine in lines[:2]], of(False), "cards that wait on clusters")
         # These go on while the pages are drawn one after the other.
         hours = {"overview": r"\|([\d,]+)\|比前 24 小时", "board": r"\|([\d,]+)\|过去一天的卡时", "mini": r"\|([\d,]+)\|卡时"}
         for page, pattern in hours.items():
             self.assertAlmostEqual(says(page, pattern)[0], mine["gpu_hours_24h"], delta=3, msg="card hours on " + page)
         # What became of the jobs of a day.
-        for word in ("跑完", "被收回", "失败"):
-            a, b = says("jobs", r"\|(\d+)\|" + word)[0], says("board", r"\|" + word + r"\|(\d+) 个")[0]
-            self.assertAlmostEqual(a, b, delta=1, msg=word)
+        words = ("跑完", "被收回", "失败")  # on the board in a row; its news tells of single jobs with the same words
+        day = re.search(r"\|".join(word + r"\|([\d,]+) 个" for word in words), pages["board"]["said"])
+        self.assertTrue(day, pages["board"]["said"][:600])
+        for word, n in zip(words, day.groups()):
+            self.assertAlmostEqual(says("jobs", r"\|(\d+)\|" + word)[0], int(n.replace(",", "")), delta=1, msg=word)
         if not self.readings:
             return
         # A page that does not speak of them has none.
