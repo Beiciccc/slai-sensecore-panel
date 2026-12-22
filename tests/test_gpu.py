@@ -284,9 +284,11 @@ class FleetSco(Sco):
         self.delay = 0.0
         self.active = 0
         self.peak = 0
+        self.beside = 0            # calls that began while another one was running
         self.list_delay = 0.0
         self.list_active = 0
         self.list_peak = 0
+        self.list_beside = 0
         self.list_log = []         # ("start" | "end", job name), in order
         self._count_lock = threading.Lock()
 
@@ -295,6 +297,7 @@ class FleetSco(Sco):
             name = args[3]
             with self._count_lock:
                 self.worker_calls.append(name)
+                self.list_beside += self.list_active > 0
                 self.list_active += 1
                 self.list_peak = max(self.list_peak, self.list_active)
                 self.list_log.append(("start", name))
@@ -325,6 +328,7 @@ class FleetSco(Sco):
         name, worker = args[5], args[4].split("=", 1)[1]
         with self._count_lock:
             self.exec_calls.append((name, worker))
+            self.beside += self.active > 0
             self.active += 1
             self.peak = max(self.peak, self.active)
         try:
@@ -469,12 +473,10 @@ class ConcurrencyTests(SamplerTestCase):
     def test_at_most_the_configured_number_at_once(self):
         self.sco.delay = 0.15
         self.feed(self.add_jobs(*[("pt-aaaa%04d" % i, "u%d" % i, 1) for i in range(6)]))
-        t0 = time.monotonic()
         info = self.sampler.run_round()
-        took = time.monotonic() - t0
         self.assertEqual(info["sampled"], 6)
         self.assertEqual(self.sco.peak, 2)
-        self.assertLess(took, 6 * 0.15)  # they did run in parallel
+        self.assertGreaterEqual(self.sco.beside, 3)  # in twos at least, all the way
 
     def test_the_sco_side_limit_holds_as_well(self):
         self.assertEqual(self.sco._tty_sem._value, sco_mod.MAX_EXEC_CONCURRENCY)
@@ -1435,9 +1437,7 @@ class ParallelListingTests(SamplerTestCase):
     def test_workers_are_listed_in_parallel_after_one_call_alone(self):
         self.sco.list_delay = 0.15
         self.feed(self.add_jobs(*[("pt-pppp%04d" % i, "p%d" % i, 1) for i in range(8)]))
-        t0 = time.monotonic()
         info = self.sampler.run_round()
-        took = time.monotonic() - t0
         self.assertEqual(info["worker_lists"], 8)
         self.assertEqual(info["sampled"], 8)
         self.assertEqual(self.sco.list_peak, gpu.LIST_CONCURRENCY)
@@ -1445,7 +1445,7 @@ class ParallelListingTests(SamplerTestCase):
         # The first call ran alone; the other seven together.
         first = self.sco.list_log[0][1]
         self.assertEqual(self.sco.list_log[:2], [("start", first), ("end", first)])
-        self.assertLess(took, 8 * 0.15)
+        self.assertGreaterEqual(self.sco.list_beside, 3)
 
     def test_a_run_counts_as_its_nodes_when_choosing_what_to_list(self):
         self.cfg.update({"gpu": {"max_nodes": 3}})

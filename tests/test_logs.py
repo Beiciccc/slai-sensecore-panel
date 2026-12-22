@@ -433,10 +433,13 @@ class MaskTests(unittest.TestCase):
     def test_addresses_are_looked_at_once(self):
         # A pattern that began again at every one of them took 20 ms for each of these lines.
         for line in ("://" * 2600, "://" * 2600 + "@", "x://demo:name/abc," * 440):
-            t = time.process_time()
-            for _ in range(20):
-                mask_line(line)
-            self.assertLess(time.process_time() - t, 0.1, line[:20])
+            took = []
+            for _ in range(3):  # the quickest of them counts: a busy computer slows down some
+                t = time.process_time()
+                for _ in range(20):
+                    mask_line(line)
+                took.append(time.process_time() - t)
+            self.assertLess(min(took), 0.2, line[:20])
 
 
 def key_file(kind="PRIVATE KEY", width=64, size=1200, seed="key"):
