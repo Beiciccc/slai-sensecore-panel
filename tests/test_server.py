@@ -636,8 +636,10 @@ class ServerTests(unittest.TestCase):
         self.assertGreaterEqual(out["n"] * out["step"], 6 * 3600)
         self.assertTrue(all(len(c["util"]) == len(c["mem"]) == out["n"] and c["ended"] is None for c in out["cards"]))
         snap = self.collector.snapshot()
-        # A job that is being recovered or stopped still has its cards, and part of a card (MIG) has a row as well.
-        held = sum(j["gpus"] + j["mig"] for j in snap["jobs"] if j["mine"] and j["started"])
+        # A job that is being recovered or stopped still has its cards. A part of a card (MIG) has a row once it was read,
+        # and that is not so where nothing can be read, or before its turn has come.
+        read = {key for _, _, key, _ in analytics.by_card(self.store.gpu_samples_since(0))}
+        held = sum(j["gpus"] + (j["mig"] if model.job_key(j) in read else 0) for j in snap["jobs"] if j["mine"] and j["started"])
         self.assertEqual(len(out["cards"]), held)
         # One that is over counts when the panel has looked at its cards.
         since = snap["generated_at"] - 3e4
